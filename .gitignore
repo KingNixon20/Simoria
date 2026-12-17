@@ -1,0 +1,27 @@
+# Gradle / Android
+.gradle/
+build/
+local.properties
+*.iml
+.idea/
+.cxx/
+captures/
+.externalNativeBuild/
+
+# OS
+.DS_Store
+
+# Kotlin
+*.class
+*.jar
+!gradle/wrapper/gradle-wrapper.jar
+
+# MiMoCode / tooling
+.mimocode/
+.kotlin/
+*.apk
+*.ap_
+*.aab
+
+# Debug outputs
+app/release/

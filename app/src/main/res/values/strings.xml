@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Simoria</string>
+    <string name="action_reset">Reset placement</string>
+    <string name="action_cycle">Cycle configuration</string>
+    <string name="hint_tap_place">Tap a surface to place the sculpture</string>
+    <string name="hint_tap_node">Tap a node to send a pulse</string>
+    <string name="hint_gestures">Pinch to scale · twist to rotate</string>
+</resources>
