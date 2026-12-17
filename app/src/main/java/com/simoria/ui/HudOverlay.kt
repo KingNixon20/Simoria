@@ -42,11 +42,12 @@ private val Obsidian = Color(0x99_0B0D10)
 
 /**
  * Tiny, semi-transparent corner HUD.
- * Controls: Reset Anchor · New World · Sim Speed (1x / 2x / Pause)
+ * Controls: Reset Anchor (AR) / Reset View (NON-AR) · New World · Sim Speed (1x / 2x / Pause)
  */
 @Composable
 fun HudOverlay(
     isPlaced: Boolean,
+    freeMode: Boolean,
     simSpeedLabel: String,
     dayPhase: Float,
     villagerCount: Int,
@@ -75,7 +76,7 @@ fun HudOverlay(
             )
             Spacer(Modifier.height(8.dp))
             Text(
-                text = if (isPlaced) "V$villagerCount  ·  A$animalCount  ·  T$treesAlive" else "SURFACE",
+                text = if (isPlaced || freeMode) "V$villagerCount  ·  A$animalCount  ·  T$treesAlive" else "SURFACE",
                 color = SoftWhite.copy(alpha = 0.55f),
                 fontSize = 9.sp,
                 letterSpacing = 2.4.sp,
@@ -83,8 +84,20 @@ fun HudOverlay(
             )
         }
 
-        // --- Hint (pre-placement) ----------------------------------------
-        if (!isPlaced) {
+        // --- Hint (pre-placement / free mode) -----------------------------
+        if (freeMode) {
+            Text(
+                text = "Swipe to orbit · Pinch to zoom · Tap the island",
+                color = SoftWhite.copy(alpha = 0.32f),
+                fontSize = 9.sp,
+                letterSpacing = 1.1.sp,
+                textAlign = TextAlign.Center,
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(bottom = 28.dp)
+                    .fillMaxWidth(0.86f)
+            )
+        } else if (!isPlaced) {
             Text(
                 text = statusHint,
                 color = SoftWhite.copy(alpha = 0.42f),
@@ -132,7 +145,7 @@ fun HudOverlay(
             )
             MinimalButton(
                 glyph = "⟲",
-                label = "RESET",
+                label = if (freeMode) "VIEW" else "RESET",
                 tint = Cyan,
                 onClick = onResetAnchor
             )

@@ -105,6 +105,76 @@ void main() {
 }
 """.trimIndent()
 
+    /**
+     * Fullscreen sky: reconstructs a world-space view ray from NDC and shades
+     * a day-cycle gradient with sun glow + night stars. Used only in NON-AR mode.
+     */
+    val SKY_VERTEX = """
+#version 300 es
+layout(location = 0) in vec2 aPos;
+uniform mat4 uInvViewProj;
+out vec3 vRayDir;
+void main() {
+    vec4 near = uInvViewProj * vec4(aPos, -1.0, 1.0);
+    vec4 far  = uInvViewProj * vec4(aPos,  1.0, 1.0);
+    near /= near.w;
+    far  /= far.w;
+    vRayDir = far.xyz - near.xyz;
+    gl_Position = vec4(aPos, 0.9999, 1.0);
+}
+""".trimIndent()
+
+    val SKY_FRAGMENT = """
+#version 300 es
+precision mediump float;
+in vec3 vRayDir;
+uniform vec3 uSkyTint;
+uniform vec3 uLightDir;
+uniform vec3 uLightColor;
+uniform float uAmbient;
+uniform float uTime;
+out vec4 fragColor;
+
+float hash13(vec3 p) {
+    p = fract(p * 0.1031);
+    p += dot(p, p.yzx + 33.33);
+    return fract((p.x + p.y) * p.z);
+}
+
+void main() {
+    vec3 rd = normalize(vRayDir);
+    float h = clamp(rd.y * 0.5 + 0.5, 0.0, 1.0);
+
+    vec3 zenith  = uSkyTint * 0.32;
+    vec3 horizon = uSkyTint * 0.88 + vec3(0.10, 0.08, 0.06);
+    vec3 col = mix(horizon, zenith, smoothstep(0.02, 0.62, h));
+
+    // Ground-side haze so the lower hemisphere is not a hard cut
+    if (rd.y < 0.0) {
+        vec3 ground = uSkyTint * 0.22 + vec3(0.04, 0.05, 0.05);
+        col = mix(col, ground, smoothstep(0.0, -0.35, rd.y));
+    }
+
+    // Sun / moon glow along the day-cycle light direction
+    vec3 sunDir = normalize(uLightDir);
+    float sun = max(dot(rd, sunDir), 0.0);
+    col += uLightColor * pow(sun, 32.0) * 0.65;
+    col += uLightColor * pow(sun, 6.0) * 0.14;
+
+    // Sparse stars once the sky is dim
+    float night = 1.0 - smoothstep(0.18, 0.52, uAmbient);
+    if (night > 0.02 && rd.y > 0.02) {
+        vec3 cell = floor(rd * 90.0);
+        float s = hash13(cell);
+        float twinkle = 0.55 + 0.45 * sin(uTime * 1.7 + s * 40.0);
+        float star = smoothstep(0.992, 1.0, s) * night * smoothstep(0.02, 0.3, rd.y);
+        col += vec3(0.85, 0.9, 1.0) * star * twinkle;
+    }
+
+    fragColor = vec4(col, 1.0);
+}
+""".trimIndent()
+
     val RETICLE_VERTEX = """
 #version 300 es
 layout(location = 0) in vec3 aPos;

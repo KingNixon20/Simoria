@@ -2,18 +2,18 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools">
 
+    <!-- Camera is only required for AR mode; NON-AR runs on a skybox -->
     <uses-permission android:name="android.permission.CAMERA" />
 
-    <!-- ARCore requires a camera (preferably with autofocus) -->
     <uses-feature
         android:name="android.hardware.camera"
-        android:required="true" />
+        android:required="false" />
     <uses-feature
         android:name="android.hardware.camera.autofocus"
         android:required="false" />
     <uses-feature
         android:name="android.hardware.camera.ar"
-        android:required="true" />
+        android:required="false" />
     <uses-feature
         android:glEsVersion="0x00030000"
         android:required="true" />
@@ -40,9 +40,9 @@
             </intent-filter>
         </activity>
 
-        <!-- Declare ARCore as required so Play Store filters non-AR devices -->
+        <!-- ARCore optional so NON-AR mode works on devices without it -->
         <meta-data
             android:name="com.google.ar.core"
-            android:value="required" />
+            android:value="optional" />
     </application>
 </manifest>

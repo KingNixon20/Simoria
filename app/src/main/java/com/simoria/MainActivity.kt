@@ -5,12 +5,15 @@ import android.content.pm.PackageManager
 import android.graphics.Color as AndroidColor
 import android.opengl.GLSurfaceView
 import android.os.Bundle
+import android.os.SystemClock
 import android.util.Log
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.widget.FrameLayout
 import androidx.activity.ComponentActivity
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.MaterialTheme
@@ -21,14 +24,17 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.ViewCompositionStrategy
 import androidx.core.content.ContextCompat
 import com.simoria.ar.ARWorldController
 import com.simoria.audio.HarmonicSynth
+import com.simoria.rendering.FreeCameraController
 import com.simoria.rendering.SceneRenderer
 import com.simoria.simulation.EcosystemSimulation
 import com.simoria.ui.HudOverlay
+import com.simoria.ui.ModeSelectScreen
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -37,12 +43,13 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 /**
- * AR host activity.
+ * Host activity with a startup mode choice: AR or NON-AR.
  *
- * View hierarchy (critical for camera visibility):
+ * Phase 1 — full-screen [ModeSelectScreen] (opaque).
+ * Phase 2 — after a choice:
  *
  *   FrameLayout (content view)
- *     ├── GLSurfaceView   ← live ARCore camera + diorama (opaque, bottom)
+ *     ├── GLSurfaceView   ← AR camera + diorama, or skybox + orbit camera
  *     └── ComposeView     ← transparent HUD only (top)
  *
  * GLSurfaceView must be a direct child of the window content, not wrapped in
@@ -51,7 +58,8 @@ import kotlinx.coroutines.launch
  */
 class MainActivity : ComponentActivity() {
 
-    private lateinit var arController: ARWorldController
+    private var arController: ARWorldController? = null
+    private var freeCamera: FreeCameraController? = null
     private lateinit var simulation: EcosystemSimulation
     private lateinit var synth: HarmonicSynth
     private lateinit var renderer: SceneRenderer
@@ -59,9 +67,13 @@ class MainActivity : ComponentActivity() {
     private var glView: GLSurfaceView? = null
     private val uiScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
 
+    /** True once the user picked NON-AR (skybox + free orbit camera). */
+    private var freeMode = false
+
     // HUD state (Compose snapshot state drives recomposition)
     private var isPlaced by mutableStateOf(false)
     private var statusHint by mutableStateOf("Tap a surface to place the island")
+    private var statusHintLockedUntil = 0L
     private var dayPhase by mutableFloatStateOf(0.28f)
     private var villagerCount by mutableIntStateOf(0)
     private var animalCount by mutableIntStateOf(0)
@@ -72,11 +84,12 @@ class MainActivity : ComponentActivity() {
         ActivityResultContracts.RequestPermission()
     ) { granted ->
         Log.i(TAG, "Camera permission granted=$granted")
+        val ar = arController ?: return@registerForActivityResult
         if (granted) {
-            if (arController.trySetup()) {
-                arController.resume()
+            if (ar.trySetup()) {
+                ar.resume()
             } else {
-                arController.requestInstall(this)
+                ar.requestInstall(this)
             }
         }
     }
@@ -87,10 +100,55 @@ class MainActivity : ComponentActivity() {
         window.statusBarColor = AndroidColor.TRANSPARENT
         window.navigationBarColor = AndroidColor.TRANSPARENT
 
-        arController = ARWorldController(applicationContext)
         simulation = EcosystemSimulation()
         synth = HarmonicSynth()
-        renderer = SceneRenderer(arController, simulation, synth)
+
+        showModePicker()
+        Log.i(TAG, "onCreate: mode picker shown")
+    }
+
+    // ------------------------------------------------------------------
+    // Phase 1 — mode picker
+    // ------------------------------------------------------------------
+
+    private fun showModePicker() {
+        val picker = ComposeView(this).apply {
+            setBackgroundColor(AndroidColor.TRANSPARENT)
+            setViewCompositionStrategy(
+                ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed
+            )
+            setContent {
+                MaterialTheme(colorScheme = darkColorScheme()) {
+                    ModeSelectScreen(
+                        onPickAr = { enterMode(arMode = true) },
+                        onPickFree = { enterMode(arMode = false) }
+                    )
+                }
+            }
+        }
+        setContentView(picker)
+    }
+
+    // ------------------------------------------------------------------
+    // Phase 2 — GL scene + HUD for the chosen mode
+    // ------------------------------------------------------------------
+
+    private fun enterMode(arMode: Boolean) {
+        freeMode = !arMode
+        Log.i(TAG, "enterMode: freeMode=$freeMode")
+
+        if (arMode) {
+            val ar = ARWorldController(applicationContext)
+            arController = ar
+            renderer = SceneRenderer(ar, simulation, synth, freeCam = null)
+        } else {
+            val cam = FreeCameraController()
+            freeCamera = cam
+            // ARWorldController stays unused in NON-AR mode (no session, no camera).
+            val ar = ARWorldController(applicationContext)
+            arController = ar
+            renderer = SceneRenderer(ar, simulation, synth, freeCam = cam)
+        }
 
         val root = FrameLayout(this)
 
@@ -101,7 +159,11 @@ class MainActivity : ComponentActivity() {
             preserveEGLContextOnPause = true
             setRenderer(renderer)
             renderMode = GLSurfaceView.RENDERMODE_CONTINUOUSLY
-            arController.attachGestures(this)
+            if (freeMode) {
+                freeCamera?.attachGestures(this)
+            }
+            // AR place / pinch / twist are handled in the Compose HUD layer
+            // (see pointerInput below) so a full-screen overlay cannot swallow them.
         }
         glView = gl
         root.addView(
@@ -112,17 +174,52 @@ class MainActivity : ComponentActivity() {
             )
         )
 
-        // 2) Transparent Compose HUD on top (no fill, no scrim)
+        // 2) Transparent Compose HUD on top (no fill, no scrim).
+        //    Pre-placement taps are handled inside Compose so a full-screen
+        //    overlay can never swallow "tap to place". Post-placement pinch /
+        //    twist stay on the GL view (ComposeView is final and may claim
+        //    empty-area touches on some devices — the pointerInput below
+        //    covers the place path either way).
         val hud = ComposeView(this).apply {
             setBackgroundColor(AndroidColor.TRANSPARENT)
+            isClickable = false
+            isFocusable = false
             setViewCompositionStrategy(
                 ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed
             )
             setContent {
                 MaterialTheme(colorScheme = darkColorScheme()) {
-                    Box(Modifier.fillMaxSize()) {
+                    Box(
+                        Modifier
+                            .fillMaxSize()
+                            .pointerInput(freeMode, isPlaced) {
+                                // Free mode keeps drag-orbit on the GL view —
+                                // do not steal its pointer stream here.
+                                if (!freeMode) {
+                                    if (!isPlaced) {
+                                        detectTapGestures { offset ->
+                                            Log.i(TAG, "hud tap: (${offset.x}, ${offset.y})")
+                                            arController?.placeAtTouch(offset.x, offset.y)
+                                        }
+                                    } else {
+                                        detectTapGestures { offset ->
+                                            arController?.onTap?.invoke(offset.x, offset.y)
+                                        }
+                                    }
+                                }
+                            }
+                            .pointerInput(freeMode, isPlaced) {
+                                if (!freeMode && isPlaced) {
+                                    detectTransformGestures { _, _, zoom, rotation ->
+                                        arController?.applyScaleFactor(zoom)
+                                        arController?.applyRotationDelta(rotation)
+                                    }
+                                }
+                            }
+                    ) {
                         HudOverlay(
                             isPlaced = isPlaced,
+                            freeMode = freeMode,
                             simSpeedLabel = when (speedIndex) {
                                 SPEED_PAUSE -> "PAUSE"
                                 SPEED_2X -> "2×"
@@ -134,7 +231,12 @@ class MainActivity : ComponentActivity() {
                             treesAlive = treesAlive,
                             statusHint = statusHint,
                             onResetAnchor = {
-                                arController.reset()
+                                if (freeMode) {
+                                    freeCamera?.reset()
+                                    statusHint = "View reset"
+                                } else {
+                                    arController?.reset()
+                                }
                                 synth.playTone(220f, durationMs = 320, gain = 0.10f, partials = 2)
                             },
                             onRegenerate = {
@@ -159,24 +261,43 @@ class MainActivity : ComponentActivity() {
         )
 
         setContentView(root)
-
         wireCallbacks()
-        ensureCameraPermission()
         startHudPolling()
-        Log.i(TAG, "onCreate: GLSurfaceView + transparent ComposeView HUD installed")
+
+        if (arMode) {
+            ensureCameraPermission()
+        } else {
+            // NON-AR: island is always visible, no placement step.
+            isPlaced = true
+            statusHint = "Swipe to orbit · Pinch to zoom · Tap the island"
+        }
+
+        Log.i(TAG, "enterMode: GLSurfaceView + HUD installed (freeMode=$freeMode)")
     }
 
     private fun wireCallbacks() {
-        arController.onPlaced = {
-            isPlaced = true
-            statusHint = "Pinch to scale · twist to rotate"
-            synth.playPlace()
+        val ar = arController
+        if (ar != null && !freeMode) {
+            ar.onPlaced = {
+                isPlaced = true
+                statusHint = "Pinch to scale · twist to rotate"
+                synth.playPlace()
+            }
+            ar.onReset = {
+                isPlaced = false
+                statusHint = "Tap a surface to place the island"
+            }
+            ar.onPlaceMissed = {
+                statusHint = "No surface there — move the phone slowly, then tap the ring"
+                statusHintLockedUntil = SystemClock.elapsedRealtime() + 2_500L
+                synth.playTone(180f, durationMs = 160, gain = 0.05f, partials = 1)
+            }
+            ar.onTap = { x, y ->
+                glView?.queueEvent { renderer.enqueueTap(x, y) }
+            }
         }
-        arController.onReset = {
-            isPlaced = false
-            statusHint = "Tap a surface to place the island"
-        }
-        arController.onTap = { x, y ->
+
+        freeCamera?.onTap = { x, y ->
             glView?.queueEvent { renderer.enqueueTap(x, y) }
         }
     }
@@ -189,7 +310,19 @@ class MainActivity : ComponentActivity() {
                 villagerCount = snap.villagers.size
                 animalCount = snap.animals.size
                 treesAlive = snap.treesAlive
-                isPlaced = arController.isPlaced
+                if (!freeMode) {
+                    val ar = arController
+                    isPlaced = ar?.isPlaced == true
+                    if (!isPlaced && ar != null &&
+                        SystemClock.elapsedRealtime() > statusHintLockedUntil
+                    ) {
+                        statusHint = if (ar.reticle.hasPose) {
+                            "Tap to place the island"
+                        } else {
+                            "Looking for a surface — move the phone slowly"
+                        }
+                    }
+                }
                 delay(160)
             }
         }
@@ -202,11 +335,12 @@ class MainActivity : ComponentActivity() {
         ) == PackageManager.PERMISSION_GRANTED
         Log.i(TAG, "ensureCameraPermission granted=$granted")
 
+        val ar = arController ?: return
         if (granted) {
-            if (arController.trySetup()) {
-                arController.resume()
+            if (ar.trySetup()) {
+                ar.resume()
             } else {
-                arController.requestInstall(this)
+                ar.requestInstall(this)
             }
         } else {
             permissionLauncher.launch(Manifest.permission.CAMERA)
@@ -215,25 +349,32 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
-        if (!arController.hasSession) {
-            if (arController.trySetup()) {
-                Log.i(TAG, "Session created in onResume")
+        if (!freeMode) {
+            val ar = arController
+            if (ar != null) {
+                if (!ar.hasSession) {
+                    if (ar.trySetup()) {
+                        Log.i(TAG, "Session created in onResume")
+                    }
+                }
+                ar.resume()
             }
         }
-        arController.resume()
         glView?.onResume()
     }
 
     override fun onPause() {
         glView?.onPause()
-        arController.pause()
+        if (!freeMode) {
+            arController?.pause()
+        }
         super.onPause()
     }
 
     override fun onDestroy() {
         simulation.clearTerrainListeners()
         synth.release()
-        arController.destroy()
+        arController?.destroy()
         uiScope.cancel()
         super.onDestroy()
     }

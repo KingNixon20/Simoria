@@ -99,6 +99,9 @@ class ARWorldController(private val context: Context) {
     var onReset: (() -> Unit)? = null
     var onTap: ((x: Float, y: Float) -> Unit)? = null
 
+    /** Called when a place tap found no surface. Lets the UI explain what to do. */
+    var onPlaceMissed: (() -> Unit)? = null
+
     // ------------------------------------------------------------------
     // Lifecycle
     // ------------------------------------------------------------------
@@ -301,11 +304,15 @@ class ARWorldController(private val context: Context) {
     // ------------------------------------------------------------------
 
     fun placeAtTouch(x: Float, y: Float): Boolean {
-        if (session == null) return false
+        if (session == null) {
+            Log.w(TAG, "placeAtTouch: no AR session yet")
+            return false
+        }
         if (isPlaced) return false
         pendingPlaceX = x
         pendingPlaceY = y
         pendingPlace = true
+        Log.i(TAG, "placeAtTouch: queued ($x, $y)")
         return true
     }
 
@@ -325,14 +332,49 @@ class ARWorldController(private val context: Context) {
         val x = pendingPlaceX
         val y = pendingPlaceY
 
-        val planeHit = frame.hitTest(x, y).firstOrNull { hit ->
+        val hits = try {
+            frame.hitTest(x, y)
+        } catch (t: Exception) {
+            Log.w(TAG, "consumePendingPlace: hitTest($x,$y) failed", t)
+            emptyList()
+        }
+
+        // ARCore plane polygons start tiny — requiring isPoseInPolygon alone
+        // drops taps that are clearly on the table. Prefer an in-polygon hit,
+        // then any plane hit, then any trackable hit.
+        val inPolygon = hits.firstOrNull { hit ->
             val trackable = hit.trackable
             trackable is Plane && trackable.isPoseInPolygon(hit.hitPose)
         }
-        return if (planeHit != null) {
-            placeAtPose(planeHit.hitPose)
-        } else {
-            reticle.pose?.let { placeAtPose(it) } ?: false
+        val anyPlane = hits.firstOrNull { it.trackable is Plane }
+        val chosen = inPolygon ?: anyPlane ?: hits.firstOrNull()
+
+        if (chosen != null) {
+            if (placeAtHit(chosen)) return true
+            if (placeAtPose(chosen.hitPose)) return true
+        }
+
+        // Last resort: the centre-screen reticle, if a plane is already visible.
+        reticle.pose?.let {
+            if (placeAtPose(it)) return true
+        }
+
+        Log.i(TAG, "consumePendingPlace: no surface at ($x,$y) hits=${hits.size} reticle=${reticle.hasPose}")
+        onPlaceMissed?.invoke()
+        return false
+    }
+
+    /** Prefer a trackable-attached anchor — more stable than a raw world pose. */
+    fun placeAtHit(hit: HitResult): Boolean {
+        val s = session ?: return false
+        return try {
+            anchor?.detach()
+            anchor = hit.createAnchor()
+            finishPlacement()
+            true
+        } catch (t: Exception) {
+            Log.w(TAG, "placeAtHit: createAnchor from hit failed", t)
+            false
         }
     }
 
@@ -341,15 +383,33 @@ class ARWorldController(private val context: Context) {
         return try {
             anchor?.detach()
             anchor = s.createAnchor(pose)
-            isPlaced = true
-            userYawDeg = 0f
-            userScale = DEFAULT_USER_SCALE
-            gestureScale = DEFAULT_USER_SCALE
-            onPlaced?.invoke()
+            finishPlacement()
             true
-        } catch (_: Exception) {
+        } catch (t: Exception) {
+            Log.w(TAG, "placeAtPose: createAnchor failed", t)
             false
         }
+    }
+
+    private fun finishPlacement() {
+        isPlaced = true
+        userYawDeg = 0f
+        userScale = DEFAULT_USER_SCALE
+        gestureScale = DEFAULT_USER_SCALE
+        Log.i(TAG, "finishPlacement: island anchored")
+        onPlaced?.invoke()
+    }
+
+    /** Multiplier from a pinch — 1.0 is unchanged, >1 grows the island. */
+    fun applyScaleFactor(factor: Float) {
+        if (factor <= 0.01f) return
+        gestureScale = (gestureScale * factor).coerceIn(MIN_USER_SCALE, MAX_USER_SCALE)
+        userScale = gestureScale
+    }
+
+    /** Incremental two-finger twist in degrees. */
+    fun applyRotationDelta(deltaDeg: Float) {
+        userYawDeg = (userYawDeg + deltaDeg) % 360f
     }
 
     fun reset() {
@@ -374,7 +434,11 @@ class ARWorldController(private val context: Context) {
         val gestureDetector = GestureDetector(
             view.context,
             object : GestureDetector.SimpleOnGestureListener() {
+                // Must return true or some devices never deliver onSingleTapUp.
+                override fun onDown(e: MotionEvent): Boolean = true
+
                 override fun onSingleTapUp(e: MotionEvent): Boolean {
+                    Log.i(TAG, "onSingleTapUp: (${e.x}, ${e.y}) placed=$isPlaced")
                     if (isPlaced) {
                         onTap?.invoke(e.x, e.y)
                     } else {
