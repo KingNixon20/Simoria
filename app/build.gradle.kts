@@ -12,8 +12,14 @@ android {
         applicationId = "com.simoria"
         minSdk = 26
         targetSdk = 34
-        versionCode = 1
-        versionName = "1.0.0"
+        // CI can inject a tagged alpha (e.g. 1.0.0-alpha.7).
+        // Locally this stays 1.0.0 / 1.
+        versionCode = (System.getenv("VERSION_CODE")
+            ?: project.findProperty("VERSION_CODE")?.toString()
+            ?: "1").toInt()
+        versionName = System.getenv("VERSION_NAME")
+            ?: project.findProperty("VERSION_NAME")?.toString()
+            ?: "1.0.0"
     }
 
     buildTypes {
