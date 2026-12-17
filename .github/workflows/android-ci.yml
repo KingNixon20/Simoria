@@ -28,15 +28,21 @@ jobs:
           java-version: "17"
           cache: gradle
 
+      # Do not install the deprecated "tools" package — it is gone from the
+      # Android SDK repository and makes sdkmanager exit non-zero.
+      # Keep packages in sync with app/build.gradle.kts:
+      #   compileSdk = 34, targetSdk = 34, AGP 8.5.2 → build-tools 34.0.0
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
+        with:
+          packages: >-
+            platform-tools
+            cmdline-tools;latest
+            platforms;android-34
+            build-tools;34.0.0
 
       - name: Accept Android SDK licenses
-        run: yes | sdkmanager --licenses || true
-
-      - name: Install platform + build-tools
-        run: |
-          sdkmanager "platforms;android-34" "build-tools;34.0.0"
+        run: yes | sdkmanager --licenses > /dev/null || true
 
       - name: Make Gradle wrapper executable
         run: chmod +x gradlew
