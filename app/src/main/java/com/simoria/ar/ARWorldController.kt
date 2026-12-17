@@ -1,6 +1,7 @@
 package com.simoria.ar
 
 import android.content.Context
+import android.util.Log
 import android.view.GestureDetector
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
@@ -44,6 +45,8 @@ class ARWorldController(private val context: Context) {
     var session: Session? = null
         private set
 
+    val hasSession: Boolean get() = session != null
+
     @Volatile
     var tracking: Tracking = Tracking.UNAVAILABLE
         private set
@@ -53,6 +56,10 @@ class ARWorldController(private val context: Context) {
 
     @Volatile
     var cameraTextureId: Int = -1
+
+    @Volatile
+    var lastCameraTextureBound: Boolean = false
+        private set
 
     @Volatile
     var isPlaced: Boolean = false
@@ -85,9 +92,13 @@ class ARWorldController(private val context: Context) {
     // ------------------------------------------------------------------
 
     fun trySetup(): Boolean {
-        if (session != null) return true
+        if (session != null) {
+            Log.d(TAG, "trySetup: session already exists")
+            return true
+        }
 
         val availability = ArCoreApk.getInstance().checkAvailability(context)
+        Log.i(TAG, "trySetup: ARCore availability=$availability transient=${availability.isTransient}")
         if (availability.isTransient) {
             tracking = Tracking.INSTALLING
             return false
@@ -104,7 +115,6 @@ class ARWorldController(private val context: Context) {
                     focusMode = Config.FocusMode.AUTO
                     updateMode = Config.UpdateMode.LATEST_CAMERA_IMAGE
                     lightEstimationMode = Config.LightEstimationMode.AMBIENT_INTENSITY
-                    // Prefer HDR environmental lighting when available
                     try {
                         depthMode = Config.DepthMode.DISABLED
                     } catch (_: Throwable) {
@@ -114,39 +124,54 @@ class ARWorldController(private val context: Context) {
             }
             session = newSession
             tracking = Tracking.READY
+            Log.i(TAG, "trySetup: ARCore session created")
             true
-        } catch (_: Exception) {
+        } catch (t: Exception) {
+            Log.e(TAG, "trySetup: failed to create session", t)
             tracking = Tracking.UNAVAILABLE
             false
         }
     }
 
     fun requestInstall(activity: android.app.Activity): ArCoreApk.InstallStatus? {
-        if (installRequested) return null
+        if (installRequested) {
+            Log.d(TAG, "requestInstall: already requested")
+            return null
+        }
         return try {
             val result = ArCoreApk.getInstance().requestInstall(
                 activity,
                 /* userRequestedInstall = */ true
             )
             installRequested = true
+            Log.i(TAG, "requestInstall: result=$result")
             if (result == ArCoreApk.InstallStatus.INSTALLED) {
                 tracking = Tracking.READY
-                trySetup()
+                if (trySetup()) {
+                    resume()
+                }
             }
             result
-        } catch (_: Exception) {
+        } catch (t: Exception) {
+            Log.e(TAG, "requestInstall: failed", t)
             null
         }
     }
 
     fun resume() {
-        val s = session ?: return
+        val s = session
+        if (s == null) {
+            Log.w(TAG, "resume: no session yet")
+            return
+        }
         try {
             s.resume()
             if (tracking == Tracking.INSTALLING || tracking == Tracking.PAUSED) {
                 tracking = Tracking.READY
             }
-        } catch (_: Exception) {
+            Log.i(TAG, "resume: session resumed, cameraTextureId=$cameraTextureId")
+        } catch (t: Exception) {
+            Log.e(TAG, "resume: failed (camera may be in use)", t)
             tracking = Tracking.UNAVAILABLE
         }
     }
@@ -155,7 +180,8 @@ class ARWorldController(private val context: Context) {
         try {
             session?.pause()
             if (tracking != Tracking.UNAVAILABLE) tracking = Tracking.PAUSED
-        } catch (_: Exception) {
+        } catch (t: Exception) {
+            Log.w(TAG, "pause: failed", t)
         }
     }
 
@@ -164,7 +190,8 @@ class ARWorldController(private val context: Context) {
             anchor?.detach()
             anchor = null
             session?.close()
-        } catch (_: Exception) {
+        } catch (t: Exception) {
+            Log.w(TAG, "destroy: failed", t)
         }
         session = null
         tracking = Tracking.UNAVAILABLE
@@ -176,28 +203,41 @@ class ARWorldController(private val context: Context) {
     // ------------------------------------------------------------------
 
     fun updateFrame(viewportWidth: Int, viewportHeight: Int): Frame? {
-        val s = session ?: return null
+        val s = session
+        if (s == null) {
+            Log.w(TAG, "updateFrame: no session")
+            return null
+        }
+
         if (cameraTextureId >= 0) {
             s.setCameraTextureName(cameraTextureId)
+            lastCameraTextureBound = true
+        } else {
+            lastCameraTextureBound = false
+            Log.w(TAG, "updateFrame: camera GL texture not created yet")
         }
 
         if (viewportWidth > 0 && viewportHeight > 0) {
             try {
                 s.setDisplayGeometry(viewportWidth, viewportHeight, displayRotation())
-            } catch (_: Exception) {
+            } catch (t: Exception) {
+                Log.w(TAG, "setDisplayGeometry failed", t)
             }
         }
 
         val frame = try {
             s.update()
-        } catch (_: Exception) {
+        } catch (t: Exception) {
+            Log.e(TAG, "session.update failed — camera stream not running", t)
             return null
         }
 
-        if (frame.camera.trackingState != TrackingState.TRACKING) {
-            if (frame.camera.trackingState == TrackingState.PAUSED) {
+        val camState = frame.camera.trackingState
+        if (camState != TrackingState.TRACKING) {
+            if (camState == TrackingState.PAUSED) {
                 tracking = Tracking.PAUSED
             }
+            // Still return the frame so the background can paint when available.
             return frame
         }
         tracking = Tracking.TRACKING
@@ -399,5 +439,9 @@ class ARWorldController(private val context: Context) {
         } catch (_: Exception) {
             android.view.Surface.ROTATION_0
         }
+    }
+
+    companion object {
+        private const val TAG = "SimoriaAR"
     }
 }

@@ -4,15 +4,14 @@ import android.Manifest
 import android.content.pm.PackageManager
 import android.opengl.GLSurfaceView
 import android.os.Bundle
+import android.util.Log
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Surface
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -25,9 +24,9 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
+import androidx.core.view.WindowCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -40,10 +39,14 @@ import kotlinx.coroutines.delay
 
 /**
  * Hosts the AR GL surface (ARCore + OpenGL ES 3.0) under a minimal
- * Jetpack Compose HUD. Camera permission is requested on launch.
+ * Jetpack Compose HUD.
  *
- * The floating Theoria-style voxel island is placed on a detected
- * horizontal surface via tap; pinch scales and two-finger twist rotates.
+ * Layering (back → front):
+ *  1. GLSurfaceView (live ARCore camera + diorama) — fully opaque
+ *  2. Transparent Compose HUD (no fills over the GL view)
+ *
+ * The root must stay transparent: an opaque Surface/background in front of
+ * or behind the GL layer washes out the camera feed on many devices.
  */
 class MainActivity : ComponentActivity() {
 
@@ -54,8 +57,13 @@ class MainActivity : ComponentActivity() {
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
+        Log.i(TAG, "Camera permission granted=$granted")
         if (granted) {
-            if (!arController.trySetup()) {
+            if (arController.trySetup()) {
+                // Session created after onResume — must resume here or the
+                // camera stream never starts (static washed-out frame).
+                arController.resume()
+            } else {
                 arController.requestInstall(this)
             }
         }
@@ -64,6 +72,9 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        // Draw edge-to-edge so the GL view fills the display; keep the
+        // Compose overlay from painting an opaque window scrim.
+        WindowCompat.setDecorFitsSystemWindows(window, false)
 
         arController = ARWorldController(applicationContext)
         simulation = EcosystemSimulation()
@@ -71,16 +82,12 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             MaterialTheme(colorScheme = darkColorScheme()) {
-                Surface(
-                    modifier = Modifier.fillMaxSize(),
-                    color = Color(0xFF0B0D10)
-                ) {
-                    SimoriaApp(
-                        arController = arController,
-                        simulation = simulation,
-                        synth = synth
-                    )
-                }
+                // No opaque Surface root — it would cover the camera feed.
+                SimoriaApp(
+                    arController = arController,
+                    simulation = simulation,
+                    synth = synth
+                )
             }
         }
 
@@ -92,9 +99,12 @@ class MainActivity : ComponentActivity() {
             this,
             Manifest.permission.CAMERA
         ) == PackageManager.PERMISSION_GRANTED
+        Log.i(TAG, "ensureCameraPermission granted=$granted")
 
         if (granted) {
-            if (!arController.trySetup()) {
+            if (arController.trySetup()) {
+                arController.resume()
+            } else {
                 arController.requestInstall(this)
             }
         } else {
@@ -104,6 +114,11 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        if (!arController.hasSession) {
+            if (arController.trySetup()) {
+                Log.i(TAG, "Session created in onResume")
+            }
+        }
         arController.resume()
     }
 
@@ -118,6 +133,10 @@ class MainActivity : ComponentActivity() {
         arController.destroy()
         super.onDestroy()
     }
+
+    companion object {
+        private const val TAG = "SimoriaAR"
+    }
 }
 
 private const val SPEED_PAUSE = 0
@@ -130,7 +149,6 @@ private fun SimoriaApp(
     simulation: EcosystemSimulation,
     synth: HarmonicSynth
 ) {
-    val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
 
     var isPlaced by remember { mutableStateOf(arController.isPlaced) }
@@ -199,7 +217,6 @@ private fun SimoriaApp(
         }
     }
 
-    // Apply sim speed
     LaunchedEffect(speedIndex) {
         when (speedIndex) {
             SPEED_PAUSE -> {
@@ -229,20 +246,22 @@ private fun SimoriaApp(
         }
     }
 
+    // Transparent root so the GL camera feed is visible behind the HUD.
     Box(modifier = Modifier.fillMaxSize()) {
         AndroidView(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(Color(0xFF0B0D10)),
+            modifier = Modifier.fillMaxSize(),
             factory = { ctx ->
                 GLSurfaceView(ctx).apply {
+                    // Opaque RGB config — alpha here blends the camera pass
+                    // with whatever is behind and washes out the feed.
                     setEGLContextClientVersion(3)
-                    setEGLConfigChooser(8, 8, 8, 8, 24, 0)
+                    setEGLConfigChooser(8, 8, 8, 0, 24, 0)
                     preserveEGLContextOnPause = true
                     setRenderer(renderer)
                     renderMode = GLSurfaceView.RENDERMODE_CONTINUOUSLY
                     arController.attachGestures(this)
                     glView = this
+                    Log.i("SimoriaAR", "GLSurfaceView created (opaque RGB, GLES3)")
                 }
             },
             onRelease = {

@@ -5,6 +5,7 @@ import android.opengl.GLES30
 import android.opengl.GLSurfaceView
 import android.opengl.Matrix
 import android.os.SystemClock
+import android.util.Log
 import com.google.ar.core.Coordinates2d
 import com.google.ar.core.Frame
 import com.google.ar.core.TrackingState
@@ -34,6 +35,8 @@ class SceneRenderer(
 ) : GLSurfaceView.Renderer {
 
     companion object {
+        private const val TAG = "SimoriaAR"
+
         /**
          * Physical longest-axis size of the island in meters when user scale = 1.
          * Voxel coordinates are ~28 blocks; ARCore is meters — without this
@@ -86,6 +89,7 @@ class SceneRenderer(
     private var lastNanos = 0L
     private var elapsed = 0f
     private var ready = false
+    private var lastStatusLog = 0f
 
     private val entityRenderer = VoxelEntityRenderer()
     private var terrainDirty = true
@@ -111,15 +115,15 @@ class SceneRenderer(
     }
 
     override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
-        GLES30.glClearColor(0f, 0f, 0f, 0f)
+        // Opaque dark grey — never transparent (alpha + composite = washed fog).
+        GLES30.glClearColor(0.05f, 0.05f, 0.06f, 1f)
         GLES30.glEnable(GLES30.GL_DEPTH_TEST)
-        GLES30.glEnable(GLES30.GL_BLEND)
-        GLES30.glBlendFunc(GLES30.GL_SRC_ALPHA, GLES30.GL_ONE_MINUS_SRC_ALPHA)
+        GLES30.glDisable(GLES30.GL_BLEND)
 
         sceneProgram = ShaderProgram(Shaders.SCENE_VERTEX, Shaders.SCENE_FRAGMENT)
         cameraProgram = ShaderProgram(Shaders.CAMERA_VERTEX, Shaders.CAMERA_FRAGMENT)
 
-        // Camera texture
+        // Camera texture (OES external — ARCore writes the live feed into this)
         val tex = IntArray(1)
         GLES30.glGenTextures(1, tex, 0)
         cameraTexId = tex[0]
@@ -135,12 +139,14 @@ class SceneRenderer(
         terrainDirty = true
         ready = true
         lastNanos = SystemClock.elapsedRealtimeNanos()
+        Log.i(TAG, "onSurfaceCreated: cameraTexId=$cameraTexId scene=${sceneProgram?.programId} cam=${cameraProgram?.programId}")
     }
 
     override fun onSurfaceChanged(gl: GL10?, width: Int, height: Int) {
         viewportW = width.coerceAtLeast(1)
         viewportH = height.coerceAtLeast(1)
         GLES30.glViewport(0, 0, viewportW, viewportH)
+        Log.i(TAG, "onSurfaceChanged: ${viewportW}x${viewportH}")
     }
 
     override fun onDrawFrame(gl: GL10?) {
@@ -150,18 +156,25 @@ class SceneRenderer(
         lastNanos = now
         elapsed += dt
 
-        // --- ARCore ------------------------------------------------------
+        // --- ARCore camera background (always first, opaque) ---------------
         val frame = ar.updateFrame(viewportW, viewportH)
-        if (frame != null) {
+
+        // Full-screen opaque clear so we never expose a transparent layer.
+        GLES30.glDisable(GLES30.GL_BLEND)
+        GLES30.glDepthMask(true)
+        GLES30.glClearColor(0.05f, 0.05f, 0.06f, 1f)
+        GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT or GLES30.GL_DEPTH_BUFFER_BIT)
+
+        if (frame != null && cameraTexId >= 0) {
             updateCameraUv(frame)
             drawCameraBackground()
-            if (frame.camera.trackingState == TrackingState.TRACKING) {
-                ar.consumePendingPlace(frame)
-                consumeTap(frame)
-                sampleLight(frame)
-            }
-        } else {
-            GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT or GLES30.GL_DEPTH_BUFFER_BIT)
+        }
+        logCameraStatus(frame)
+
+        if (frame != null && frame.camera.trackingState == TrackingState.TRACKING) {
+            ar.consumePendingPlace(frame)
+            consumeTap(frame)
+            sampleLight(frame)
         }
 
         // --- Simulation --------------------------------------------------
@@ -257,6 +270,8 @@ class SceneRenderer(
     ) {
         val prog = sceneProgram ?: return
         prog.use()
+        GLES30.glEnable(GLES30.GL_BLEND)
+        GLES30.glBlendFunc(GLES30.GL_SRC_ALPHA, GLES30.GL_ONE_MINUS_SRC_ALPHA)
         prog.setMat4("uMvp", mvp)
         prog.setMat4("uModel", model)
         prog.setVec3("uLightDir", ldx, ldy, ldz)
@@ -397,7 +412,12 @@ class SceneRenderer(
     }
 
     private fun drawCameraBackground() {
-        if (cameraTexId < 0) return
+        if (cameraTexId < 0) {
+            Log.w(TAG, "drawCameraBackground: no camera texture")
+            return
+        }
+        val prog = cameraProgram ?: return
+
         if (cameraUvDirty) {
             GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, cameraUvVbo)
             cameraTexUv.position(0)
@@ -405,8 +425,11 @@ class SceneRenderer(
             cameraUvDirty = false
         }
 
-        val prog = cameraProgram ?: return
+        // Camera pass: opaque, no depth, no blend — full-screen live feed.
         GLES30.glDisable(GLES30.GL_DEPTH_TEST)
+        GLES30.glDisable(GLES30.GL_BLEND)
+        GLES30.glDepthMask(false)
+
         prog.use()
         GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
         GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, cameraTexId)
@@ -414,9 +437,27 @@ class SceneRenderer(
         GLES30.glBindVertexArray(cameraQuadVao)
         GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
         GLES30.glBindVertexArray(0)
+
+        GLES30.glDepthMask(true)
         GLES30.glEnable(GLES30.GL_DEPTH_TEST)
-        // Camera pass does not write depth — clear it before 3D
+        // Clear depth only so 3D (reticle / island) sits above the camera image.
         GLES30.glClear(GLES30.GL_DEPTH_BUFFER_BIT)
+    }
+
+    private fun logCameraStatus(frame: Frame?) {
+        if (elapsed - lastStatusLog < 2f) return
+        lastStatusLog = elapsed
+        val sb = StringBuilder("camera status: ")
+        sb.append("session=").append(if (ar.hasSession) "yes" else "NO")
+        sb.append(" tracking=").append(ar.tracking)
+        sb.append(" texId=").append(cameraTexId)
+        sb.append(" texBound=").append(ar.lastCameraTextureBound)
+        sb.append(" frame=").append(if (frame == null) "null" else "ok")
+        if (frame != null) {
+            sb.append(" camState=").append(frame.camera.trackingState)
+        }
+        sb.append(" placed=").append(ar.isPlaced)
+        Log.i(TAG, sb.toString())
     }
 
     // ------------------------------------------------------------------
