@@ -1,4 +1,4 @@
-package com.simoria.render
+package com.simoria.rendering
 
 import android.opengl.GLES30
 import android.util.Log

@@ -1,7 +1,7 @@
-package com.simoria.render
+package com.simoria.rendering
 
 /**
- * GLSL ES 3.00 sources for Simoria.
+ * GLSL ES 3.00 sources for the Theoria-style voxel diorama.
  * All materials are generated in code — no external shader assets.
  */
 object Shaders {
@@ -37,10 +37,14 @@ in vec4 vColor;
 in vec3 vWorldPos;
 
 uniform vec3 uLightDir;
+uniform vec3 uLightColor;
+uniform float uAmbient;
+uniform vec3 uSkyTint;
 uniform vec3 uEmissive;
 uniform float uEmissiveBoost;
 uniform float uAlpha;
 uniform float uTime;
+uniform float uWaterPass;
 
 out vec4 fragColor;
 
@@ -48,19 +52,27 @@ void main() {
     vec3 n = normalize(vNormal);
     vec3 l = normalize(uLightDir);
     float ndl = max(dot(n, l), 0.0);
+    // Soft wrap lighting — matte, no harsh lambert cut
     float wrap = ndl * 0.55 + 0.45;
 
-    // Soft key + fill
-    vec3 key = vec3(1.0, 0.98, 0.94);
-    vec3 fill = vec3(0.35, 0.55, 0.60);
-    vec3 lit = vColor.rgb * (fill * 0.35 + key * wrap);
+    vec3 fill = uSkyTint * 0.35;
+    vec3 key = uLightColor * wrap;
+    vec3 lit = vColor.rgb * (fill + key * uAmbient + key * 0.55);
 
-    // Subtle rim for glass / frosted look
-    float rim = pow(1.0 - max(dot(n, vec3(0.0, 1.0, 0.0)), 0.0), 2.0) * 0.12;
+    // Gentle horizon lift
+    float up = max(n.y, 0.0);
+    lit += uSkyTint * up * 0.06;
 
-    // Breathing emissive
-    float breathe = 0.85 + 0.15 * sin(uTime * 1.7);
-    vec3 emissive = uEmissive * (uEmissiveBoost * breathe) + rim * uEmissive;
+    // Breathing emissive (campfires)
+    float breathe = 0.82 + 0.18 * sin(uTime * 2.1);
+    vec3 emissive = uEmissive * (uEmissiveBoost * breathe);
+
+    // Water shimmer
+    if (uWaterPass > 0.5) {
+        float shimmer = sin(vWorldPos.x * 6.0 + uTime * 1.8) * cos(vWorldPos.z * 5.5 - uTime * 1.3);
+        lit += vec3(0.04, 0.10, 0.12) * shimmer;
+        lit = mix(lit, uSkyTint * 0.65 + lit, 0.25);
+    }
 
     vec3 color = lit + emissive;
     float alpha = clamp(vColor.a * uAlpha, 0.0, 1.0);
@@ -88,6 +100,33 @@ uniform samplerExternalOES uCameraTex;
 out vec4 fragColor;
 void main() {
     fragColor = texture(uCameraTex, vUv);
+}
+""".trimIndent()
+
+    val RETICLE_VERTEX = """
+#version 300 es
+layout(location = 0) in vec3 aPos;
+layout(location = 1) in vec3 aNormal;
+layout(location = 2) in vec4 aColor;
+uniform mat4 uMvp;
+uniform mat4 uModel;
+out vec4 vColor;
+void main() {
+    vColor = aColor;
+    gl_Position = uMvp * uModel * vec4(aPos, 1.0);
+}
+""".trimIndent()
+
+    val RETICLE_FRAGMENT = """
+#version 300 es
+precision mediump float;
+in vec4 vColor;
+uniform float uTime;
+uniform float uAlpha;
+out vec4 fragColor;
+void main() {
+    float pulse = 0.75 + 0.25 * sin(uTime * 2.4);
+    fragColor = vec4(vColor.rgb * pulse, vColor.a * uAlpha);
 }
 """.trimIndent()
 }

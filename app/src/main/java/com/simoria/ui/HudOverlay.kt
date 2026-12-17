@@ -34,52 +34,56 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
-private val Cyan = Color(0xFF4CE8E0)
-private val Amber = Color(0xFFF5B971)
+private val Cyan = Color(0xFF4FA8B8)
+private val Sage = Color(0xFF8FB369)
+private val Amber = Color(0xFFE0A060)
 private val SoftWhite = Color(0xFFF0F4F8)
-private val Obsidian = Color(0x99_0B_0D_10)
+private val Obsidian = Color(0x99_0B0D10)
 
 /**
- * Ultra-minimal, nearly text-free HUD.
- * Two corner controls: reset placement + cycle configuration,
- * plus a whisper-quiet harmony meter.
+ * Tiny, semi-transparent corner HUD.
+ * Controls: Reset Anchor · New World · Sim Speed (1x / 2x / Pause)
  */
 @Composable
 fun HudOverlay(
     isPlaced: Boolean,
-    configName: String,
-    harmonyProgress: Float,
+    simSpeedLabel: String,
+    dayPhase: Float,
+    villagerCount: Int,
+    animalCount: Int,
+    treesAlive: Int,
     statusHint: String,
-    onReset: () -> Unit,
-    onCycle: () -> Unit,
+    onResetAnchor: () -> Unit,
+    onRegenerate: () -> Unit,
+    onCycleSpeed: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     Box(modifier = modifier.fillMaxSize()) {
 
-        // --- Top status whisper ------------------------------------------
+        // --- Top: quiet day meter + counts --------------------------------
         Column(
             modifier = Modifier
                 .align(Alignment.TopCenter)
                 .padding(top = 22.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            HarmonyMeter(
-                progress = harmonyProgress,
+            DayMeter(
+                phase = dayPhase,
                 modifier = Modifier
-                    .width(72.dp)
+                    .width(88.dp)
                     .height(3.dp)
             )
             Spacer(Modifier.height(8.dp))
             Text(
-                text = if (isPlaced) configName.uppercase() else "SURFACE",
+                text = if (isPlaced) "V$villagerCount  ·  A$animalCount  ·  T$treesAlive" else "SURFACE",
                 color = SoftWhite.copy(alpha = 0.55f),
                 fontSize = 9.sp,
-                letterSpacing = 3.2.sp,
+                letterSpacing = 2.4.sp,
                 fontWeight = FontWeight.Light
             )
         }
 
-        // --- Hint (pre-placement only) ----------------------------------
+        // --- Hint (pre-placement) ----------------------------------------
         if (!isPlaced) {
             Text(
                 text = statusHint,
@@ -89,41 +93,59 @@ fun HudOverlay(
                 textAlign = TextAlign.Center,
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
-                    .padding(bottom = 120.dp)
-                    .fillMaxWidth(0.8f)
+                    .padding(bottom = 130.dp)
+                    .fillMaxWidth(0.82f)
+            )
+        } else {
+            Text(
+                text = "Pinch to scale · Twist to rotate · Tap to nudge",
+                color = SoftWhite.copy(alpha = 0.28f),
+                fontSize = 9.sp,
+                letterSpacing = 1.1.sp,
+                textAlign = TextAlign.Center,
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(bottom = 28.dp)
+                    .fillMaxWidth(0.86f)
             )
         }
 
-        // --- Corner controls --------------------------------------------
+        // --- Bottom-end controls ----------------------------------------
         Row(
             modifier = Modifier
                 .align(Alignment.BottomEnd)
-                .padding(20.dp),
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                .padding(18.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            // Cycle configuration
+            MinimalButton(
+                glyph = "×2",
+                label = simSpeedLabel,
+                tint = Amber,
+                onClick = onCycleSpeed
+            )
             MinimalButton(
                 glyph = "◈",
-                label = "FORM",
-                onClick = onCycle
+                label = "NEW",
+                tint = Sage,
+                onClick = onRegenerate
             )
-            // Reset placement
             MinimalButton(
                 glyph = "⟲",
                 label = "RESET",
-                onClick = onReset
+                tint = Cyan,
+                onClick = onResetAnchor
             )
         }
     }
 }
 
 @Composable
-private fun HarmonyMeter(progress: Float, modifier: Modifier = Modifier) {
+private fun DayMeter(phase: Float, modifier: Modifier = Modifier) {
     val animated by animateFloatAsState(
-        targetValue = progress.coerceIn(0f, 1f),
-        animationSpec = tween(durationMillis = 280),
-        label = "harmony"
+        targetValue = phase.coerceIn(0f, 1f),
+        animationSpec = tween(durationMillis = 320),
+        label = "day"
     )
     Box(
         modifier = modifier
@@ -137,7 +159,12 @@ private fun HarmonyMeter(progress: Float, modifier: Modifier = Modifier) {
                 .clip(RoundedCornerShape(2.dp))
                 .background(
                     Brush.horizontalGradient(
-                        colors = listOf(Cyan.copy(alpha = 0.75f), Amber.copy(alpha = 0.9f))
+                        colors = listOf(
+                            Color(0xFF5C636B),
+                            Color(0xFFF0D8A0),
+                            Color(0xFF4FA8B8),
+                            Color(0xFF2A3040)
+                        )
                     )
                 )
         )
@@ -148,6 +175,7 @@ private fun HarmonyMeter(progress: Float, modifier: Modifier = Modifier) {
 private fun MinimalButton(
     glyph: String,
     label: String,
+    tint: Color,
     onClick: () -> Unit
 ) {
     val interaction = remember { MutableInteractionSource() }
@@ -157,10 +185,10 @@ private fun MinimalButton(
     ) {
         Box(
             modifier = Modifier
-                .size(42.dp)
+                .size(44.dp)
                 .clip(CircleShape)
                 .background(Obsidian)
-                .border(0.5.dp, Cyan.copy(alpha = 0.35f), CircleShape)
+                .border(0.5.dp, tint.copy(alpha = 0.4f), CircleShape)
                 .clickable(
                     interactionSource = interaction,
                     indication = null,
@@ -170,15 +198,16 @@ private fun MinimalButton(
         ) {
             Text(
                 text = glyph,
-                color = Cyan.copy(alpha = 0.85f),
-                fontSize = 16.sp
+                color = tint.copy(alpha = 0.92f),
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Medium
             )
         }
         Text(
             text = label,
-            color = SoftWhite.copy(alpha = 0.35f),
+            color = SoftWhite.copy(alpha = 0.38f),
             fontSize = 7.sp,
-            letterSpacing = 1.6.sp
+            letterSpacing = 1.5.sp
         )
     }
 }

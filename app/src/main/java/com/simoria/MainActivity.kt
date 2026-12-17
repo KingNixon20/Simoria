@@ -19,6 +19,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -30,21 +31,24 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
-import com.simoria.ar.ARSceneController
+import com.simoria.ar.ARWorldController
 import com.simoria.audio.HarmonicSynth
-import com.simoria.render.SceneRenderer
-import com.simoria.simulation.SimulationEngine
+import com.simoria.rendering.SceneRenderer
+import com.simoria.simulation.EcosystemSimulation
 import com.simoria.ui.HudOverlay
 import kotlinx.coroutines.delay
 
 /**
  * Hosts the AR GL surface (ARCore + OpenGL ES 3.0) under a minimal
  * Jetpack Compose HUD. Camera permission is requested on launch.
+ *
+ * The floating Theoria-style voxel island is placed on a detected
+ * horizontal surface via tap; pinch scales and two-finger twist rotates.
  */
 class MainActivity : ComponentActivity() {
 
-    private lateinit var arController: ARSceneController
-    private lateinit var simulation: SimulationEngine
+    private lateinit var arController: ARWorldController
+    private lateinit var simulation: EcosystemSimulation
     private lateinit var synth: HarmonicSynth
 
     private val permissionLauncher = registerForActivityResult(
@@ -61,20 +65,9 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
-        arController = ARSceneController(applicationContext)
-        simulation = SimulationEngine()
+        arController = ARWorldController(applicationContext)
+        simulation = EcosystemSimulation()
         synth = HarmonicSynth()
-
-        // Emergent loop: harmony → warm chord → next geometric form
-        simulation.setListeners(
-            onHarmony = {
-                synth.playHarmonyChord()
-                simulation.nextConfig()
-            },
-            onPulse = { nodeId ->
-                synth.playNodePulse(nodeId, intensity = 0.55f)
-            }
-        )
 
         setContent {
             MaterialTheme(colorScheme = darkColorScheme()) {
@@ -120,25 +113,39 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        simulation.clearTerrainListeners()
         synth.release()
         arController.destroy()
         super.onDestroy()
     }
 }
 
+private const val SPEED_PAUSE = 0
+private const val SPEED_1X = 1
+private const val SPEED_2X = 2
+
 @Composable
 private fun SimoriaApp(
-    arController: ARSceneController,
-    simulation: SimulationEngine,
+    arController: ARWorldController,
+    simulation: EcosystemSimulation,
     synth: HarmonicSynth
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
 
     var isPlaced by remember { mutableStateOf(arController.isPlaced) }
-    var configName by remember { mutableStateOf(simulation.currentConfigName) }
-    var harmonyProgress by remember { mutableFloatStateOf(0f) }
-    var statusHint by remember { mutableStateOf("Tap a surface to place the sculpture") }
+    var statusHint by remember { mutableStateOf("Tap a surface to place the island") }
+    var dayPhase by remember { mutableFloatStateOf(0.28f) }
+    var villagerCount by remember { mutableIntStateOf(0) }
+    var animalCount by remember { mutableIntStateOf(0) }
+    var treesAlive by remember { mutableIntStateOf(0) }
+    var speedIndex by remember { mutableIntStateOf(SPEED_1X) }
+
+    val speedLabel = when (speedIndex) {
+        SPEED_PAUSE -> "PAUSE"
+        SPEED_2X -> "2×"
+        else -> "1×"
+    }
 
     val renderer = remember {
         SceneRenderer(arController, simulation, synth)
@@ -146,7 +153,6 @@ private fun SimoriaApp(
 
     var glView by remember { mutableStateOf<GLSurfaceView?>(null) }
 
-    // Lifecycle observer — keep session + GL in sync
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
@@ -171,7 +177,6 @@ private fun SimoriaApp(
         }
     }
 
-    // Wire AR callbacks once
     DisposableEffect(arController, simulation) {
         arController.onPlaced = {
             isPlaced = true
@@ -180,9 +185,7 @@ private fun SimoriaApp(
         }
         arController.onReset = {
             isPlaced = false
-            simulation.resetPlacementState()
-            statusHint = "Tap a surface to place the sculpture"
-            configName = simulation.currentConfigName
+            statusHint = "Tap a surface to place the island"
         }
         arController.onTap = { x, y ->
             glView?.queueEvent {
@@ -196,13 +199,33 @@ private fun SimoriaApp(
         }
     }
 
-    // Poll lightweight state for the HUD (no heavy work)
+    // Apply sim speed
+    LaunchedEffect(speedIndex) {
+        when (speedIndex) {
+            SPEED_PAUSE -> {
+                simulation.isPaused = true
+                simulation.simSpeed = 1f
+            }
+            SPEED_2X -> {
+                simulation.isPaused = false
+                simulation.simSpeed = 2f
+            }
+            else -> {
+                simulation.isPaused = false
+                simulation.simSpeed = 1f
+            }
+        }
+    }
+
     LaunchedEffect(Unit) {
         while (true) {
-            harmonyProgress = simulation.harmonyProgress
-            configName = simulation.currentConfigName
+            val snap = simulation.snapshot()
+            dayPhase = snap.timeOfDay
+            villagerCount = snap.villagers.size
+            animalCount = snap.animals.size
+            treesAlive = snap.treesAlive
             isPlaced = arController.isPlaced
-            delay(120)
+            delay(160)
         }
     }
 
@@ -230,16 +253,23 @@ private fun SimoriaApp(
 
         HudOverlay(
             isPlaced = isPlaced,
-            configName = configName,
-            harmonyProgress = harmonyProgress,
+            simSpeedLabel = speedLabel,
+            dayPhase = dayPhase,
+            villagerCount = villagerCount,
+            animalCount = animalCount,
+            treesAlive = treesAlive,
             statusHint = statusHint,
-            onReset = {
+            onResetAnchor = {
                 arController.reset()
+                synth.playTone(220f, durationMs = 320, gain = 0.10f, partials = 2)
             },
-            onCycle = {
-                simulation.nextConfig()
-                configName = simulation.currentConfigName
-                synth.playTone(392.0f, durationMs = 420, gain = 0.12f, partials = 3)
+            onRegenerate = {
+                simulation.regenerate()
+                synth.playTone(293.66f, durationMs = 420, gain = 0.12f, partials = 3)
+            },
+            onCycleSpeed = {
+                speedIndex = (speedIndex + 1) % 3
+                synth.playTone(392.0f, durationMs = 180, gain = 0.08f, partials = 2)
             }
         )
     }

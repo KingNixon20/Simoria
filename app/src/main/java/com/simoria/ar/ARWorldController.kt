@@ -14,19 +14,19 @@ import com.google.ar.core.Plane
 import com.google.ar.core.Pose
 import com.google.ar.core.Session
 import com.google.ar.core.TrackingState
-import com.simoria.math.Vec3
 import kotlin.math.PI
 import kotlin.math.atan2
 
 /**
- * Owns the ARCore [Session], horizontal-plane hit-testing, anchoring,
- * reticle pose, and pinch / twist gestures that drive the sculpture root.
+ * Owns the ARCore [Session], horizontal-plane hit-testing, anchoring of the
+ * floating voxel island, reticle pose, pinch-to-scale / two-finger twist,
+ * and environmental light estimation.
  *
- * All GL-dependent ARCore calls ([Session.update], camera texture binding)
- * are expected to run on the GL thread. Gesture callbacks arrive on the UI
- * thread and mutate thread-safe gesture state.
+ * GL-dependent ARCore calls ([Session.update], camera texture binding)
+ * run on the GL thread. Gesture callbacks arrive on the UI thread and
+ * mutate thread-safe gesture state.
  */
-class ARSceneController(private val context: Context) {
+class ARWorldController(private val context: Context) {
 
     enum class Tracking {
         UNAVAILABLE,
@@ -41,8 +41,6 @@ class ARSceneController(private val context: Context) {
         val pose: Pose? = null
     )
 
-    // --- Session -------------------------------------------------------
-
     var session: Session? = null
         private set
 
@@ -56,8 +54,6 @@ class ARSceneController(private val context: Context) {
     @Volatile
     var cameraTextureId: Int = -1
 
-    // --- Placement -----------------------------------------------------
-
     @Volatile
     var isPlaced: Boolean = false
         private set
@@ -70,7 +66,6 @@ class ARSceneController(private val context: Context) {
     var reticle: ReticleState = ReticleState()
         private set
 
-    /** Model transform of the sculpture root relative to the anchor. */
     @Volatile
     var userYawDeg: Float = 0f
         private set
@@ -80,9 +75,6 @@ class ARSceneController(private val context: Context) {
         private set
 
     private var gestureScale = 1f
-    private var lastSpan = 0f
-
-    // --- Callbacks -----------------------------------------------------
 
     var onPlaced: (() -> Unit)? = null
     var onReset: (() -> Unit)? = null
@@ -92,10 +84,6 @@ class ARSceneController(private val context: Context) {
     // Lifecycle
     // ------------------------------------------------------------------
 
-    /**
-     * Create + configure the ARCore session. Returns false when AR is
-     * unavailable and must be installed first.
-     */
     fun trySetup(): Boolean {
         if (session != null) return true
 
@@ -116,6 +104,11 @@ class ARSceneController(private val context: Context) {
                     focusMode = Config.FocusMode.AUTO
                     updateMode = Config.UpdateMode.LATEST_CAMERA_IMAGE
                     lightEstimationMode = Config.LightEstimationMode.AMBIENT_INTENSITY
+                    // Prefer HDR environmental lighting when available
+                    try {
+                        depthMode = Config.DepthMode.DISABLED
+                    } catch (_: Throwable) {
+                    }
                 }
                 s.configure(config)
             }
@@ -128,7 +121,6 @@ class ARSceneController(private val context: Context) {
         }
     }
 
-    /** Attempt the ARCore install flow. Returns the install result. */
     fun requestInstall(activity: android.app.Activity): ArCoreApk.InstallStatus? {
         if (installRequested) return null
         return try {
@@ -183,19 +175,12 @@ class ARSceneController(private val context: Context) {
     // Frame loop (GL thread)
     // ------------------------------------------------------------------
 
-    /**
-     * Pull the latest ARCore frame. Must be called with a valid GL context.
-     * Updates display geometry (required for hit-testing / UV transform),
-     * then the reticle pose when the sculpture is not yet placed.
-     */
     fun updateFrame(viewportWidth: Int, viewportHeight: Int): Frame? {
         val s = session ?: return null
         if (cameraTextureId >= 0) {
             s.setCameraTextureName(cameraTextureId)
         }
 
-        // Hit-testing and texture-coordinate transforms require the current
-        // display geometry (pixel size + rotation).
         if (viewportWidth > 0 && viewportHeight > 0) {
             try {
                 s.setDisplayGeometry(viewportWidth, viewportHeight, displayRotation())
@@ -218,7 +203,6 @@ class ARSceneController(private val context: Context) {
         tracking = Tracking.TRACKING
 
         if (!isPlaced && viewportWidth > 0 && viewportHeight > 0) {
-            // Centre-screen hit-test against detected horizontal planes
             val hits = frame.hitTest(
                 viewportWidth * 0.5f,
                 viewportHeight * 0.5f
@@ -241,16 +225,9 @@ class ARSceneController(private val context: Context) {
     // Placement
     // ------------------------------------------------------------------
 
-    /**
-     * Place the sculpture at a screen touch. Falls back to the current
-     * centre reticle pose when the touch misses a plane.
-     */
     fun placeAtTouch(x: Float, y: Float): Boolean {
         if (session == null) return false
         if (isPlaced) return false
-
-        // Defer the actual ARCore hit-test to the GL thread (session.update
-        // must run there). consumePendingPlace() performs the placement.
         pendingPlaceX = x
         pendingPlaceY = y
         pendingPlace = true
@@ -266,7 +243,6 @@ class ARSceneController(private val context: Context) {
     @Volatile
     private var pendingPlaceY = 0f
 
-    /** Called from the GL thread after [updateFrame]. */
     fun consumePendingPlace(frame: Frame): Boolean {
         if (!pendingPlace) return false
         pendingPlace = false
@@ -285,7 +261,6 @@ class ARSceneController(private val context: Context) {
         }
     }
 
-    /** Create an anchor at [pose] and mark the sculpture as placed. */
     fun placeAtPose(pose: Pose): Boolean {
         val s = session ?: return false
         return try {
@@ -302,7 +277,6 @@ class ARSceneController(private val context: Context) {
         }
     }
 
-    /** Clear the anchor so the user can re-place the sculpture. */
     fun reset() {
         try {
             anchor?.detach()
@@ -318,13 +292,9 @@ class ARSceneController(private val context: Context) {
     }
 
     // ------------------------------------------------------------------
-    // Gestures
+    // Gestures: pinch scale + two-finger twist rotate + tap
     // ------------------------------------------------------------------
 
-    /**
-     * Attach pinch (scale) + twist (rotate) + tap detectors to [view].
-     * Safe to call once from the UI thread.
-     */
     fun attachGestures(view: View) {
         val gestureDetector = GestureDetector(
             view.context,
@@ -344,14 +314,13 @@ class ARSceneController(private val context: Context) {
             view.context,
             object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
                 override fun onScaleBegin(detector: ScaleGestureDetector): Boolean {
-                    lastSpan = detector.currentSpan
                     gestureScale = userScale
                     return true
                 }
 
                 override fun onScale(detector: ScaleGestureDetector): Boolean {
                     val factor = detector.scaleFactor
-                    gestureScale = (gestureScale * factor).coerceIn(0.45f, 2.4f)
+                    gestureScale = (gestureScale * factor).coerceIn(0.45f, 2.6f)
                     userScale = gestureScale
                     return true
                 }
@@ -381,7 +350,6 @@ class ARSceneController(private val context: Context) {
                     if (rotating && event.pointerCount >= 2 && !scaleDetector.isInProgress) {
                         val angle = twoFingerAngle(event)
                         var delta = angle - lastAngle
-                        // Normalise to [-180, 180]
                         while (delta > 180f) delta -= 360f
                         while (delta < -180f) delta += 360f
                         userYawDeg = (userYawDeg + delta) % 360f
@@ -406,10 +374,9 @@ class ARSceneController(private val context: Context) {
     }
 
     // ------------------------------------------------------------------
-    // Queries used by the renderer
+    // Queries
     // ------------------------------------------------------------------
 
-    /** Anchor pose as a model matrix, or identity when not placed. */
     fun anchorPoseMatrix(out: FloatArray) {
         val a = anchor
         if (a == null || a.trackingState != TrackingState.TRACKING) {
@@ -419,15 +386,10 @@ class ARSceneController(private val context: Context) {
         }
     }
 
-    /**
-     * Screen-space hit-test against the last frame. Does NOT call
-     * [Session.update] — that belongs exclusively to the GL frame loop.
-     */
     fun hitTestScreen(x: Float, y: Float, frame: Frame): HitResult? {
         return frame.hitTest(x, y).firstOrNull()
     }
 
-    /** Display rotation as one of Surface.ROTATION_* constants. */
     private fun displayRotation(): Int {
         return try {
             @Suppress("DEPRECATION")
@@ -437,46 +399,5 @@ class ARSceneController(private val context: Context) {
         } catch (_: Exception) {
             android.view.Surface.ROTATION_0
         }
-    }
-
-    /** Convert a screen tap to local sculpture space for node picking. */
-    fun screenToLocalNodePoint(
-        x: Float,
-        y: Float,
-        viewportW: Int,
-        viewportH: Int,
-        viewMatrix: FloatArray,
-        projMatrix: FloatArray
-    ): Vec3? {
-        // Normalised device coordinates
-        val nx = (2f * x / viewportW) - 1f
-        val ny = 1f - (2f * y / viewportH)
-
-        // Unproject near + far
-        val invVp = FloatArray(16)
-        val vp = FloatArray(16)
-        android.opengl.Matrix.multiplyMM(vp, 0, projMatrix, 0, viewMatrix, 0)
-        if (!android.opengl.Matrix.invertM(invVp, 0, vp, 0)) return null
-
-        val near = floatArrayOf(nx, ny, -1f, 1f)
-        val far = floatArrayOf(nx, ny, 1f, 1f)
-        val pNear = FloatArray(4)
-        val pFar = FloatArray(4)
-        android.opengl.Matrix.multiplyMV(pNear, 0, invVp, 0, near, 0)
-        android.opengl.Matrix.multiplyMV(pFar, 0, invVp, 0, far, 0)
-        for (i in 0..3) {
-            pNear[i] /= pNear[3]
-            pFar[i] /= pFar[3]
-        }
-
-        // Ray vs each node in world space is done by the simulation;
-        // here we return the point on the ray closest to y=0 plane of root
-        // as a cheap approximation for node hit testing.
-        val o = Vec3(pNear[0], pNear[1], pNear[2])
-        val d = Vec3(pFar[0] - pNear[0], pFar[1] - pNear[1], pFar[2] - pNear[2]).normalized()
-        // Project onto the plane y = 0.12 (sculpture mid-height)
-        val planeY = 0.12f
-        val t = if (kotlin.math.abs(d.y) < 1e-4f) 0f else (planeY - o.y) / d.y
-        return if (t < 0f) o else o + d * t
     }
 }

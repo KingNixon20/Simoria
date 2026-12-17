@@ -1,0 +1,562 @@
+package com.simoria.rendering
+
+import android.opengl.GLES11Ext
+import android.opengl.GLES30
+import android.opengl.GLSurfaceView
+import android.opengl.Matrix
+import android.os.SystemClock
+import com.google.ar.core.Coordinates2d
+import com.google.ar.core.Frame
+import com.google.ar.core.TrackingState
+import com.simoria.ar.ARWorldController
+import com.simoria.audio.HarmonicSynth
+import com.simoria.simulation.EcosystemSimulation
+import com.simoria.world.VoxelMeshBuilder
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.nio.FloatBuffer
+import javax.microedition.khronos.egl.EGLConfig
+import javax.microedition.khronos.opengles.GL10
+import kotlin.math.abs
+
+/**
+ * OpenGL ES 3.0 renderer for the floating Theoria-style voxel diorama.
+ *
+ * Per frame:
+ *  1. ARCore session update + camera background blit
+ *  2. Ecosystem tick + interpolation
+ *  3. Draw reticle (pre-placement) or terrain + entities
+ */
+class SceneRenderer(
+    private val ar: ARWorldController,
+    private val sim: EcosystemSimulation,
+    private val synth: HarmonicSynth
+) : GLSurfaceView.Renderer {
+
+    private var sceneProgram: ShaderProgram? = null
+    private var cameraProgram: ShaderProgram? = null
+
+    private var terrainMesh: GLMesh? = null
+    private var waterMesh: GLMesh? = null
+    private var entityMesh: GLMesh? = null
+    private var reticleMesh: GLMesh? = null
+
+    private var cameraTexId = -1
+    private var cameraQuadVao = 0
+    private var cameraQuadVbo = 0
+    private var cameraUvVbo = 0
+
+    private val cameraDisplayUv: FloatBuffer = ByteBuffer
+        .allocateDirect(8 * 4)
+        .order(ByteOrder.nativeOrder())
+        .asFloatBuffer()
+        .apply {
+            put(floatArrayOf(-1f, -1f, 1f, -1f, -1f, 1f, 1f, 1f))
+            position(0)
+        }
+
+    private val cameraTexUv: FloatBuffer = ByteBuffer
+        .allocateDirect(8 * 4)
+        .order(ByteOrder.nativeOrder())
+        .asFloatBuffer()
+
+    private var cameraUvDirty = true
+
+    private val projection = FloatArray(16)
+    private val view = FloatArray(16)
+    private val model = FloatArray(16)
+    private val mvp = FloatArray(16)
+    private val tmpA = FloatArray(16)
+    private val tmpB = FloatArray(16)
+
+    private var viewportW = 1
+    private var viewportH = 1
+    private var lastNanos = 0L
+    private var elapsed = 0f
+    private var ready = false
+
+    private val entityRenderer = VoxelEntityRenderer()
+    private var terrainDirty = true
+
+    // Pending tap in view space
+    @Volatile
+    private var pendingTapX = Float.NaN
+    @Volatile
+    private var pendingTapY = Float.NaN
+
+    // Light estimation from ARCore (filled each frame)
+    private var lightDir = floatArrayOf(0.35f, 0.85f, 0.4f)
+    private var lightColor = floatArrayOf(1f, 0.98f, 0.94f)
+    private var ambient = 0.65f
+
+    init {
+        sim.addTerrainListener { terrainDirty = true }
+    }
+
+    fun enqueueTap(x: Float, y: Float) {
+        pendingTapX = x
+        pendingTapY = y
+    }
+
+    override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
+        GLES30.glClearColor(0f, 0f, 0f, 0f)
+        GLES30.glEnable(GLES30.GL_DEPTH_TEST)
+        GLES30.glEnable(GLES30.GL_BLEND)
+        GLES30.glBlendFunc(GLES30.GL_SRC_ALPHA, GLES30.GL_ONE_MINUS_SRC_ALPHA)
+
+        sceneProgram = ShaderProgram(Shaders.SCENE_VERTEX, Shaders.SCENE_FRAGMENT)
+        cameraProgram = ShaderProgram(Shaders.CAMERA_VERTEX, Shaders.CAMERA_FRAGMENT)
+
+        // Camera texture
+        val tex = IntArray(1)
+        GLES30.glGenTextures(1, tex, 0)
+        cameraTexId = tex[0]
+        GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, cameraTexId)
+        GLES30.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
+        GLES30.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
+        GLES30.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
+        GLES30.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
+        ar.cameraTextureId = cameraTexId
+
+        buildCameraQuad()
+        buildReticle()
+        terrainDirty = true
+        ready = true
+        lastNanos = SystemClock.elapsedRealtimeNanos()
+    }
+
+    override fun onSurfaceChanged(gl: GL10?, width: Int, height: Int) {
+        viewportW = width.coerceAtLeast(1)
+        viewportH = height.coerceAtLeast(1)
+        GLES30.glViewport(0, 0, viewportW, viewportH)
+    }
+
+    override fun onDrawFrame(gl: GL10?) {
+        if (!ready) return
+        val now = SystemClock.elapsedRealtimeNanos()
+        val dt = ((now - lastNanos) / 1_000_000_000.0).toFloat().coerceIn(0f, 0.05f)
+        lastNanos = now
+        elapsed += dt
+
+        // --- ARCore ------------------------------------------------------
+        val frame = ar.updateFrame(viewportW, viewportH)
+        if (frame != null) {
+            updateCameraUv(frame)
+            drawCameraBackground()
+            if (frame.camera.trackingState == TrackingState.TRACKING) {
+                ar.consumePendingPlace(frame)
+                consumeTap(frame)
+                sampleLight(frame)
+            }
+        } else {
+            GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT or GLES30.GL_DEPTH_BUFFER_BIT)
+        }
+
+        // --- Simulation --------------------------------------------------
+        sim.update(dt)
+        val snap = sim.snapshot()
+        val day = snap.dayTint
+
+        // Blend ARCore ambient intensity with day cycle
+        val amb = (day.ambient * 0.7f + ambient * 0.3f).coerceIn(0.2f, 1.2f)
+        val lr = day.lightColorR * 0.65f + lightColor[0] * 0.35f
+        val lg = day.lightColorG * 0.65f + lightColor[1] * 0.35f
+        val lb = day.lightColorB * 0.65f + lightColor[2] * 0.35f
+
+        // Prefer day-cycle direction, gently blend toward AR light
+        val ldx = day.lightDirX * 0.6f + lightDir[0] * 0.4f
+        val ldy = day.lightDirY * 0.6f + lightDir[1] * 0.4f
+        val ldz = day.lightDirZ * 0.6f + lightDir[2] * 0.4f
+
+        // --- Matrices ----------------------------------------------------
+        if (frame != null && frame.camera.trackingState == TrackingState.TRACKING) {
+            frame.camera.getProjectionMatrix(projection, 0, 0.06f, 48f)
+            frame.camera.getViewMatrix(view, 0)
+        } else {
+            Matrix.perspectiveM(projection, 0, 50f, viewportW.toFloat() / viewportH, 0.05f, 50f)
+            Matrix.setLookAtM(view, 0, 0f, 1.4f, 2.2f, 0f, 0.6f, 0f, 0f, 1f, 0f)
+        }
+
+        buildIslandModel(model)
+
+        Matrix.multiplyMM(tmpA, 0, projection, 0, view, 0)
+        Matrix.multiplyMM(mvp, 0, tmpA, 0, model, 0)
+
+        // --- Geometry rebuild ---------------------------------------------
+        if (terrainDirty) {
+            rebuildTerrain()
+            terrainDirty = false
+        }
+        rebuildEntities(snap)
+
+        // --- Draw ----------------------------------------------------------
+        GLES30.glDepthMask(true)
+        GLES30.glEnable(GLES30.GL_DEPTH_TEST)
+        GLES30.glDisable(GLES30.GL_CULL_FACE)
+
+        if (!ar.isPlaced) {
+            drawReticle()
+        }
+
+        drawSceneMeshes(snap, ldx, ldy, ldz, lr, lg, lb, amb, day.skyTintR, day.skyTintG, day.skyTintB)
+    }
+
+    private fun buildIslandModel(out: FloatArray) {
+        Matrix.setIdentityM(out, 0)
+        val a = ar.anchor
+        if (a != null && a.trackingState == TrackingState.TRACKING && ar.isPlaced) {
+            a.pose.toMatrix(tmpB, 0)
+            Matrix.multiplyMM(out, 0, tmpB, 0, out, 0)
+            // Float the diorama slightly above the detected surface
+            Matrix.translateM(out, 0, 0f, 0.045f, 0f)
+            // User yaw + scale
+            if (abs(ar.userYawDeg) > 0.01f) {
+                Matrix.rotateM(out, 0, ar.userYawDeg, 0f, 1f, 0f)
+            }
+            if (abs(ar.userScale - 1f) > 0.001f) {
+                Matrix.scaleM(out, 0, ar.userScale, ar.userScale, ar.userScale)
+            }
+            // Centre the voxel island on its XZ midpoint, base at y=0
+            Matrix.translateM(out, 0, -sim.world.centerX, 0f, -sim.world.centerZ)
+        }
+    }
+
+    private fun drawSceneMeshes(
+        snap: com.simoria.simulation.SimTypes.SimSnapshot,
+        ldx: Float, ldy: Float, ldz: Float,
+        lr: Float, lg: Float, lb: Float,
+        amb: Float,
+        skyR: Float, skyG: Float, skyB: Float
+    ) {
+        val prog = sceneProgram ?: return
+        prog.use()
+        prog.setMat4("uMvp", mvp)
+        prog.setMat4("uModel", model)
+        prog.setVec3("uLightDir", ldx, ldy, ldz)
+        prog.setVec3("uLightColor", lr, lg, lb)
+        prog.setFloat("uAmbient", amb)
+        prog.setVec3("uSkyTint", skyR, skyG, skyB)
+        prog.setFloat("uTime", elapsed)
+        prog.setFloat("uAlpha", 1f)
+        prog.setFloat("uWaterPass", 0f)
+        prog.setVec3("uEmissive", 0f, 0f, 0f)
+        prog.setFloat("uEmissiveBoost", 0f)
+
+        terrainMesh?.draw()
+
+        // Entities with slight emissive lift at night
+        val nf = 1f - amb.coerceIn(0f, 1f)
+        prog.setVec3("uEmissive", 0.15f * nf, 0.08f * nf, 0.02f * nf)
+        prog.setFloat("uEmissiveBoost", nf * 0.4f)
+        entityMesh?.draw()
+
+        // Water pass
+        prog.setFloat("uWaterPass", 1f)
+        prog.setFloat("uAlpha", 0.78f)
+        prog.setVec3("uEmissive", 0.02f, 0.08f, 0.10f)
+        prog.setFloat("uEmissiveBoost", 0.35f)
+        waterMesh?.draw()
+    }
+
+    private fun drawReticle() {
+        val mesh = reticleMesh ?: return
+        val prog = sceneProgram ?: return
+        Matrix.setIdentityM(tmpA, 0)
+        ar.reticle.pose?.toMatrix(tmpB, 0)
+        if (ar.reticle.hasPose && ar.reticle.pose != null) {
+            Matrix.multiplyMM(tmpA, 0, tmpB, 0, tmpA, 0)
+            Matrix.translateM(tmpA, 0, 0f, 0.012f, 0f)
+            val pulse = 1f + 0.03f * kotlin.math.sin(elapsed * 2.5f)
+            Matrix.scaleM(tmpA, 0, pulse, 1f, pulse)
+            Matrix.multiplyMM(mvp, 0, projection, 0, view, 0)
+            val full = FloatArray(16)
+            Matrix.multiplyMM(full, 0, mvp, 0, tmpA, 0)
+
+            val prog2 = sceneProgram ?: return
+            prog2.use()
+            prog2.setMat4("uMvp", full)
+            prog2.setMat4("uModel", tmpA)
+            prog2.setVec3("uLightDir", 0.3f, 1f, 0.2f)
+            prog2.setVec3("uLightColor", 1f, 1f, 1f)
+            prog2.setFloat("uAmbient", 1f)
+            prog2.setVec3("uSkyTint", 0.4f, 0.9f, 0.85f)
+            prog2.setFloat("uTime", elapsed)
+            prog2.setFloat("uAlpha", 0.85f)
+            prog2.setFloat("uWaterPass", 0f)
+            prog2.setVec3("uEmissive", 0.25f, 0.85f, 0.8f)
+            prog2.setFloat("uEmissiveBoost", 0.55f)
+            mesh.draw()
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Mesh build
+    // ------------------------------------------------------------------
+
+    private fun rebuildTerrain() {
+        terrainMesh?.delete()
+        waterMesh?.delete()
+        val meshes = VoxelMeshBuilder.build(sim.world)
+        terrainMesh = GLMesh(meshes.opaque)
+        waterMesh = GLMesh(meshes.water)
+    }
+
+    private fun rebuildEntities(snap: com.simoria.simulation.SimTypes.SimSnapshot) {
+        val clouds = sim.cloudList().map {
+            VoxelEntityRenderer.CloudQuad(it.x, it.y, it.z, it.scale)
+        }
+        val camp = snap.campfires.map { floatArrayOf(it.x, it.y, it.z) }
+        val mesh = entityRenderer.buildEntityMesh(
+            villagers = snap.villagers,
+            animals = snap.animals,
+            particles = snap.particles,
+            clouds = clouds,
+            campfires = camp
+        )
+        val existing = entityMesh
+        if (existing == null || existing.isEmpty) {
+            existing?.delete()
+            entityMesh = GLMesh(mesh, dynamic = true)
+        } else {
+            existing.update(mesh)
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Camera background
+    // ------------------------------------------------------------------
+
+    private fun buildCameraQuad() {
+        val vao = IntArray(1)
+        val vbo = IntArray(2)
+        GLES30.glGenVertexArrays(1, vao, 0)
+        GLES30.glGenBuffers(2, vbo, 0)
+        cameraQuadVao = vao[0]
+        cameraQuadVbo = vbo[0]
+        cameraUvVbo = vbo[1]
+
+        GLES30.glBindVertexArray(cameraQuadVao)
+
+        val verts = ByteBuffer.allocateDirect(8 * 4).order(ByteOrder.nativeOrder()).asFloatBuffer()
+        verts.put(floatArrayOf(-1f, -1f, 1f, -1f, -1f, 1f, 1f, 1f))
+        verts.position(0)
+        GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, cameraQuadVbo)
+        GLES30.glBufferData(GLES30.GL_ARRAY_BUFFER, 8 * 4, verts, GLES30.GL_STATIC_DRAW)
+        GLES30.glEnableVertexAttribArray(0)
+        GLES30.glVertexAttribPointer(0, 2, GLES30.GL_FLOAT, false, 8, 0)
+
+        cameraTexUv.put(floatArrayOf(0f, 1f, 1f, 1f, 0f, 0f, 1f, 0f))
+        cameraTexUv.position(0)
+        GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, cameraUvVbo)
+        GLES30.glBufferData(GLES30.GL_ARRAY_BUFFER, 8 * 4, cameraTexUv, GLES30.GL_DYNAMIC_DRAW)
+        GLES30.glEnableVertexAttribArray(1)
+        GLES30.glVertexAttribPointer(1, 2, GLES30.GL_FLOAT, false, 8, 0)
+
+        GLES30.glBindVertexArray(0)
+    }
+
+    private fun updateCameraUv(frame: Frame) {
+        try {
+            frame.transformCoordinates2d(
+                Coordinates2d.OPENGL_NORMALIZED_DEVICE_COORDINATES,
+                cameraDisplayUv,
+                Coordinates2d.TEXTURE_NORMALIZED,
+                cameraTexUv
+            )
+            cameraTexUv.position(0)
+            cameraUvDirty = true
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun drawCameraBackground() {
+        if (cameraTexId < 0) return
+        if (cameraUvDirty) {
+            GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, cameraUvVbo)
+            cameraTexUv.position(0)
+            GLES30.glBufferSubData(GLES30.GL_ARRAY_BUFFER, 0, 8 * 4, cameraTexUv)
+            cameraUvDirty = false
+        }
+
+        val prog = cameraProgram ?: return
+        GLES30.glDisable(GLES30.GL_DEPTH_TEST)
+        prog.use()
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+        GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, cameraTexId)
+        prog.setInt("uCameraTex", 0)
+        GLES30.glBindVertexArray(cameraQuadVao)
+        GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
+        GLES30.glBindVertexArray(0)
+        GLES30.glEnable(GLES30.GL_DEPTH_TEST)
+    }
+
+    // ------------------------------------------------------------------
+    // Light estimation
+    // ------------------------------------------------------------------
+
+    private fun sampleLight(frame: Frame) {
+        try {
+            val light = frame.lightEstimate
+            val pixel = light.pixelIntensity
+            ambient = (pixel / 200f).coerceIn(0.25f, 1.25f)
+            val color = FloatArray(16)
+            light.getColorCorrection(color, 0)
+            lightColor[0] = color[0].coerceIn(0.6f, 1.4f)
+            lightColor[1] = color[5].coerceIn(0.6f, 1.4f)
+            lightColor[2] = color[10].coerceIn(0.6f, 1.4f)
+            val dir = light.environmentalHdrMainLightDirection
+            if (dir != null && dir.size >= 3) {
+                // ARCore light is in view space; flip Y so +Y is up in world-ish
+                lightDir[0] = dir[0]
+                lightDir[1] = -dir[1]
+                lightDir[2] = dir[2]
+                val len = kotlin.math.sqrt(
+                    lightDir[0] * lightDir[0] + lightDir[1] * lightDir[1] + lightDir[2] * lightDir[2]
+                )
+                if (len > 1e-3f) {
+                    lightDir[0] /= len
+                    lightDir[1] /= len
+                    lightDir[2] /= len
+                }
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Tap → world
+    // ------------------------------------------------------------------
+
+    private fun consumeTap(frame: Frame) {
+        val sx = pendingTapX
+        val sy = pendingTapY
+        if (sx.isNaN() || sy.isNaN()) return
+        pendingTapX = Float.NaN
+        pendingTapY = Float.NaN
+
+        val hits = frame.hitTest(sx, sy)
+        // Prefer island-space approximation: unproject onto y = 0.5 in model
+        val invVp = FloatArray(16)
+        val vp = FloatArray(16)
+        Matrix.multiplyMM(vp, 0, projection, 0, view, 0)
+        if (!Matrix.invertM(invVp, 0, vp, 0)) return
+
+        val nx = 2f * sx / viewportW - 1f
+        val ny = 1f - 2f * sy / viewportH
+        val near = floatArrayOf(nx, ny, -1f, 1f)
+        val far = floatArrayOf(nx, ny, 1f, 1f)
+        val pN = FloatArray(4)
+        val pF = FloatArray(4)
+        Matrix.multiplyMV(pN, 0, invVp, 0, near, 0)
+        Matrix.multiplyMV(pF, 0, invVp, 0, far, 0)
+        for (i in 0..3) {
+            pN[i] /= pN[3]
+            pF[i] /= pF[3]
+        }
+
+        // Transform ray into island-local space using inverse model
+        val invModel = FloatArray(16)
+        if (!Matrix.invertM(invModel, 0, model, 0)) return
+        val lN = FloatArray(4)
+        val lF = FloatArray(4)
+        Matrix.multiplyMV(lN, 0, invModel, 0, pN, 0)
+        Matrix.multiplyMV(lF, 0, invModel, 0, pF, 0)
+        for (i in 0..3) {
+            lN[i] /= lN[3]
+            lF[i] /= lF[3]
+        }
+
+        val ox = lN[0]; val oy = lN[1]; val oz = lN[2]
+        val dx = lF[0] - lN[0]
+        val dy = lF[1] - lN[1]
+        val dz = lF[2] - lN[2]
+        val planeY = 1.0f
+        val t = if (abs(dy) < 1e-4f) 0f else (planeY - oy) / dy
+        if (t < 0f && hits.isEmpty()) return
+        val wx = ox + dx * t
+        val wz = oz + dz * t
+
+        sim.interactAt(wx, wz)
+        synth.playTone(523.25f, durationMs = 180, gain = 0.08f, partials = 2)
+    }
+
+    // ------------------------------------------------------------------
+    // Reticle mesh (ring)
+    // ------------------------------------------------------------------
+
+    private fun buildReticle() {
+        reticleMesh?.delete()
+        // Torus-like ring built from thin boxes
+        var mesh = VoxelMeshBuilder.MeshData(FloatArray(0), IntArray(0), 0)
+        val segments = 28
+        val radius = 0.12f
+        for (i in 0 until segments) {
+            val a0 = i * Math.PI.toFloat() * 2f / segments
+            val a1 = (i + 1) * Math.PI.toFloat() * 2f / segments
+            val x0 = kotlin.math.cos(a0) * radius
+            val z0 = kotlin.math.sin(a0) * radius
+            val x1 = kotlin.math.cos(a1) * radius
+            val z1 = kotlin.math.sin(a1) * radius
+            val mx = (x0 + x1) * 0.5f
+            val mz = (z0 + z1) * 0.5f
+            val seg = kotlin.math.sqrt((x1 - x0) * (x1 - x0) + (z1 - z0) * (z1 - z0))
+            mesh = VoxelMeshBuilder.merge(
+                mesh,
+                VoxelMeshBuilder.buildBox(
+                    mx, 0f, mz,
+                    seg * 1.15f, 0.008f, 0.018f,
+                    floatArrayOf(0.30f, 0.91f, 0.88f, 0.75f)
+                )
+            )
+        }
+        // Inner dot
+        mesh = VoxelMeshBuilder.merge(
+            mesh,
+            VoxelMeshBuilder.buildBox(
+                0f, 0f, 0f,
+                0.03f, 0.01f, 0.03f,
+                floatArrayOf(0.30f, 0.91f, 0.88f, 0.9f)
+            )
+        )
+        reticleMesh = GLMesh(mesh)
+    }
+
+    fun surfaceDestroyed() {
+        terrainMesh?.delete()
+        waterMesh?.delete()
+        entityMesh?.delete()
+        reticleMesh?.delete()
+        sceneProgram?.delete()
+        cameraProgram?.delete()
+        terrainMesh = null
+        waterMesh = null
+        entityMesh = null
+        reticleMesh = null
+        sceneProgram = null
+        cameraProgram = null
+        if (cameraTexId >= 0) {
+            GLES30.glDeleteTextures(1, intArrayOf(cameraTexId), 0)
+            cameraTexId = -1
+        }
+        if (cameraQuadVao != 0) {
+            GLES30.glDeleteVertexArrays(1, intArrayOf(cameraQuadVao), 0)
+            cameraQuadVao = 0
+        }
+        if (cameraQuadVbo != 0) {
+            GLES30.glDeleteBuffers(2, intArrayOf(cameraQuadVbo, cameraUvVbo), 0)
+            cameraQuadVbo = 0
+            cameraUvVbo = 0
+        }
+        cameraUvDirty = true
+        ready = false
+    }
+
+    fun releaseOnGlThread(glView: GLSurfaceView?) {
+        if (glView != null) {
+            glView.queueEvent { surfaceDestroyed() }
+            glView.onPause()
+        } else {
+            surfaceDestroyed()
+        }
+    }
+}
