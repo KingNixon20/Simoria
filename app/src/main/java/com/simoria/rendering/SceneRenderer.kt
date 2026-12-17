@@ -33,6 +33,18 @@ class SceneRenderer(
     private val synth: HarmonicSynth
 ) : GLSurfaceView.Renderer {
 
+    companion object {
+        /**
+         * Physical longest-axis size of the island in meters when user scale = 1.
+         * Voxel coordinates are ~28 blocks; ARCore is meters — without this
+         * the camera sits inside a multi-meter mesh (reads as blur/zoom).
+         */
+        const val ISLAND_PHYSICAL_SIZE = 0.55f
+
+        /** How far the diorama floats above the detected table (meters). */
+        const val ISLAND_FLOAT_HEIGHT = 0.025f
+    }
+
     private var sceneProgram: ShaderProgram? = null
     private var cameraProgram: ShaderProgram? = null
 
@@ -195,30 +207,45 @@ class SceneRenderer(
         GLES30.glDisable(GLES30.GL_CULL_FACE)
 
         if (!ar.isPlaced) {
+            // Camera feed + reticle only — never draw the island while
+            // searching for a surface (it would occlude the room at origin).
             drawReticle()
+        } else {
+            drawSceneMeshes(snap, ldx, ldy, ldz, lr, lg, lb, amb, day.skyTintR, day.skyTintG, day.skyTintB)
         }
-
-        drawSceneMeshes(snap, ldx, ldy, ldz, lr, lg, lb, amb, day.skyTintR, day.skyTintG, day.skyTintB)
     }
 
     private fun buildIslandModel(out: FloatArray) {
         Matrix.setIdentityM(out, 0)
         val a = ar.anchor
-        if (a != null && a.trackingState == TrackingState.TRACKING && ar.isPlaced) {
-            a.pose.toMatrix(tmpB, 0)
-            Matrix.multiplyMM(out, 0, tmpB, 0, out, 0)
-            // Float the diorama slightly above the detected surface
-            Matrix.translateM(out, 0, 0f, 0.045f, 0f)
-            // User yaw + scale
-            if (abs(ar.userYawDeg) > 0.01f) {
-                Matrix.rotateM(out, 0, ar.userYawDeg, 0f, 1f, 0f)
-            }
-            if (abs(ar.userScale - 1f) > 0.001f) {
-                Matrix.scaleM(out, 0, ar.userScale, ar.userScale, ar.userScale)
-            }
-            // Centre the voxel island on its XZ midpoint, base at y=0
-            Matrix.translateM(out, 0, -sim.world.centerX, 0f, -sim.world.centerZ)
+        if (a == null || a.trackingState != TrackingState.TRACKING || !ar.isPlaced) {
+            return
         }
+
+        a.pose.toMatrix(tmpB, 0)
+        Matrix.multiplyMM(out, 0, tmpB, 0, out, 0)
+
+        // Float the diorama slightly above the detected surface
+        Matrix.translateM(out, 0, 0f, ISLAND_FLOAT_HEIGHT, 0f)
+
+        // User yaw
+        if (abs(ar.userYawDeg) > 0.01f) {
+            Matrix.rotateM(out, 0, ar.userYawDeg, 0f, 1f, 0f)
+        }
+
+        // Voxel units → meters, then pinch scale (1.0 = tabletop diorama)
+        val vox = islandVoxelScale()
+        val s = vox * ar.userScale
+        Matrix.scaleM(out, 0, s, s, s)
+
+        // Centre the voxel island on its XZ midpoint, base at y=0
+        Matrix.translateM(out, 0, -sim.world.centerX, 0f, -sim.world.centerZ)
+    }
+
+    /** Maps one voxel block to meters so the island is [ISLAND_PHYSICAL_SIZE] wide. */
+    private fun islandVoxelScale(): Float {
+        val span = maxOf(sim.world.sizeX, sim.world.sizeZ).toFloat().coerceAtLeast(1f)
+        return ISLAND_PHYSICAL_SIZE / span
     }
 
     private fun drawSceneMeshes(
@@ -261,32 +288,29 @@ class SceneRenderer(
     private fun drawReticle() {
         val mesh = reticleMesh ?: return
         val prog = sceneProgram ?: return
-        Matrix.setIdentityM(tmpA, 0)
-        ar.reticle.pose?.toMatrix(tmpB, 0)
-        if (ar.reticle.hasPose && ar.reticle.pose != null) {
-            Matrix.multiplyMM(tmpA, 0, tmpB, 0, tmpA, 0)
-            Matrix.translateM(tmpA, 0, 0f, 0.012f, 0f)
-            val pulse = 1f + 0.03f * kotlin.math.sin(elapsed * 2.5f)
-            Matrix.scaleM(tmpA, 0, pulse, 1f, pulse)
-            Matrix.multiplyMM(mvp, 0, projection, 0, view, 0)
-            val full = FloatArray(16)
-            Matrix.multiplyMM(full, 0, mvp, 0, tmpA, 0)
+        ar.reticle.pose?.toMatrix(tmpA, 0) ?: return
+        Matrix.translateM(tmpA, 0, 0f, 0.012f, 0f)
+        val pulse = 1f + 0.03f * kotlin.math.sin(elapsed * 2.5f)
+        Matrix.scaleM(tmpA, 0, pulse, 1f, pulse)
 
-            val prog2 = sceneProgram ?: return
-            prog2.use()
-            prog2.setMat4("uMvp", full)
-            prog2.setMat4("uModel", tmpA)
-            prog2.setVec3("uLightDir", 0.3f, 1f, 0.2f)
-            prog2.setVec3("uLightColor", 1f, 1f, 1f)
-            prog2.setFloat("uAmbient", 1f)
-            prog2.setVec3("uSkyTint", 0.4f, 0.9f, 0.85f)
-            prog2.setFloat("uTime", elapsed)
-            prog2.setFloat("uAlpha", 0.85f)
-            prog2.setFloat("uWaterPass", 0f)
-            prog2.setVec3("uEmissive", 0.25f, 0.85f, 0.8f)
-            prog2.setFloat("uEmissiveBoost", 0.55f)
-            mesh.draw()
-        }
+        val pv = FloatArray(16)
+        val full = FloatArray(16)
+        Matrix.multiplyMM(pv, 0, projection, 0, view, 0)
+        Matrix.multiplyMM(full, 0, pv, 0, tmpA, 0)
+
+        prog.use()
+        prog.setMat4("uMvp", full)
+        prog.setMat4("uModel", tmpA)
+        prog.setVec3("uLightDir", 0.3f, 1f, 0.2f)
+        prog.setVec3("uLightColor", 1f, 1f, 1f)
+        prog.setFloat("uAmbient", 1f)
+        prog.setVec3("uSkyTint", 0.4f, 0.9f, 0.85f)
+        prog.setFloat("uTime", elapsed)
+        prog.setFloat("uAlpha", 0.85f)
+        prog.setFloat("uWaterPass", 0f)
+        prog.setVec3("uEmissive", 0.25f, 0.85f, 0.8f)
+        prog.setFloat("uEmissiveBoost", 0.55f)
+        mesh.draw()
     }
 
     // ------------------------------------------------------------------
@@ -357,12 +381,15 @@ class SceneRenderer(
 
     private fun updateCameraUv(frame: Frame) {
         try {
+            cameraDisplayUv.position(0)
+            cameraTexUv.position(0)
             frame.transformCoordinates2d(
                 Coordinates2d.OPENGL_NORMALIZED_DEVICE_COORDINATES,
                 cameraDisplayUv,
                 Coordinates2d.TEXTURE_NORMALIZED,
                 cameraTexUv
             )
+            cameraDisplayUv.position(0)
             cameraTexUv.position(0)
             cameraUvDirty = true
         } catch (_: Exception) {
@@ -388,6 +415,8 @@ class SceneRenderer(
         GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
         GLES30.glBindVertexArray(0)
         GLES30.glEnable(GLES30.GL_DEPTH_TEST)
+        // Camera pass does not write depth — clear it before 3D
+        GLES30.glClear(GLES30.GL_DEPTH_BUFFER_BIT)
     }
 
     // ------------------------------------------------------------------
