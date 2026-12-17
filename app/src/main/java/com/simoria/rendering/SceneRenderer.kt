@@ -38,14 +38,16 @@ class SceneRenderer(
         private const val TAG = "SimoriaAR"
 
         /**
-         * Physical longest-axis size of the island in meters when user scale = 1.
-         * Voxel coordinates are ~28 blocks; ARCore is meters — without this
-         * the camera sits inside a multi-meter mesh (reads as blur/zoom).
+         * Physical longest-axis size of the island in meters at userScale = 1.
+         * Default userScale is 0.5 → ~0.28 m tabletop, camera never inside the mesh.
          */
         const val ISLAND_PHYSICAL_SIZE = 0.55f
 
         /** How far the diorama floats above the detected table (meters). */
         const val ISLAND_FLOAT_HEIGHT = 0.025f
+
+        /** Camera background is the live feed only — never a skybox/mesh. */
+        private const val DRAW_WORLD_ONLY_WHEN_PLACED = true
     }
 
     private var sceneProgram: ShaderProgram? = null
@@ -132,7 +134,8 @@ class SceneRenderer(
         GLES30.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
         GLES30.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
         GLES30.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
-        ar.cameraTextureId = cameraTexId
+        // Bind + resume immediately so ARCore starts writing camera frames.
+        ar.onCameraTextureReady(cameraTexId)
 
         buildCameraQuad()
         buildReticle()
@@ -194,7 +197,9 @@ class SceneRenderer(
         val ldz = day.lightDirZ * 0.6f + lightDir[2] * 0.4f
 
         // --- Matrices ----------------------------------------------------
-        if (frame != null && frame.camera.trackingState == TrackingState.TRACKING) {
+        // Always prefer ARCore's camera projection so the background FOV
+        // matches the live feed (no extra digital zoom).
+        if (frame != null) {
             frame.camera.getProjectionMatrix(projection, 0, 0.06f, 48f)
             frame.camera.getViewMatrix(view, 0)
         } else {
@@ -212,18 +217,21 @@ class SceneRenderer(
             rebuildTerrain()
             terrainDirty = false
         }
-        rebuildEntities(snap)
+        // Skip entity GPU rebuild while the island is hidden.
+        if (ar.isPlaced) {
+            rebuildEntities(snap)
+        }
 
         // --- Draw ----------------------------------------------------------
         GLES30.glDepthMask(true)
         GLES30.glEnable(GLES30.GL_DEPTH_TEST)
         GLES30.glDisable(GLES30.GL_CULL_FACE)
 
-        if (!ar.isPlaced) {
-            // Camera feed + reticle only — never draw the island while
-            // searching for a surface (it would occlude the room at origin).
+        if (!ar.isPlaced && DRAW_WORLD_ONLY_WHEN_PLACED) {
+            // Camera feed + reticle ONLY. Never draw terrain/entities/water
+            // at the origin — that puts the camera inside the map.
             drawReticle()
-        } else {
+        } else if (ar.isPlaced) {
             drawSceneMeshes(snap, ldx, ldy, ldz, lr, lg, lb, amb, day.skyTintR, day.skyTintG, day.skyTintB)
         }
     }
@@ -232,23 +240,23 @@ class SceneRenderer(
         Matrix.setIdentityM(out, 0)
         val a = ar.anchor
         if (a == null || a.trackingState != TrackingState.TRACKING || !ar.isPlaced) {
+            // Identity model with no draw = camera is never inside the island.
             return
         }
 
         a.pose.toMatrix(tmpB, 0)
         Matrix.multiplyMM(out, 0, tmpB, 0, out, 0)
 
-        // Float the diorama slightly above the detected surface
+        // Sit on the table, floating slightly above the detected surface
         Matrix.translateM(out, 0, 0f, ISLAND_FLOAT_HEIGHT, 0f)
 
-        // User yaw
         if (abs(ar.userYawDeg) > 0.01f) {
             Matrix.rotateM(out, 0, ar.userYawDeg, 0f, 1f, 0f)
         }
 
-        // Voxel units → meters, then pinch scale (1.0 = tabletop diorama)
+        // Default userScale = 0.5 → half-size diorama (normal tabletop framing)
         val vox = islandVoxelScale()
-        val s = vox * ar.userScale
+        val s = (vox * ar.userScale).coerceIn(0.002f, 0.04f)
         Matrix.scaleM(out, 0, s, s, s)
 
         // Centre the voxel island on its XZ midpoint, base at y=0
@@ -395,19 +403,44 @@ class SceneRenderer(
     }
 
     private fun updateCameraUv(frame: Frame) {
+        // Keep safe full-quad UVs unless ARCore gives us valid ones.
+        val fallback = floatArrayOf(0f, 1f, 1f, 1f, 0f, 0f, 1f, 0f)
         try {
             cameraDisplayUv.position(0)
+            cameraDisplayUv.rewind()
             cameraTexUv.position(0)
+            cameraTexUv.rewind()
             frame.transformCoordinates2d(
                 Coordinates2d.OPENGL_NORMALIZED_DEVICE_COORDINATES,
                 cameraDisplayUv,
                 Coordinates2d.TEXTURE_NORMALIZED,
                 cameraTexUv
             )
-            cameraDisplayUv.position(0)
-            cameraTexUv.position(0)
+            cameraDisplayUv.rewind()
+            cameraTexUv.rewind()
+
+            // Validate — a zeroed/stale transform samples one texel (flat fog).
+            var ok = true
+            var sum = 0f
+            val sample = FloatArray(8)
+            cameraTexUv.get(sample)
+            cameraTexUv.rewind()
+            for (v in sample) {
+                if (v.isNaN() || v.isInfinite()) ok = false
+                sum += kotlin.math.abs(v)
+            }
+            if (!ok || sum < 1e-3f) {
+                Log.w(TAG, "updateCameraUv: rejecting bad UVs (sum=$sum), using fallback")
+                cameraTexUv.put(fallback)
+                cameraTexUv.rewind()
+            }
             cameraUvDirty = true
-        } catch (_: Exception) {
+        } catch (t: Exception) {
+            Log.w(TAG, "updateCameraUv: transform failed, using fallback", t)
+            cameraTexUv.rewind()
+            cameraTexUv.put(fallback)
+            cameraTexUv.rewind()
+            cameraUvDirty = true
         }
     }
 
@@ -437,6 +470,7 @@ class SceneRenderer(
         GLES30.glBindVertexArray(cameraQuadVao)
         GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
         GLES30.glBindVertexArray(0)
+        GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, 0)
 
         GLES30.glDepthMask(true)
         GLES30.glEnable(GLES30.GL_DEPTH_TEST)

@@ -77,11 +77,23 @@ class ARWorldController(private val context: Context) {
     var userYawDeg: Float = 0f
         private set
 
+    /**
+     * Model scale applied to the island. 1.0 = full [com.simoria.rendering.SceneRenderer.ISLAND_PHYSICAL_SIZE].
+     * Default 0.5 keeps the diorama at half physical size so the camera is
+     * never inside the mesh and the framing reads as normal tabletop AR.
+     */
     @Volatile
-    var userScale: Float = 1f
+    var userScale: Float = DEFAULT_USER_SCALE
         private set
 
-    private var gestureScale = 1f
+    private var gestureScale = DEFAULT_USER_SCALE
+
+    companion object {
+        private const val TAG = "SimoriaAR"
+        const val DEFAULT_USER_SCALE = 0.5f
+        const val MIN_USER_SCALE = 0.25f
+        const val MAX_USER_SCALE = 1.8f
+    }
 
     var onPlaced: (() -> Unit)? = null
     var onReset: (() -> Unit)? = null
@@ -202,6 +214,29 @@ class ARWorldController(private val context: Context) {
     // Frame loop (GL thread)
     // ------------------------------------------------------------------
 
+    /**
+     * Called from the GL thread after the OES camera texture exists.
+     * Binds it to the session and ensures the camera is running.
+     */
+    fun onCameraTextureReady(textureId: Int) {
+        cameraTextureId = textureId
+        val s = session ?: return
+        try {
+            s.setCameraTextureName(textureId)
+            lastCameraTextureBound = true
+            Log.i(TAG, "onCameraTextureReady: bound tex=$textureId, resuming session")
+        } catch (t: Exception) {
+            Log.e(TAG, "onCameraTextureReady: setCameraTextureName failed", t)
+        }
+        // Some devices only produce camera frames after resume + texture bind.
+        try {
+            s.resume()
+            tracking = Tracking.READY
+        } catch (t: Exception) {
+            Log.w(TAG, "onCameraTextureReady: resume failed", t)
+        }
+    }
+
     fun updateFrame(viewportWidth: Int, viewportHeight: Int): Frame? {
         val s = session
         if (s == null) {
@@ -308,8 +343,8 @@ class ARWorldController(private val context: Context) {
             anchor = s.createAnchor(pose)
             isPlaced = true
             userYawDeg = 0f
-            userScale = 1f
-            gestureScale = 1f
+            userScale = DEFAULT_USER_SCALE
+            gestureScale = DEFAULT_USER_SCALE
             onPlaced?.invoke()
             true
         } catch (_: Exception) {
@@ -325,8 +360,8 @@ class ARWorldController(private val context: Context) {
         anchor = null
         isPlaced = false
         userYawDeg = 0f
-        userScale = 1f
-        gestureScale = 1f
+        userScale = DEFAULT_USER_SCALE
+        gestureScale = DEFAULT_USER_SCALE
         reticle = ReticleState(false, null)
         onReset?.invoke()
     }
@@ -360,7 +395,7 @@ class ARWorldController(private val context: Context) {
 
                 override fun onScale(detector: ScaleGestureDetector): Boolean {
                     val factor = detector.scaleFactor
-                    gestureScale = (gestureScale * factor).coerceIn(0.45f, 2.6f)
+                    gestureScale = (gestureScale * factor).coerceIn(MIN_USER_SCALE, MAX_USER_SCALE)
                     userScale = gestureScale
                     return true
                 }
@@ -439,9 +474,5 @@ class ARWorldController(private val context: Context) {
         } catch (_: Exception) {
             android.view.Surface.ROTATION_0
         }
-    }
-
-    companion object {
-        private const val TAG = "SimoriaAR"
     }
 }

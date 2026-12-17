@@ -99,7 +99,9 @@ in vec2 vUv;
 uniform samplerExternalOES uCameraTex;
 out vec4 fragColor;
 void main() {
-    fragColor = texture(uCameraTex, vUv);
+    vec4 c = texture(uCameraTex, vUv);
+    // Force opaque — external OES alpha is not meaningful and can wash the feed.
+    fragColor = vec4(c.rgb, 1.0);
 }
 """.trimIndent()
 
