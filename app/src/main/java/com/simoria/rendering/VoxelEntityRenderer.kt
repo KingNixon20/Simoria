@@ -5,13 +5,20 @@ import com.simoria.simulation.SimTypes.AnimalSnapshot
 import com.simoria.simulation.SimTypes.ParticleSnapshot
 import com.simoria.simulation.SimTypes.VillagerSnapshot
 import com.simoria.world.VoxelMeshBuilder
+import com.simoria.world.VoxelTerrainGenerator
+import kotlin.math.PI
+import kotlin.math.abs
+import kotlin.math.cos
+import kotlin.math.sin
 
 /**
- * Builds and draws miniaturized voxel entities — villagers (board-game pawns),
- * animals (compact silhouettes), campfire blocks, clouds, and particles.
+ * Builds and draws miniature voxel entities — villagers (blocky pawns built
+ * from small cubes), animals (voxel silhouettes), campfire flames, clouds,
+ * and particles.
  *
  * Entity geometry is rebuilt every frame from interpolated sim snapshots.
- * Pure mesh assembly — GL upload is handled by the caller / [GLMesh].
+ * All boxes are appended to one [VoxelMeshBuilder.BoxBatch] so per-frame
+ * rebuilds stay cheap despite the higher voxel detail.
  */
 class VoxelEntityRenderer {
 
@@ -26,6 +33,9 @@ class VoxelEntityRenderer {
 
     private val skinColor = floatArrayOf(0.86f, 0.72f, 0.58f)
     private val hairColor = floatArrayOf(0.28f, 0.22f, 0.18f)
+    private val legColor = floatArrayOf(0.28f, 0.24f, 0.22f)
+    private val emberColor = floatArrayOf(1f, 0.55f, 0.22f)
+    private val flameCore = floatArrayOf(1f, 0.82f, 0.45f)
 
     /**
      * Assemble a full entity batch: villagers + animals + particles + clouds.
@@ -38,247 +48,192 @@ class VoxelEntityRenderer {
         clouds: List<CloudQuad>,
         campfires: List<FloatArray>
     ): VoxelMeshBuilder.MeshData {
-        var mesh = VoxelMeshBuilder.MeshData(FloatArray(0), IntArray(0), 0)
+        val batch = VoxelMeshBuilder.BoxBatch(256)
 
-        villagers.forEach { v ->
-            mesh = VoxelMeshBuilder.merge(mesh, buildVillager(v))
-        }
-        animals.forEach { a ->
-            mesh = VoxelMeshBuilder.merge(mesh, buildAnimal(a))
-        }
-        campfires.forEach { p ->
-            mesh = VoxelMeshBuilder.merge(mesh, buildCampfireGlow(p[0], p[1], p[2]))
-        }
-        clouds.forEach { c ->
-            mesh = VoxelMeshBuilder.merge(mesh, buildCloud(c))
-        }
+        villagers.forEach { addVillager(batch, it) }
+        animals.forEach { addAnimal(batch, it) }
+        campfires.forEach { addCampfireGlow(batch, it[0], it[1], it[2]) }
+        clouds.forEach { addCloud(batch, it) }
         particles.forEach { p ->
-            if (p.a > 0.02f) {
-                mesh = VoxelMeshBuilder.merge(mesh, buildParticle(p))
-            }
+            if (p.a > 0.02f) addParticle(batch, p)
         }
-        return mesh
+        return batch.toMesh()
     }
 
-    /** Tiny 2–3 block tall pawn: legs, tunic body, head. */
-    fun buildVillager(v: VillagerSnapshot): VoxelMeshBuilder.MeshData {
+    /** Voxel-built pawn: 2 cubes wide × 5 cubes tall. */
+    private fun addVillager(batch: VoxelMeshBuilder.BoxBatch, v: VillagerSnapshot) {
         val cloth = villagerCloths[v.id % villagerCloths.size]
-        val bob = if (v.moving) kotlin.math.sin(v.bobPhase) * 0.035f else 0f
-        val swing = if (v.moving) kotlin.math.sin(v.bobPhase) * 0.08f else 0f
+        val clothDark = floatArrayOf(cloth[0] * 0.82f, cloth[1] * 0.82f, cloth[2] * 0.82f)
+        val bob = if (v.moving) sin(v.bobPhase) * 0.07f else 0f
+        val swing = if (v.moving) sin(v.bobPhase) * 0.14f else 0f
         val baseY = v.y + bob
 
-        var mesh = VoxelMeshBuilder.MeshData(FloatArray(0), IntArray(0), 0)
+        val leftX = v.x - VOX_HALF
+        val rightX = v.x + VOX_HALF
+        fun row(j: Int) = baseY + (j + 0.5f) * VOX
 
-        // Legs (0.28 tall)
-        mesh = VoxelMeshBuilder.merge(
-            mesh,
-            VoxelMeshBuilder.buildBox(
-                v.x - 0.11f + swing, baseY + 0.14f, v.z,
-                0.18f, 0.28f, 0.18f,
-                floatArrayOf(0.28f, 0.24f, 0.22f)
-            )
-        )
-        mesh = VoxelMeshBuilder.merge(
-            mesh,
-            VoxelMeshBuilder.buildBox(
-                v.x + 0.11f - swing, baseY + 0.14f, v.z,
-                0.18f, 0.28f, 0.18f,
-                floatArrayOf(0.28f, 0.24f, 0.22f)
-            )
-        )
+        // Legs (row 0)
+        batch.addBox(leftX, row(0), v.z + swing, 0.4f, VOX, 0.4f, legColor)
+        batch.addBox(rightX, row(0), v.z - swing, 0.4f, VOX, 0.4f, legColor)
 
-        // Tunic body (0.42)
-        mesh = VoxelMeshBuilder.merge(
-            mesh,
-            VoxelMeshBuilder.buildBox(
-                v.x, baseY + 0.48f, v.z,
-                0.42f, 0.42f, 0.30f,
-                cloth
-            )
-        )
+        // Tunic body (rows 1–2)
+        for (j in 1..2) {
+            batch.addBox(leftX, row(j), v.z, VOX, VOX, 0.44f, cloth)
+            batch.addBox(rightX, row(j), v.z, VOX, VOX, 0.44f, cloth)
+        }
 
-        // Arms
-        mesh = VoxelMeshBuilder.merge(
-            mesh,
-            VoxelMeshBuilder.buildBox(
-                v.x - 0.28f, baseY + 0.48f + swing * 0.4f, v.z,
-                0.12f, 0.34f, 0.14f,
-                cloth
-            )
-        )
-        mesh = VoxelMeshBuilder.merge(
-            mesh,
-            VoxelMeshBuilder.buildBox(
-                v.x + 0.28f, baseY + 0.48f - swing * 0.4f, v.z,
-                0.12f, 0.34f, 0.14f,
-                cloth
-            )
-        )
+        // Arms outside the body
+        val armX = VOX * 1.5f
+        batch.addBox(v.x - armX, row(2) + swing * 0.4f, v.z, 0.38f, VOX, 0.38f, clothDark)
+        batch.addBox(v.x + armX, row(2) - swing * 0.4f, v.z, 0.38f, VOX, 0.38f, clothDark)
 
-        // Head
-        mesh = VoxelMeshBuilder.merge(
-            mesh,
-            VoxelMeshBuilder.buildBox(
-                v.x, baseY + 0.86f, v.z,
-                0.34f, 0.32f, 0.32f,
-                skinColor
-            )
-        )
-        // Hair cap
-        mesh = VoxelMeshBuilder.merge(
-            mesh,
-            VoxelMeshBuilder.buildBox(
-                v.x, baseY + 1.02f, v.z,
-                0.36f, 0.12f, 0.34f,
-                hairColor
-            )
-        )
+        // Head (row 3)
+        batch.addBox(leftX, row(3), v.z, VOX, VOX, 0.46f, skinColor)
+        batch.addBox(rightX, row(3), v.z, VOX, VOX, 0.46f, skinColor)
 
-        return mesh
+        // Hair cap (row 4)
+        batch.addBox(leftX, row(4), v.z, 0.52f, VOX, 0.5f, hairColor)
+        batch.addBox(rightX, row(4), v.z, 0.52f, VOX, 0.5f, hairColor)
     }
 
-    /** 3–5 block voxel silhouette depending on kind. */
-    fun buildAnimal(a: AnimalSnapshot): VoxelMeshBuilder.MeshData {
-        val hop = if (a.moving) kotlin.math.abs(kotlin.math.sin(a.hopPhase)) * 0.05f else 0f
+    /** Voxel quadruped built from 0.5-unit cubes along the yaw direction. */
+    private fun addAnimal(batch: VoxelMeshBuilder.BoxBatch, a: AnimalSnapshot) {
+        val hop = if (a.moving) abs(sin(a.hopPhase)) * 0.1f else 0f
         val baseY = a.y + hop
 
         val body: FloatArray
         val leg: FloatArray
         val head: FloatArray
-        val bodyW: Float
-        val bodyH: Float
-        val bodyL: Float
-        val legH: Float
-        val headS: Float
+        val lengthCols: Int
+        val bodyRows: Int
+        val legRows: Int
 
         when (a.kind) {
             AnimalKind.SHEEP -> {
                 body = floatArrayOf(0.92f, 0.90f, 0.84f)
                 leg = floatArrayOf(0.45f, 0.40f, 0.36f)
                 head = floatArrayOf(0.55f, 0.50f, 0.46f)
-                bodyW = 0.55f; bodyH = 0.42f; bodyL = 0.70f; legH = 0.28f; headS = 0.28f
+                lengthCols = 3; bodyRows = 2; legRows = 1
             }
             AnimalKind.DEER -> {
                 body = floatArrayOf(0.72f, 0.55f, 0.38f)
                 leg = floatArrayOf(0.48f, 0.38f, 0.28f)
                 head = floatArrayOf(0.70f, 0.55f, 0.38f)
-                bodyW = 0.42f; bodyH = 0.40f; bodyL = 0.78f; legH = 0.42f; headS = 0.26f
+                lengthCols = 3; bodyRows = 2; legRows = 2
             }
             AnimalKind.WOLF -> {
                 body = floatArrayOf(0.42f, 0.44f, 0.48f)
                 leg = floatArrayOf(0.28f, 0.30f, 0.34f)
                 head = floatArrayOf(0.38f, 0.40f, 0.44f)
-                bodyW = 0.40f; bodyH = 0.36f; bodyL = 0.72f; legH = 0.32f; headS = 0.30f
+                lengthCols = 3; bodyRows = 2; legRows = 1
             }
             AnimalKind.FOX -> {
                 body = floatArrayOf(0.72f, 0.38f, 0.28f)
                 leg = floatArrayOf(0.35f, 0.24f, 0.20f)
                 head = floatArrayOf(0.78f, 0.42f, 0.30f)
-                bodyW = 0.34f; bodyH = 0.30f; bodyL = 0.62f; legH = 0.28f; headS = 0.26f
+                lengthCols = 2; bodyRows = 1; legRows = 1
+            }
+            AnimalKind.RABBIT -> {
+                body = floatArrayOf(0.80f, 0.72f, 0.62f)
+                leg = floatArrayOf(0.52f, 0.44f, 0.36f)
+                head = floatArrayOf(0.84f, 0.76f, 0.66f)
+                lengthCols = 2; bodyRows = 1; legRows = 1
+            }
+            AnimalKind.CAMEL -> {
+                body = floatArrayOf(0.80f, 0.68f, 0.46f)
+                leg = floatArrayOf(0.62f, 0.52f, 0.36f)
+                head = floatArrayOf(0.76f, 0.64f, 0.44f)
+                lengthCols = 4; bodyRows = 2; legRows = 3
             }
         }
 
-        var mesh = VoxelMeshBuilder.MeshData(FloatArray(0), IntArray(0), 0)
+        val yawRad = a.yaw * PI.toFloat() / 180f
+        val fx = sin(yawRad)
+        val fz = cos(yawRad)
+        // Right vector perpendicular to forward in the XZ plane
+        val rx = fz
+        val rz = -fx
 
-        // Body
-        mesh = VoxelMeshBuilder.merge(
-            mesh,
-            VoxelMeshBuilder.buildBox(
-                a.x, baseY + legH + bodyH * 0.5f, a.z,
-                bodyW, bodyH, bodyL,
-                body
+        val widthCols = 2
+        val halfW = (widthCols - 1) * 0.5f * VOX
+        val bodyBaseY = legRows * VOX
+
+        fun put(ox: Float, oy: Float, oz: Float, sx: Float, sy: Float, sz: Float, color: FloatArray) {
+            batch.addBox(
+                a.x + rx * ox + fx * oz,
+                baseY + oy,
+                a.z + rz * ox + fz * oz,
+                sx, sy, sz,
+                color
             )
-        )
+        }
 
-        // Legs
-        val lx = bodyW * 0.35f
-        val lz = bodyL * 0.32f
+        // Legs (four corners, one cube column per leg row)
+        val legZ = (lengthCols - 1) * 0.5f * VOX
         for (sx in intArrayOf(-1, 1)) {
             for (sz in intArrayOf(-1, 1)) {
-                mesh = VoxelMeshBuilder.merge(
-                    mesh,
-                    VoxelMeshBuilder.buildBox(
-                        a.x + sx * lx, baseY + legH * 0.5f, a.z + sz * lz,
-                        0.14f, legH, 0.14f,
-                        leg
+                for (j in 0 until legRows) {
+                    put(
+                        sx * halfW, (j + 0.5f) * VOX, sz * legZ,
+                        0.4f, VOX, 0.4f, leg
                     )
-                )
+                }
             }
         }
 
-        // Head (facing +Z local — yaw applied by caller matrix, or we offset in +Z)
-        val dirX = kotlin.math.sin(a.yaw * Math.PI.toFloat() / 180f)
-        val dirZ = kotlin.math.cos(a.yaw * Math.PI.toFloat() / 180f)
-        val hx = a.x + dirX * (bodyL * 0.5f + headS * 0.35f)
-        val hz = a.z + dirZ * (bodyL * 0.5f + headS * 0.35f)
-        mesh = VoxelMeshBuilder.merge(
-            mesh,
-            VoxelMeshBuilder.buildBox(
-                hx, baseY + legH + bodyH * 0.85f, hz,
-                headS, headS, headS * 1.1f,
-                head
-            )
-        )
+        // Body block
+        for (k in 0 until lengthCols) {
+            val oz = (k - (lengthCols - 1) * 0.5f) * VOX
+            for (i in 0 until widthCols) {
+                val ox = (i - (widthCols - 1) * 0.5f) * VOX
+                for (j in 0 until bodyRows) {
+                    put(
+                        ox, bodyBaseY + (j + 0.5f) * VOX, oz,
+                        VOX, VOX, VOX, body
+                    )
+                }
+            }
+        }
+
+        // Head
+        val ozHead = lengthCols * 0.25f + 0.25f
+        val headY = bodyBaseY + bodyRows * VOX - 0.25f
+        put(0f, headY, ozHead, VOX, VOX, VOX, head)
 
         // Tail nub
-        val tx = a.x - dirX * (bodyL * 0.55f)
-        val tz = a.z - dirZ * (bodyL * 0.55f)
-        mesh = VoxelMeshBuilder.merge(
-            mesh,
-            VoxelMeshBuilder.buildBox(
-                tx, baseY + legH + bodyH * 0.7f, tz,
-                0.12f, 0.12f, 0.22f,
-                leg
-            )
-        )
-
-        return mesh
+        put(0f, headY - 0.1f, -ozHead, 0.35f, 0.35f, 0.4f, leg)
     }
 
-    fun buildCampfireGlow(x: Float, y: Float, z: Float): VoxelMeshBuilder.MeshData {
-        return VoxelMeshBuilder.merge(
-            VoxelMeshBuilder.buildBox(
-                x + 0.5f, y + 0.12f, z + 0.5f,
-                0.55f, 0.18f, 0.55f,
-                floatArrayOf(0.35f, 0.22f, 0.14f)
-            ),
-            VoxelMeshBuilder.buildBox(
-                x + 0.5f, y + 0.32f, z + 0.5f,
-                0.28f, 0.28f, 0.28f,
-                floatArrayOf(1f, 0.55f, 0.22f, 1f),
-                ao = 1.15f
-            )
-        )
+    private fun addCampfireGlow(batch: VoxelMeshBuilder.BoxBatch, x: Float, y: Float, z: Float) {
+        val s = VoxelTerrainGenerator.RESOLUTION.toFloat()
+        val cx = x + s * 0.5f
+        val cz = z + s * 0.5f
+        val top = y + s * 2f
+        batch.addBox(cx, top + 0.35f, cz, 0.5f, 0.35f, 0.5f, emberColor, ao = 1.15f)
+        batch.addBox(cx, top + 0.62f, cz, 0.24f, 0.28f, 0.24f, flameCore, ao = 1.2f)
     }
 
-    fun buildCloud(c: CloudQuad): VoxelMeshBuilder.MeshData {
-        var mesh = VoxelMeshBuilder.buildBox(
+    private fun addCloud(batch: VoxelMeshBuilder.BoxBatch, c: CloudQuad) {
+        batch.addBox(
             c.x, c.y, c.z,
             c.scale * 1.8f, c.scale * 0.45f, c.scale * 1.1f,
             floatArrayOf(0.96f, 0.97f, 0.98f, 0.82f),
             ao = 1f
         )
-        mesh = VoxelMeshBuilder.merge(
-            mesh,
-            VoxelMeshBuilder.buildBox(
-                c.x + c.scale * 0.6f, c.y + c.scale * 0.18f, c.z - c.scale * 0.2f,
-                c.scale * 1.1f, c.scale * 0.38f, c.scale * 0.9f,
-                floatArrayOf(0.94f, 0.96f, 0.98f, 0.78f)
-            )
+        batch.addBox(
+            c.x + c.scale * 0.6f, c.y + c.scale * 0.18f, c.z - c.scale * 0.2f,
+            c.scale * 1.1f, c.scale * 0.38f, c.scale * 0.9f,
+            floatArrayOf(0.94f, 0.96f, 0.98f, 0.78f)
         )
-        mesh = VoxelMeshBuilder.merge(
-            mesh,
-            VoxelMeshBuilder.buildBox(
-                c.x - c.scale * 0.55f, c.y + c.scale * 0.12f, c.z + c.scale * 0.15f,
-                c.scale * 0.9f, c.scale * 0.35f, c.scale * 0.8f,
-                floatArrayOf(0.92f, 0.95f, 0.97f, 0.75f)
-            )
+        batch.addBox(
+            c.x - c.scale * 0.55f, c.y + c.scale * 0.12f, c.z + c.scale * 0.15f,
+            c.scale * 0.9f, c.scale * 0.35f, c.scale * 0.8f,
+            floatArrayOf(0.92f, 0.95f, 0.97f, 0.75f)
         )
-        return mesh
     }
 
-    fun buildParticle(p: ParticleSnapshot): VoxelMeshBuilder.MeshData {
-        return VoxelMeshBuilder.buildBox(
+    private fun addParticle(batch: VoxelMeshBuilder.BoxBatch, p: ParticleSnapshot) {
+        batch.addBox(
             p.x, p.y, p.z,
             p.size, p.size, p.size,
             floatArrayOf(p.r, p.g, p.b, p.a)
@@ -291,4 +246,10 @@ class VoxelEntityRenderer {
         val z: Float,
         val scale: Float
     )
+
+    companion object {
+        /** Entity voxel size in world units (half of a terrain block). */
+        private const val VOX = 0.5f
+        private const val VOX_HALF = VOX * 0.5f
+    }
 }

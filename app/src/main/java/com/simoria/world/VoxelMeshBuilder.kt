@@ -70,26 +70,29 @@ object VoxelMeshBuilder {
         )
     )
 
-    // Tangents used for AO sampling around each face corner.
-    // For each face, for each of 4 corners: two neighbour offsets in the face plane.
     private fun buildWorld(
         world: TerrainWorld,
-        includeWater: Boolean
+        includeWater: Boolean,
+        minX: Int,
+        maxX: Int,
+        minZ: Int,
+        maxZ: Int
     ): MeshData {
-        val verts = ArrayList<Float>(64 * 1024)
-        val idx = ArrayList<Int>(64 * 1024)
+        // Primitive growable buffers — no boxing/allocation per vertex.
+        var verts = FloatArray(16 * 1024)
+        var vertSize = 0
+        var idx = IntArray(6 * 1024)
+        var idxSize = 0
         val rgba = FloatArray(4)
 
         for (y in 0 until world.sizeY) {
-            for (z in 0 until world.sizeZ) {
-                for (x in 0 until world.sizeX) {
+            for (z in minZ until maxZ) {
+                for (x in minX until maxX) {
                     val type = world.getBlock(x, y, z)
                     if (type == BlockType.AIR) continue
                     if (type.isLiquid != includeWater) continue
-                    // Foliage / tiny props are drawn as full cubes here;
-                    // entity props handle their own detail.
 
-                    for (face in 0 until 5 + 1) {
+                    for (face in 0..5) {
                         val n = FACE_NORMALS[face]
                         val nx = x + n[0]
                         val ny = y + n[1]
@@ -98,31 +101,57 @@ object VoxelMeshBuilder {
                         // Don't emit water faces against solid that already covers
                         if (type.isLiquid && world.isSolid(nx, ny, nz)) continue
 
+                        val neededVerts = vertSize + 4 * FLOATS_PER_VERTEX
+                        if (neededVerts > verts.size) {
+                            verts = verts.copyOf(maxOf(neededVerts, verts.size * 2))
+                        }
+                        if (idxSize + 6 > idx.size) {
+                            idx = idx.copyOf(maxOf(idxSize + 6, idx.size * 2))
+                        }
                         emitFace(
-                            verts, idx, world, type, x, y, z, face, rgba
+                            verts, idx, vertSize, idxSize, world, type, x, y, z, face, rgba
                         )
+                        vertSize = neededVerts
+                        idxSize += 6
                     }
                 }
             }
         }
 
         return MeshData(
-            vertices = verts.toFloatArray(),
-            indices = idx.toIntArray(),
-            vertexCount = verts.size / FLOATS_PER_VERTEX
+            vertices = verts.copyOf(vertSize),
+            indices = idx.copyOf(idxSize),
+            vertexCount = vertSize / FLOATS_PER_VERTEX
         )
     }
 
-    fun build(world: TerrainWorld): WorldMeshes {
+    /**
+     * Build opaque + water meshes for the XZ region [minX, maxX) × [minZ, maxZ).
+     * Neighbour lookups still see the full [world], so chunk seams stay closed.
+     */
+    fun buildRegion(
+        world: TerrainWorld,
+        minX: Int,
+        minZ: Int,
+        maxX: Int,
+        maxZ: Int
+    ): WorldMeshes {
         return WorldMeshes(
-            opaque = buildWorld(world, includeWater = false),
-            water = buildWorld(world, includeWater = true)
+            opaque = buildWorld(world, includeWater = false, minX, maxX, minZ, maxZ),
+            water = buildWorld(world, includeWater = true, minX, maxX, minZ, maxZ)
         )
+    }
+
+    /** Build the whole world as one pair of meshes (small worlds / tests). */
+    fun build(world: TerrainWorld): WorldMeshes {
+        return buildRegion(world, 0, 0, world.sizeX, world.sizeZ)
     }
 
     private fun emitFace(
-        verts: MutableList<Float>,
-        idx: MutableList<Int>,
+        verts: FloatArray,
+        idx: IntArray,
+        vertSize: Int,
+        idxSize: Int,
         world: TerrainWorld,
         type: BlockType,
         x: Int,
@@ -131,7 +160,7 @@ object VoxelMeshBuilder {
         face: Int,
         rgba: FloatArray
     ) {
-        val base = verts.size / FLOATS_PER_VERTEX
+        val base = vertSize / FLOATS_PER_VERTEX
         val corners = FACE_CORNERS[face]
         val n = FACE_NORMALS[face]
 
@@ -145,28 +174,40 @@ object VoxelMeshBuilder {
             else -> 0.88f   // -X / -Z
         }
 
+        var cursor = vertSize
+        val nxF = n[0].toFloat()
+        val nyF = n[1].toFloat()
+        val nzF = n[2].toFloat()
+        val alpha = if (type.isLiquid) 0.72f else rgba[3]
+
         for (ci in 0 until 4) {
             val c = corners[ci]
             val vx = (x + c[0]).toFloat()
             val vy = (y + c[1]).toFloat()
             val vz = (z + c[2]).toFloat()
 
-            val ao = vertexAo(world, x, y, z, face, c, n)
+            val ao = vertexAo(world, x, y, z, c, n)
             val aoMul = 0.55f + 0.45f * ao
 
-            val r = (rgba[0] * faceShade * aoMul).coerceIn(0f, 1f)
-            val g = (rgba[1] * faceShade * aoMul).coerceIn(0f, 1f)
-            val b = (rgba[2] * faceShade * aoMul).coerceIn(0f, 1f)
-            val a = if (type.isLiquid) 0.72f else rgba[3]
-
-            verts += vx; verts += vy; verts += vz
-            verts += n[0].toFloat(); verts += n[1].toFloat(); verts += n[2].toFloat()
-            verts += r; verts += g; verts += b; verts += a
+            verts[cursor++] = vx
+            verts[cursor++] = vy
+            verts[cursor++] = vz
+            verts[cursor++] = nxF
+            verts[cursor++] = nyF
+            verts[cursor++] = nzF
+            verts[cursor++] = (rgba[0] * faceShade * aoMul).coerceIn(0f, 1f)
+            verts[cursor++] = (rgba[1] * faceShade * aoMul).coerceIn(0f, 1f)
+            verts[cursor++] = (rgba[2] * faceShade * aoMul).coerceIn(0f, 1f)
+            verts[cursor++] = alpha
         }
 
         // Two triangles (0,1,2) (0,2,3)
-        idx += base; idx += base + 1; idx += base + 2
-        idx += base; idx += base + 2; idx += base + 3
+        idx[idxSize] = base
+        idx[idxSize + 1] = base + 1
+        idx[idxSize + 2] = base + 2
+        idx[idxSize + 3] = base
+        idx[idxSize + 4] = base + 2
+        idx[idxSize + 5] = base + 3
     }
 
     /**
@@ -178,59 +219,49 @@ object VoxelMeshBuilder {
         x: Int,
         y: Int,
         z: Int,
-        face: Int,
         corner: IntArray,
         normal: IntArray
     ): Float {
-        // Build two tangent axes orthogonal to the normal
-        val n = floatArrayOf(normal[0].toFloat(), normal[1].toFloat(), normal[2].toFloat())
-        var tx: Float
-        var ty: Float
-        var tz: Float
-        if (normal[1] == 0) {
-            tx = 0f; ty = 1f; tz = 0f
+        val nx = normal[0]
+        val ny = normal[1]
+        val nz = normal[2]
+
+        // Two tangent axes orthogonal to the normal
+        val tx: Int
+        val ty: Int
+        val tz: Int
+        if (ny == 0) {
+            tx = 0; ty = 1; tz = 0
         } else {
-            tx = 1f; ty = 0f; tz = 0f
+            tx = 1; ty = 0; tz = 0
         }
         // bitangent = n × t
-        val bx = n[1] * tz - n[2] * ty
-        val by = n[2] * tx - n[0] * tz
-        val bz = n[0] * ty - n[1] * tx
+        val bx = ny * tz - nz * ty
+        val by = nz * tx - nx * tz
+        val bz = nx * ty - ny * tx
 
-        // Corner sign in tangent/bitangent plane based on corner position on the unit cube
-        // Project corner offset onto axes
-        val cx = corner[0].toFloat() - 0.5f
-        val cy = corner[1].toFloat() - 0.5f
-        val cz = corner[2].toFloat() - 0.5f
+        // Corner sign in tangent/bitangent plane
+        val cx = corner[0] - 0.5f
+        val cy = corner[1] - 0.5f
+        val cz = corner[2] - 0.5f
 
-        val sT = signOf(cx * tx + cy * ty + cz * tz)
-        val sB = signOf(cx * bx + cy * by + cz * bz)
+        val st = if (cx * tx + cy * ty + cz * tz >= 0f) 1 else -1
+        val sb = if (cx * bx + cy * by + cz * bz >= 0f) 1 else -1
 
-        // Neighbour sample positions relative to the block
-        val dx = normal[0]
-        val dy = normal[1]
-        val dz = normal[2]
+        val tox = tx * st
+        val toy = ty * st
+        val toz = tz * st
+        val box = bx * sb
+        val boy = by * sb
+        val boz = bz * sb
 
-        val tOff = floatArrayOf(tx * sT, ty * sT, tz * sT)
-        val bOff = floatArrayOf(bx * sB, by * sB, bz * sB)
-
-        val side1 = occluded(
-            world,
-            x + dx + tOff[0].toInt(),
-            y + dy + tOff[1].toInt(),
-            z + dz + tOff[2].toInt()
-        )
-        val side2 = occluded(
-            world,
-            x + dx + bOff[0].toInt(),
-            y + dy + bOff[1].toInt(),
-            z + dz + bOff[2].toInt()
-        )
+        val side1 = occluded(world, x + nx + tox, y + ny + toy, z + nz + toz)
+        val side2 = occluded(world, x + nx + box, y + ny + boy, z + nz + boz)
         val cornerOcc = occluded(
             world,
-            x + dx + tOff[0].toInt() + bOff[0].toInt(),
-            y + dy + tOff[1].toInt() + bOff[1].toInt(),
-            z + dz + tOff[2].toInt() + bOff[2].toInt()
+            x + nx + tox + box,
+            y + ny + toy + boy,
+            z + nz + toz + boz
         )
 
         return when {
@@ -247,7 +278,100 @@ object VoxelMeshBuilder {
         return t.isSolid && !t.isFoliage && t != BlockType.AIR
     }
 
-    private fun signOf(v: Float): Float = if (v >= 0f) 1f else -1f
+    /**
+     * Fast append-only box batcher for entities / props.
+     * Avoids repeated [merge] calls, which copy the whole mesh per box.
+     */
+    class BoxBatch(initialBoxes: Int = 64) {
+        private var verts = FloatArray(maxOf(1, initialBoxes) * 24 * FLOATS_PER_VERTEX)
+        private var indices = IntArray(maxOf(1, initialBoxes) * 36)
+        private var vertSize = 0
+        private var idxSize = 0
+
+        fun isEmpty(): Boolean = vertSize == 0
+
+        fun addBox(
+            cx: Float, cy: Float, cz: Float,
+            sx: Float, sy: Float, sz: Float,
+            color: FloatArray,
+            ao: Float = 1f
+        ) {
+            val neededVerts = vertSize + 24 * FLOATS_PER_VERTEX
+            if (neededVerts > verts.size) {
+                verts = verts.copyOf(maxOf(neededVerts, verts.size * 2))
+            }
+            val neededIdx = idxSize + 36
+            if (neededIdx > indices.size) {
+                indices = indices.copyOf(maxOf(neededIdx, indices.size * 2))
+            }
+
+            val hx = sx * 0.5f
+            val hy = sy * 0.5f
+            val hz = sz * 0.5f
+            val x0 = cx - hx; val x1 = cx + hx
+            val y0 = cy - hy; val y1 = cy + hy
+            val z0 = cz - hz; val z1 = cz + hz
+            val r = color[0]; val g = color[1]; val b = color[2]
+            val a = if (color.size > 3) color[3] else 1f
+
+            // +Y
+            addFace(0f, 1f, 0f, x0, y1, z1, x1, y1, z1, x1, y1, z0, x0, y1, z0, r, g, b, a, ao)
+            // -Y
+            addFace(0f, -1f, 0f, x0, y0, z0, x1, y0, z0, x1, y0, z1, x0, y0, z1, r, g, b, a, ao)
+            // +X
+            addFace(1f, 0f, 0f, x1, y1, z1, x1, y0, z1, x1, y0, z0, x1, y1, z0, r, g, b, a, ao)
+            // -X
+            addFace(-1f, 0f, 0f, x0, y1, z0, x0, y0, z0, x0, y0, z1, x0, y1, z1, r, g, b, a, ao)
+            // +Z
+            addFace(0f, 0f, 1f, x0, y1, z1, x0, y0, z1, x1, y0, z1, x1, y1, z1, r, g, b, a, ao)
+            // -Z
+            addFace(0f, 0f, -1f, x1, y1, z0, x1, y0, z0, x0, y0, z0, x0, y1, z0, r, g, b, a, ao)
+        }
+
+        private fun addFace(
+            nx: Float, ny: Float, nz: Float,
+            ax: Float, ay: Float, az: Float,
+            bx: Float, by: Float, bz: Float,
+            cx: Float, cy: Float, cz: Float,
+            dx: Float, dy: Float, dz: Float,
+            r: Float, g: Float, b: Float, a: Float,
+            ao: Float
+        ) {
+            val base = vertSize / FLOATS_PER_VERTEX
+            val shade = 0.82f + 0.18f * max(ny, 0f) + 0.08f * max(nx, 0f) + 0.04f * max(nz, 0f)
+            val cr = (r * shade * ao).coerceIn(0f, 1f)
+            val cg = (g * shade * ao).coerceIn(0f, 1f)
+            val cb = (b * shade * ao).coerceIn(0f, 1f)
+
+            var c = vertSize
+            fun vertex(vx: Float, vy: Float, vz: Float) {
+                verts[c++] = vx; verts[c++] = vy; verts[c++] = vz
+                verts[c++] = nx; verts[c++] = ny; verts[c++] = nz
+                verts[c++] = cr; verts[c++] = cg; verts[c++] = cb; verts[c++] = a
+            }
+            vertex(ax, ay, az)
+            vertex(bx, by, bz)
+            vertex(cx, cy, cz)
+            vertex(dx, dy, dz)
+            vertSize = c
+
+            indices[idxSize] = base
+            indices[idxSize + 1] = base + 1
+            indices[idxSize + 2] = base + 2
+            indices[idxSize + 3] = base
+            indices[idxSize + 4] = base + 2
+            indices[idxSize + 5] = base + 3
+            idxSize += 6
+        }
+
+        fun toMesh(): MeshData {
+            return MeshData(
+                vertices = verts.copyOf(vertSize),
+                indices = indices.copyOf(idxSize),
+                vertexCount = vertSize / FLOATS_PER_VERTEX
+            )
+        }
+    }
 
     /**
      * Build a simple axis-aligned box mesh for entities / props.
@@ -259,48 +383,9 @@ object VoxelMeshBuilder {
         color: FloatArray,
         ao: Float = 1f
     ): MeshData {
-        val verts = ArrayList<Float>(6 * 4 * FLOATS_PER_VERTEX)
-        val idx = ArrayList<Int>(36)
-        val hx = sx * 0.5f
-        val hy = sy * 0.5f
-        val hz = sz * 0.5f
-
-        fun pushFace(
-            nx: Float, ny: Float, nz: Float,
-            c0: FloatArray, c1: FloatArray, c2: FloatArray, c3: FloatArray
-        ) {
-            val base = verts.size / FLOATS_PER_VERTEX
-            val shade = 0.82f + 0.18f * max(ny, 0f) + 0.08f * max(nx, 0f) + 0.04f * max(nz, 0f)
-            for (c in listOf(c0, c1, c2, c3)) {
-                verts += c[0]; verts += c[1]; verts += c[2]
-                verts += nx; verts += ny; verts += nz
-                verts += (color[0] * shade * ao).coerceIn(0f, 1f)
-                verts += (color[1] * shade * ao).coerceIn(0f, 1f)
-                verts += (color[2] * shade * ao).coerceIn(0f, 1f)
-                verts += if (color.size > 3) color[3] else 1f
-            }
-            idx += base; idx += base + 1; idx += base + 2
-            idx += base; idx += base + 2; idx += base + 3
-        }
-
-        val x0 = cx - hx; val x1 = cx + hx
-        val y0 = cy - hy; val y1 = cy + hy
-        val z0 = cz - hz; val z1 = cz + hz
-
-        // +Y
-        pushFace(0f, 1f, 0f, floatArrayOf(x0, y1, z1), floatArrayOf(x1, y1, z1), floatArrayOf(x1, y1, z0), floatArrayOf(x0, y1, z0))
-        // -Y
-        pushFace(0f, -1f, 0f, floatArrayOf(x0, y0, z0), floatArrayOf(x1, y0, z0), floatArrayOf(x1, y0, z1), floatArrayOf(x0, y0, z1))
-        // +X
-        pushFace(1f, 0f, 0f, floatArrayOf(x1, y1, z1), floatArrayOf(x1, y0, z1), floatArrayOf(x1, y0, z0), floatArrayOf(x1, y1, z0))
-        // -X
-        pushFace(-1f, 0f, 0f, floatArrayOf(x0, y1, z0), floatArrayOf(x0, y0, z0), floatArrayOf(x0, y0, z1), floatArrayOf(x0, y1, z1))
-        // +Z
-        pushFace(0f, 0f, 1f, floatArrayOf(x0, y1, z1), floatArrayOf(x0, y0, z1), floatArrayOf(x1, y0, z1), floatArrayOf(x1, y1, z1))
-        // -Z
-        pushFace(0f, 0f, -1f, floatArrayOf(x1, y1, z0), floatArrayOf(x1, y0, z0), floatArrayOf(x0, y0, z0), floatArrayOf(x0, y1, z0))
-
-        return MeshData(verts.toFloatArray(), idx.toIntArray(), verts.size / FLOATS_PER_VERTEX)
+        val batch = BoxBatch(1)
+        batch.addBox(cx, cy, cz, sx, sy, sz, color, ao)
+        return batch.toMesh()
     }
 
     /** Merge meshes (indices rebased). */

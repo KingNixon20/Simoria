@@ -43,7 +43,14 @@ enum class BlockType(
     HUT_WALL(21, 0xFFA67C52.toInt()),
     HUT_ROOF(22, 0xFF8B5A3C.toInt()),
     TALL_GRASS(23, 0xFF8FB369.toInt(), isFoliage = true),
-    FLOWER(24, 0xFFD47A8C.toInt(), isFoliage = true);
+    FLOWER(24, 0xFFD47A8C.toInt(), isFoliage = true),
+
+    // Biome / flora palette
+    GRASS_FOREST(25, 0xFF5C8447.toInt()),
+    SANDSTONE(26, 0xFFCDBB8A.toInt()),
+    CACTUS(27, 0xFF4F8A5C.toInt()),
+    FLOWER_YELLOW(28, 0xFFE3C64F.toInt(), isFoliage = true),
+    FLOWER_BLUE(29, 0xFF6C8FD6.toInt(), isFoliage = true);
 
     companion object {
         private val byId = entries.associateBy { it.id }

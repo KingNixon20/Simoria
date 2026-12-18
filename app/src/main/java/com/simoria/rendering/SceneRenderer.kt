@@ -12,7 +12,9 @@ import com.google.ar.core.TrackingState
 import com.simoria.ar.ARWorldController
 import com.simoria.audio.HarmonicSynth
 import com.simoria.simulation.EcosystemSimulation
+import com.simoria.world.TerrainWorld
 import com.simoria.world.VoxelMeshBuilder
+import com.simoria.world.VoxelTerrainGenerator
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
@@ -48,9 +50,9 @@ class SceneRenderer(
 
         /**
          * Physical longest-axis size of the island in meters at userScale = 1.
-         * Default userScale is 0.5 → ~0.28 m tabletop, camera never inside the mesh.
+         * Default userScale is 0.5 → ~0.42 m tabletop, camera never inside the mesh.
          */
-        const val ISLAND_PHYSICAL_SIZE = 0.55f
+        const val ISLAND_PHYSICAL_SIZE = 0.85f
 
         /** How far the diorama floats above the detected table (meters). */
         const val ISLAND_FLOAT_HEIGHT = 0.025f
@@ -60,6 +62,12 @@ class SceneRenderer(
 
         /** Camera background is the live feed only — never a skybox/mesh. */
         private const val DRAW_WORLD_ONLY_WHEN_PLACED = true
+
+        /** Terrain is meshed in XZ chunks so edits only rebuild a small region. */
+        private const val CHUNK_BLOCKS = 22
+
+        /** Max chunk meshes rebuilt per frame — keeps edits hitch-free. */
+        private const val MAX_CHUNK_REBUILDS_PER_FRAME = 4
     }
 
     private val freeMode: Boolean get() = freeCam != null
@@ -68,10 +76,17 @@ class SceneRenderer(
     private var cameraProgram: ShaderProgram? = null
     private var skyProgram: ShaderProgram? = null
 
-    private var terrainMesh: GLMesh? = null
-    private var waterMesh: GLMesh? = null
     private var entityMesh: GLMesh? = null
     private var reticleMesh: GLMesh? = null
+
+    // Chunked terrain meshes (opaque + water per XZ chunk)
+    private var chunkCols = 0
+    private var chunkRows = 0
+    private var opaqueChunks: Array<GLMesh?> = emptyArray()
+    private var waterChunks: Array<GLMesh?> = emptyArray()
+    private var dirtyChunks: BooleanArray = BooleanArray(0)
+    private var meshedWorld: TerrainWorld? = null
+    private var pendingFullRebuild = true
 
     private var cameraTexId = -1
     private var cameraQuadVao = 0
@@ -112,7 +127,7 @@ class SceneRenderer(
     private var lastStatusLog = 0f
 
     private val entityRenderer = VoxelEntityRenderer()
-    private var terrainDirty = true
+    private var entityFrame = 0
 
     // Pending tap in view space
     @Volatile
@@ -126,7 +141,7 @@ class SceneRenderer(
     private var ambient = 0.65f
 
     init {
-        sim.addTerrainListener { terrainDirty = true }
+        sim.addTerrainListener { m -> markChunkDirty(m.x, m.z) }
     }
 
     fun enqueueTap(x: Float, y: Float) {
@@ -145,7 +160,7 @@ class SceneRenderer(
 
         if (freeMode) {
             buildSkyQuad()
-            terrainDirty = true
+            pendingFullRebuild = true
             ready = true
             lastNanos = SystemClock.elapsedRealtimeNanos()
             Log.i(TAG, "onSurfaceCreated: FREE mode scene=${sceneProgram?.programId} sky=${skyProgram?.programId}")
@@ -169,7 +184,7 @@ class SceneRenderer(
         buildCameraQuad()
         buildSkyQuad()
         buildReticle()
-        terrainDirty = true
+        pendingFullRebuild = true
         ready = true
         lastNanos = SystemClock.elapsedRealtimeNanos()
         Log.i(TAG, "onSurfaceCreated: cameraTexId=$cameraTexId scene=${sceneProgram?.programId} cam=${cameraProgram?.programId}")
@@ -248,13 +263,10 @@ class SceneRenderer(
         Matrix.multiplyMM(mvp, 0, tmpA, 0, model, 0)
 
         // --- Geometry rebuild ---------------------------------------------
-        if (terrainDirty) {
-            rebuildTerrain()
-            terrainDirty = false
-        }
+        updateTerrainMeshes()
         // Skip entity GPU rebuild while the island is hidden.
         if (ar.isPlaced) {
-            rebuildEntities(snap)
+            maybeRebuildEntities(snap)
         }
 
         // --- Draw ----------------------------------------------------------
@@ -306,11 +318,8 @@ class SceneRenderer(
         consumeTapFree()
         drawSky(day, amb)
 
-        if (terrainDirty) {
-            rebuildTerrain()
-            terrainDirty = false
-        }
-        rebuildEntities(snap)
+        updateTerrainMeshes()
+        maybeRebuildEntities(snap)
 
         GLES30.glDepthMask(true)
         GLES30.glEnable(GLES30.GL_DEPTH_TEST)
@@ -338,7 +347,7 @@ class SceneRenderer(
 
         // Default userScale = 0.5 → half-size diorama (normal tabletop framing)
         val vox = islandVoxelScale()
-        val s = (vox * ar.userScale).coerceIn(0.002f, 0.04f)
+        val s = (vox * ar.userScale).coerceIn(0.0005f, 0.04f)
         Matrix.scaleM(out, 0, s, s, s)
 
         // Centre the voxel island on its XZ midpoint, base at y=0
@@ -359,7 +368,6 @@ class SceneRenderer(
         Matrix.setIdentityM(out, 0)
         val span = maxOf(sim.world.sizeX, sim.world.sizeZ).toFloat().coerceAtLeast(1f)
         val s = FREE_ISLAND_SIZE / span
-        Matrix.translateM(out, 0, 0f, -0.12f, 0f)
         Matrix.scaleM(out, 0, s, s, s)
         Matrix.translateM(out, 0, -sim.world.centerX, 0f, -sim.world.centerZ)
     }
@@ -436,7 +444,7 @@ class SceneRenderer(
         prog.setVec3("uEmissive", 0f, 0f, 0f)
         prog.setFloat("uEmissiveBoost", 0f)
 
-        terrainMesh?.draw()
+        for (i in opaqueChunks.indices) opaqueChunks[i]?.draw()
 
         // Entities with slight emissive lift at night
         val nf = 1f - amb.coerceIn(0f, 1f)
@@ -449,7 +457,7 @@ class SceneRenderer(
         prog.setFloat("uAlpha", 0.78f)
         prog.setVec3("uEmissive", 0.02f, 0.08f, 0.10f)
         prog.setFloat("uEmissiveBoost", 0.35f)
-        waterMesh?.draw()
+        for (i in waterChunks.indices) waterChunks[i]?.draw()
     }
 
     private fun drawReticle() {
@@ -481,15 +489,86 @@ class SceneRenderer(
     }
 
     // ------------------------------------------------------------------
-    // Mesh build
+    // Chunked terrain mesh build
     // ------------------------------------------------------------------
 
-    private fun rebuildTerrain() {
-        terrainMesh?.delete()
-        waterMesh?.delete()
-        val meshes = VoxelMeshBuilder.build(sim.world)
-        terrainMesh = GLMesh(meshes.opaque)
-        waterMesh = GLMesh(meshes.water)
+    /** Flag the chunk containing (x, z) — plus edge neighbours — for rebuild. */
+    private fun markChunkDirty(x: Int, z: Int) {
+        if (chunkCols <= 0 || dirtyChunks.isEmpty()) {
+            pendingFullRebuild = true
+            return
+        }
+        val cx = (x / CHUNK_BLOCKS).coerceIn(0, chunkCols - 1)
+        val cz = (z / CHUNK_BLOCKS).coerceIn(0, chunkRows - 1)
+        dirtyChunks[cz * chunkCols + cx] = true
+        // Cluster edits reach ±RESOLUTION blocks past the mutating call site.
+        val margin = VoxelTerrainGenerator.RESOLUTION + 1
+        val lx = x - cx * CHUNK_BLOCKS
+        val lz = z - cz * CHUNK_BLOCKS
+        if (lx < margin && cx > 0) dirtyChunks[cz * chunkCols + cx - 1] = true
+        if (lx >= CHUNK_BLOCKS - margin && cx < chunkCols - 1) dirtyChunks[cz * chunkCols + cx + 1] = true
+        if (lz < margin && cz > 0) dirtyChunks[(cz - 1) * chunkCols + cx] = true
+        if (lz >= CHUNK_BLOCKS - margin && cz < chunkRows - 1) dirtyChunks[(cz + 1) * chunkCols + cx] = true
+    }
+
+    /** Rebuild up to [MAX_CHUNK_REBUILDS_PER_FRAME] dirty chunks (GL thread). */
+    private fun updateTerrainMeshes() {
+        val w = sim.world
+        val cols = (w.sizeX + CHUNK_BLOCKS - 1) / CHUNK_BLOCKS
+        val rows = (w.sizeZ + CHUNK_BLOCKS - 1) / CHUNK_BLOCKS
+        if (pendingFullRebuild || meshedWorld !== w || cols != chunkCols || rows != chunkRows) {
+            deleteChunkMeshes()
+            chunkCols = cols
+            chunkRows = rows
+            opaqueChunks = arrayOfNulls(cols * rows)
+            waterChunks = arrayOfNulls(cols * rows)
+            dirtyChunks = BooleanArray(cols * rows) { true }
+            meshedWorld = w
+            pendingFullRebuild = false
+        }
+        var budget = MAX_CHUNK_REBUILDS_PER_FRAME
+        var i = 0
+        while (i < dirtyChunks.size && budget > 0) {
+            if (dirtyChunks[i]) {
+                rebuildChunk(i)
+                dirtyChunks[i] = false
+                budget--
+            }
+            i++
+        }
+    }
+
+    private fun rebuildChunk(index: Int) {
+        val w = meshedWorld ?: return
+        val cx = index % chunkCols
+        val cz = index / chunkCols
+        val minX = cx * CHUNK_BLOCKS
+        val minZ = cz * CHUNK_BLOCKS
+        val maxX = (minX + CHUNK_BLOCKS).coerceAtMost(w.sizeX)
+        val maxZ = (minZ + CHUNK_BLOCKS).coerceAtMost(w.sizeZ)
+        val meshes = VoxelMeshBuilder.buildRegion(w, minX, minZ, maxX, maxZ)
+
+        opaqueChunks[index]?.delete()
+        opaqueChunks[index] = if (meshes.opaque.vertexCount > 0) GLMesh(meshes.opaque) else null
+        waterChunks[index]?.delete()
+        waterChunks[index] = if (meshes.water.vertexCount > 0) GLMesh(meshes.water) else null
+    }
+
+    private fun deleteChunkMeshes() {
+        opaqueChunks.forEach { it?.delete() }
+        waterChunks.forEach { it?.delete() }
+        opaqueChunks = emptyArray()
+        waterChunks = emptyArray()
+        dirtyChunks = BooleanArray(0)
+        chunkCols = 0
+        chunkRows = 0
+        meshedWorld = null
+    }
+
+    /** Entities animate at half rate — halves per-frame GPU upload for the bigger fauna. */
+    private fun maybeRebuildEntities(snap: com.simoria.simulation.SimTypes.SimSnapshot) {
+        entityFrame = (entityFrame + 1) and 1
+        if (entityFrame == 0) rebuildEntities(snap)
     }
 
     private fun rebuildEntities(snap: com.simoria.simulation.SimTypes.SimSnapshot) {
@@ -694,13 +773,12 @@ class SceneRenderer(
     }
 
     /**
-     * Unproject a screen point onto the island's interaction plane (y = 1
-     * in island-local space) and poke the simulation there.
+     * Unproject a screen point and march the ray through the island's
+     * heightmap (island-local voxel space) to find the surface column.
      *
-     * @return true when the ray hit the plane in front of the camera
+     * @return true when the ray hit terrain in front of the camera
      */
     private fun interactAtScreenPoint(sx: Float, sy: Float): Boolean {
-        // Prefer island-space approximation: unproject onto y = 0.5 in model
         val invVp = FloatArray(16)
         val vp = FloatArray(16)
         Matrix.multiplyMM(vp, 0, projection, 0, view, 0)
@@ -714,36 +792,80 @@ class SceneRenderer(
         val pF = FloatArray(4)
         Matrix.multiplyMV(pN, 0, invVp, 0, near, 0)
         Matrix.multiplyMV(pF, 0, invVp, 0, far, 0)
+        if (abs(pN[3]) < 1e-6f || abs(pF[3]) < 1e-6f) return false
         for (i in 0..3) {
             pN[i] /= pN[3]
             pF[i] /= pF[3]
         }
 
-        // Transform ray into island-local space using inverse model
+        // World → island-local (voxel) space
         val invModel = FloatArray(16)
         if (!Matrix.invertM(invModel, 0, model, 0)) return false
         val lN = FloatArray(4)
         val lF = FloatArray(4)
         Matrix.multiplyMV(lN, 0, invModel, 0, pN, 0)
         Matrix.multiplyMV(lF, 0, invModel, 0, pF, 0)
+        if (abs(lN[3]) < 1e-6f || abs(lF[3]) < 1e-6f) return false
         for (i in 0..3) {
             lN[i] /= lN[3]
             lF[i] /= lF[3]
         }
 
-        val ox = lN[0]; val oy = lN[1]; val oz = lN[2]
-        val dx = lF[0] - lN[0]
-        val dy = lF[1] - lN[1]
-        val dz = lF[2] - lN[2]
-        val planeY = 1.0f
-        val t = if (abs(dy) < 1e-4f) 0f else (planeY - oy) / dy
-        if (t < 0f) return false
-        val wx = ox + dx * t
-        val wz = oz + dz * t
+        val world = sim.world
+        val ox = lN[0]
+        val oy = lN[1]
+        val oz = lN[2]
+        var dx = lF[0] - lN[0]
+        var dy = lF[1] - lN[1]
+        var dz = lF[2] - lN[2]
+        val len = kotlin.math.sqrt(dx * dx + dy * dy + dz * dz)
+        if (len < 1e-5f) return false
+        dx /= len
+        dy /= len
+        dz /= len
 
-        sim.interactAt(wx, wz)
-        synth.playTone(523.25f, durationMs = 180, gain = 0.08f, partials = 2)
-        return true
+        // Slab test against the world AABB so we skip empty space
+        var tMin = 0f
+        var tMax = len
+        val origins = floatArrayOf(ox, oy, oz)
+        val dirs = floatArrayOf(dx, dy, dz)
+        val maxs = floatArrayOf(world.sizeX.toFloat(), world.sizeY.toFloat(), world.sizeZ.toFloat())
+        for (axis in 0..2) {
+            val o = origins[axis]
+            val d = dirs[axis]
+            if (abs(d) < 1e-6f) {
+                if (o < 0f || o > maxs[axis]) return false
+            } else {
+                var t1 = (0f - o) / d
+                var t2 = (maxs[axis] - o) / d
+                if (t1 > t2) {
+                    val tmp = t1
+                    t1 = t2
+                    t2 = tmp
+                }
+                if (t1 > tMin) tMin = t1
+                if (t2 < tMax) tMax = t2
+                if (tMin > tMax) return false
+            }
+        }
+
+        // March until the ray dips under the column surface
+        var t = tMin
+        while (t <= tMax) {
+            val px = ox + dx * t
+            val py = oy + dy * t
+            val pz = oz + dz * t
+            if (px >= 0f && px < world.sizeX && pz >= 0f && pz < world.sizeZ) {
+                val surf = world.surfaceY(px.toInt(), pz.toInt())
+                if (surf >= 0 && py <= surf + 1f) {
+                    sim.interactAt(px, pz)
+                    synth.playTone(523.25f, durationMs = 180, gain = 0.08f, partials = 2)
+                    return true
+                }
+            }
+            t += 0.5f
+        }
+        return false
     }
 
     // ------------------------------------------------------------------
@@ -788,15 +910,13 @@ class SceneRenderer(
     }
 
     fun surfaceDestroyed() {
-        terrainMesh?.delete()
-        waterMesh?.delete()
+        deleteChunkMeshes()
+        pendingFullRebuild = true
         entityMesh?.delete()
         reticleMesh?.delete()
         sceneProgram?.delete()
         cameraProgram?.delete()
         skyProgram?.delete()
-        terrainMesh = null
-        waterMesh = null
         entityMesh = null
         reticleMesh = null
         sceneProgram = null

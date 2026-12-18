@@ -159,11 +159,9 @@ class MainActivity : ComponentActivity() {
             preserveEGLContextOnPause = true
             setRenderer(renderer)
             renderMode = GLSurfaceView.RENDERMODE_CONTINUOUSLY
-            if (freeMode) {
-                freeCamera?.attachGestures(this)
-            }
-            // AR place / pinch / twist are handled in the Compose HUD layer
-            // (see pointerInput below) so a full-screen overlay cannot swallow them.
+            // All gestures are handled in the Compose HUD layer (see pointerInput
+            // below) so the full-screen overlay — which claims empty-area touches —
+            // cannot swallow them before they reach the GL view.
         }
         glView = gl
         root.addView(
@@ -175,11 +173,9 @@ class MainActivity : ComponentActivity() {
         )
 
         // 2) Transparent Compose HUD on top (no fill, no scrim).
-        //    Pre-placement taps are handled inside Compose so a full-screen
-        //    overlay can never swallow "tap to place". Post-placement pinch /
-        //    twist stay on the GL view (ComposeView is final and may claim
-        //    empty-area touches on some devices — the pointerInput below
-        //    covers the place path either way).
+        //    ComposeView claims empty-area touches on many devices, so every
+        //    gesture — AR place / scale / rotate, and free-mode orbit / pinch /
+        //    tap — is handled in the pointerInput modifiers below.
         val hud = ComposeView(this).apply {
             setBackgroundColor(AndroidColor.TRANSPARENT)
             isClickable = false
@@ -193,23 +189,26 @@ class MainActivity : ComponentActivity() {
                         Modifier
                             .fillMaxSize()
                             .pointerInput(freeMode, isPlaced) {
-                                // Free mode keeps drag-orbit on the GL view —
-                                // do not steal its pointer stream here.
-                                if (!freeMode) {
-                                    if (!isPlaced) {
-                                        detectTapGestures { offset ->
-                                            Log.i(TAG, "hud tap: (${offset.x}, ${offset.y})")
-                                            arController?.placeAtTouch(offset.x, offset.y)
-                                        }
-                                    } else {
-                                        detectTapGestures { offset ->
-                                            arController?.onTap?.invoke(offset.x, offset.y)
-                                        }
+                                when {
+                                    freeMode -> detectTapGestures { offset ->
+                                        freeCamera?.onTap?.invoke(offset.x, offset.y)
+                                    }
+                                    !isPlaced -> detectTapGestures { offset ->
+                                        Log.i(TAG, "hud tap: (${offset.x}, ${offset.y})")
+                                        arController?.placeAtTouch(offset.x, offset.y)
+                                    }
+                                    else -> detectTapGestures { offset ->
+                                        arController?.onTap?.invoke(offset.x, offset.y)
                                     }
                                 }
                             }
                             .pointerInput(freeMode, isPlaced) {
-                                if (!freeMode && isPlaced) {
+                                if (freeMode) {
+                                    detectTransformGestures { _, pan, zoom, _ ->
+                                        freeCamera?.orbitBy(pan.x, pan.y)
+                                        if (zoom != 1f) freeCamera?.zoomBy(zoom)
+                                    }
+                                } else if (isPlaced) {
                                     detectTransformGestures { _, _, zoom, rotation ->
                                         arController?.applyScaleFactor(zoom)
                                         arController?.applyRotationDelta(rotation)

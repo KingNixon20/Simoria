@@ -1,31 +1,31 @@
 package com.simoria.world
 
-import kotlin.math.PI
 import kotlin.math.abs
-import kotlin.math.cos
-import kotlin.math.exp
 import kotlin.math.floor
-import kotlin.math.max
 import kotlin.math.min
-import kotlin.math.pow
-import kotlin.math.sin
 import kotlin.math.sqrt
 
 /**
- * Seeded procedural voxel terrain generator.
+ * Seeded procedural voxel terrain generator for a large floating island.
  *
- * Builds a compact floating-island diorama:
- *  - Multi-octave value noise hills + valleys
- *  - Soft circular island falloff (cut-away sides)
- *  - Recessed pond / river basin with water fill
- *  - Layered strata (bedrock → stone → dirt → grass / sand / snow)
- *  - Scattered trees, rocks, berry bushes, flowers
+ *  - World is [COARSE_SIZE] coarse cells per axis at [RESOLUTION] fine blocks
+ *    per cell → 176×48×176 fine blocks (~10× the previous area).
+ *  - Three biomes driven by a low-frequency climate field:
+ *      DESERT — sand, sandstone strata, cacti, desert blooms, rare acacia trees
+ *      MEADOW — lush grass, flowers, tall grass, berry bushes, crops, olive/amber trees
+ *      FOREST — dark grass, dense pines, berry bushes, flowers
+ *    plus SHORE and PEAK (rock / snow) elevation bands.
+ *  - Multi-octave value noise hills + wandering lake basins.
+ *  - Soft circular island falloff (steep cut-away rim).
+ *  - Layered strata (bedrock → stone/sandstone → dirt/sand → surface block).
  *
  * Everything is deterministic for a given [seed].
  */
 class VoxelTerrainGenerator(
     val seed: Long = System.nanoTime()
 ) {
+    enum class Biome { SHORE, MEADOW, FOREST, DESERT, PEAK }
+
     data class TreeSpec(
         val x: Int,
         val z: Int,
@@ -49,27 +49,44 @@ class VoxelTerrainGenerator(
         val world: TerrainWorld,
         val trees: List<TreeSpec>,
         val resources: List<ResourcePatch>,
-        val waterLevel: Int
-    )
+        val waterLevel: Int,
+        /** Per-column biome map, indexed [z][x] at fine-block resolution. */
+        val biomes: Array<Array<Biome>>
+    ) {
+        fun biomeAt(x: Float, z: Float): Biome {
+            val ix = x.toInt().coerceIn(0, world.sizeX - 1)
+            val iz = z.toInt().coerceIn(0, world.sizeZ - 1)
+            return biomes[iz][ix]
+        }
+    }
 
     fun generate(
-        sizeX: Int = 28,
-        sizeY: Int = 16,
-        sizeZ: Int = 28,
+        sizeX: Int = DEFAULT_SIZE,
+        sizeY: Int = DEFAULT_HEIGHT,
+        sizeZ: Int = DEFAULT_SIZE,
         islandRadius: Float = min(sizeX, sizeZ) * 0.46f
     ): GenerationResult {
         val world = TerrainWorld(sizeX, sizeY, sizeZ)
         val noise = SeededNoise(seed)
-        val waterLevel = (sizeY * 0.28f).toInt().coerceIn(3, sizeY - 4)
+        val s = RESOLUTION
+        val sf = s.toFloat()
+        val waterLevel = (sizeY * 0.17f).toInt().coerceIn(3, sizeY - 4)
         world.waterLevel = waterLevel
 
         val heights = Array(sizeZ) { IntArray(sizeX) }
-        val biome = Array(sizeZ) { Array(sizeX) { Biome.PLAIN } }
+        val hills = Array(sizeZ) { FloatArray(sizeX) }
+        val climate = Array(sizeZ) { FloatArray(sizeX) }
+        val biome = Array(sizeZ) { Array(sizeX) { Biome.MEADOW } }
 
         val cx = (sizeX - 1) * 0.5f
         val cz = (sizeZ - 1) * 0.5f
 
-        // --- Height field + island falloff --------------------------------
+        // Relief above the water line at full falloff, in fine blocks.
+        val hillAmp = HILL_AMPLITUDE * sf
+        val peakLine = waterLevel + (hillAmp * 0.62f).toInt()
+        val snowLine = waterLevel + (hillAmp * 0.72f).toInt()
+
+        // --- Height field + climate + island falloff -----------------------
         for (z in 0 until sizeZ) {
             for (x in 0 until sizeX) {
                 val dx = x - cx
@@ -77,33 +94,63 @@ class VoxelTerrainGenerator(
                 val dist = sqrt(dx * dx + dz * dz)
                 val falloff = smoothstep(islandRadius, islandRadius * 0.55f, dist)
 
-                val base = noise.fbm(x * 0.075f, z * 0.075f, octaves = 4) // 0..1
-                val ridges = 1f - abs(noise.fbm(x * 0.05f + 40f, z * 0.05f - 17f, 3) * 2f - 1f)
+                val nx = x / sf
+                val nz = z / sf
+                val base = noise.fbm(nx * 0.06f, nz * 0.06f, octaves = 4) // 0..1
+                val ridges = 1f - abs(noise.fbm(nx * 0.045f + 40f, nz * 0.045f - 17f, 3) * 2f - 1f)
                 val hill = base * 0.72f + ridges * 0.28f
 
-                // Recessed pond basin near a wandering noise field
-                val pondField = noise.fbm(x * 0.09f - 12f, z * 0.09f + 8f, 2)
-                val pondMask = smoothstep(0.42f, 0.58f, pondField)
+                // Rolling lake / pond basins
+                val lakeField = noise.fbm(nx * 0.07f - 12f, nz * 0.07f + 8f, 2)
+                val lakeMask = smoothstep(0.45f, 0.60f, lakeField)
 
-                var h = (waterLevel - 1) + (hill * 9f * falloff + pondMask * -3.2f * falloff).toInt()
+                var h = (waterLevel - 1) +
+                    (hill * hillAmp * falloff - lakeMask * 3.2f * sf * falloff).toInt()
                 if (falloff < 0.22f) {
                     // Steep cut-away rim → low cliffs into bedrock
-                    h = min(h, waterLevel - 2 + (falloff * 8f).toInt())
+                    h = min(h, waterLevel - 2 * s + (falloff * 8f * sf).toInt())
                 }
                 h = h.coerceIn(1, sizeY - 3)
                 heights[z][x] = h
+                hills[z][x] = hill
+                // Low-frequency climate field → three broad biome regions
+                climate[z][x] = noise.fbm(nx * 0.034f + 31f, nz * 0.034f - 57f, 2)
+            }
+        }
 
+        // Split the climate field into equal thirds by value (over land columns
+        // only) so every seed gets balanced desert / meadow / forest regions.
+        var landCount = 0
+        for (z in 0 until sizeZ) for (x in 0 until sizeX) {
+            if (heights[z][x] > waterLevel) landCount++
+        }
+        val sortedClimate = FloatArray(landCount)
+        var ci = 0
+        for (z in 0 until sizeZ) for (x in 0 until sizeX) {
+            if (heights[z][x] > waterLevel) sortedClimate[ci++] = climate[z][x]
+        }
+        sortedClimate.sort()
+        val climateLo = if (landCount >= 3) sortedClimate[landCount / 3] else 0.4f
+        val climateHi = if (landCount >= 3) sortedClimate[(landCount * 2) / 3] else 0.6f
+
+        for (z in 0 until sizeZ) {
+            for (x in 0 until sizeX) {
+                val h = heights[z][x]
+                val hill = hills[z][x]
+                val region = when {
+                    climate[z][x] < climateLo -> Biome.DESERT
+                    climate[z][x] > climateHi -> Biome.FOREST
+                    else -> Biome.MEADOW
+                }
                 biome[z][x] = when {
                     h <= waterLevel -> Biome.SHORE
-                    h >= sizeY - 6 && hill > 0.72f -> Biome.PEAK
-                    hill > 0.62f -> Biome.HILL
-                    pondMask > 0.55f && h <= waterLevel + 2 -> Biome.MEADOW
-                    else -> Biome.PLAIN
+                    h >= peakLine && hill > 0.6f -> Biome.PEAK
+                    else -> region
                 }
             }
         }
 
-        // --- Fill columns with strata ------------------------------------
+        // --- Fill columns with strata --------------------------------------
         for (z in 0 until sizeZ) {
             for (x in 0 until sizeX) {
                 val dx = x - cx
@@ -116,13 +163,23 @@ class VoxelTerrainGenerator(
                 for (y in 0..h) {
                     val type = when {
                         y == 0 -> BlockType.BEDROCK
-                        y < h - 3 -> if (noise.hash(x, y, z) < 0.08f) BlockType.STONE_DARK else BlockType.STONE
-                        y < h -> if (b == Biome.SHORE) BlockType.DIRT_DARK else BlockType.DIRT
+                        y < h - 3 * s -> when {
+                            b == Biome.DESERT && y > h - 7 * s -> BlockType.SANDSTONE
+                            noise.hash(x, y, z) < 0.08f -> BlockType.STONE_DARK
+                            else -> BlockType.STONE
+                        }
+                        y < h -> when (b) {
+                            Biome.SHORE -> BlockType.DIRT_DARK
+                            Biome.DESERT -> BlockType.SAND
+                            else -> BlockType.DIRT
+                        }
                         y == h -> when (b) {
                             Biome.SHORE -> if (h < waterLevel) BlockType.DIRT_DARK else BlockType.SAND
-                            Biome.PEAK -> if (h >= sizeY - 7) BlockType.SNOW else BlockType.STONE
-                            Biome.HILL -> if (h >= sizeY - 5) BlockType.STONE else BlockType.GRASS
-                            else -> if (noise.hash(x, 99, z) < 0.22f) BlockType.GRASS_LIGHT else BlockType.GRASS
+                            Biome.DESERT -> BlockType.SAND
+                            Biome.FOREST -> BlockType.GRASS_FOREST
+                            Biome.PEAK -> if (h >= snowLine) BlockType.SNOW else BlockType.STONE
+                            Biome.MEADOW ->
+                                if (noise.hash(x, 99, z) < 0.22f) BlockType.GRASS_LIGHT else BlockType.GRASS
                         }
                         else -> BlockType.AIR
                     }
@@ -138,7 +195,7 @@ class VoxelTerrainGenerator(
             }
         }
 
-        // --- Vegetation & props ------------------------------------------
+        // --- Vegetation & props --------------------------------------------
         val trees = mutableListOf<TreeSpec>()
         val resources = mutableListOf<ResourcePatch>()
         val rng = Rng(seed xor 0x5DEECE66DL)
@@ -151,75 +208,246 @@ class VoxelTerrainGenerator(
                 if (surface == BlockType.AIR || surface == BlockType.WATER) continue
 
                 val r = rng.nextFloat()
-                val isGrass = surface == BlockType.GRASS || surface == BlockType.GRASS_LIGHT
-
-                when {
-                    isGrass && r < 0.035f && h < sizeY - 8 -> {
-                        val style = when {
-                            b == Biome.HILL -> TreeSpec.Style.PINE
-                            rng.nextFloat() < 0.55f -> TreeSpec.Style.OLIVE
-                            else -> TreeSpec.Style.AMBER
+                when (b) {
+                    Biome.FOREST -> when {
+                        r < 0.024f && h < sizeY - 10 * s -> {
+                            val style = if (rng.nextFloat() < 0.78f) {
+                                TreeSpec.Style.PINE
+                            } else {
+                                TreeSpec.Style.OLIVE
+                            }
+                            placeTreeAt(world, trees, x, h + 1, z, style, s, rng)
                         }
-                        val trunk = 3 + rng.nextInt(3)
-                        placeTree(world, x, h + 1, z, trunk, style)
-                        trees += TreeSpec(x, z, h + 1, trunk, style)
+                        r < 0.028f -> plantBerry(world, resources, x, h + 1, z, s)
+                        r < 0.040f -> placeCluster(world, x, h + 1, z, BlockType.TALL_GRASS, s)
+                        r < 0.046f -> plantFlower(world, x, h + 1, z, s, rng)
                     }
-                    isGrass && r < 0.055f -> {
-                        world.setBlock(x, h + 1, z, BlockType.BERRY)
-                        resources += ResourcePatch(x, h + 1, z, ResourcePatch.Kind.BERRY)
+                    Biome.MEADOW -> when {
+                        r < 0.006f && h < sizeY - 10 * s -> {
+                            val style = if (rng.nextFloat() < 0.45f) {
+                                TreeSpec.Style.OLIVE
+                            } else {
+                                TreeSpec.Style.AMBER
+                            }
+                            placeTreeAt(world, trees, x, h + 1, z, style, s, rng)
+                        }
+                        r < 0.010f -> plantBerry(world, resources, x, h + 1, z, s)
+                        r < 0.030f -> placeCluster(world, x, h + 1, z, BlockType.TALL_GRASS, s)
+                        r < 0.050f -> plantFlower(world, x, h + 1, z, s, rng)
+                        r < 0.053f -> plantCrop(world, resources, x, h + 1, z, s)
                     }
-                    isGrass && r < 0.070f -> {
-                        world.setBlock(x, h + 1, z, BlockType.TALL_GRASS)
+                    Biome.DESERT -> when {
+                        r < 0.012f && h < sizeY - 8 * s -> placeCactus(world, x, h + 1, z, s, rng)
+                        r < 0.018f -> plantRock(world, resources, x, h + 1, z, s)
+                        r < 0.019f -> plantFlower(world, x, h + 1, z, s, rng) // desert bloom
+                        r < 0.0196f && h < sizeY - 10 * s ->
+                            placeTreeAt(world, trees, x, h + 1, z, TreeSpec.Style.AMBER, s, rng)
                     }
-                    isGrass && r < 0.078f -> {
-                        world.setBlock(x, h + 1, z, BlockType.FLOWER)
+                    Biome.PEAK -> if (surface == BlockType.STONE && r < 0.006f) {
+                        plantRock(world, resources, x, h + 1, z, s)
                     }
-                    (surface == BlockType.SAND || surface == BlockType.STONE) && r < 0.02f -> {
-                        world.setBlock(x, h + 1, z, BlockType.ROCK)
-                        resources += ResourcePatch(x, h + 1, z, ResourcePatch.Kind.ROCK)
-                    }
-                    isGrass && r > 0.97f -> {
-                        world.setBlock(x, h + 1, z, BlockType.CROP)
-                        resources += ResourcePatch(x, h + 1, z, ResourcePatch.Kind.CROP)
+                    Biome.SHORE -> if (surface == BlockType.SAND && r < 0.006f) {
+                        plantRock(world, resources, x, h + 1, z, s)
                     }
                 }
             }
         }
 
-        // --- Small starting camp ------------------------------------------
-        val campX = cx.toInt()
-        val campZ = cz.toInt()
-        val campY = world.walkSurfaceY(campX, campZ).toInt()
-        if (campY in 2 until sizeY - 4) {
-            // Clear a tiny pad
-            for (ox in -1..1) {
-                for (oz in -1..1) {
-                    if (world.isSolid(campX + ox, campY - 1, campZ + oz)) continue
-                }
-            }
-            world.setBlock(campX, campY, campZ, BlockType.CAMPFIRE)
-            world.setBlock(campX, campY + 1, campZ, BlockType.EMBER)
-            // Hut corner
-            val hx = campX + 3
-            val hz = campZ + 2
-            val hy = world.walkSurfaceY(hx, hz).toInt()
-            if (hy in 1 until sizeY - 5) {
-                for (dx in 0..1) {
-                    for (dz in 0..1) {
-                        world.setBlock(hx + dx, hy, hz + dz, BlockType.HUT_WALL)
-                        world.setBlock(hx + dx, hy + 1, hz + dz, BlockType.HUT_WALL)
+        // --- Small starting camp on a flat meadow / forest spot ------------
+        val campSpot = findCampSpot(heights, biome, sizeX, sizeZ, cx.toInt(), cz.toInt(), waterLevel)
+        val campX = campSpot[0]
+        val campZ = campSpot[1]
+        val campY = heights[campZ][campX] + 1
+        if (campY in 2 * s until sizeY - 5 * s) {
+            // Campfire: s×s×s base (one lit block + stone) with a matching
+            // ember column above — same silhouette, many more blocks.
+            for (dx in 0 until s) {
+                for (dy in 0 until s) {
+                    for (dz in 0 until s) {
+                        val bx = campX + dx
+                        val by = campY + dy
+                        val bz = campZ + dz
+                        val type = if (dx == 0 && dy == 0 && dz == 0) BlockType.CAMPFIRE else BlockType.STONE_DARK
+                        world.setBlock(bx, by, bz, type)
                     }
                 }
-                for (dx in -1..2) {
-                    for (dz in -1..2) {
-                        world.setBlock(hx + dx, hy + 2, hz + dz, BlockType.HUT_ROOF)
+            }
+            for (dx in 0 until s) {
+                for (dy in 0 until s) {
+                    for (dz in 0 until s) {
+                        val bx = campX + dx
+                        val by = campY + s + dy
+                        val bz = campZ + dz
+                        world.setBlock(bx, by, bz, BlockType.EMBER)
+                    }
+                }
+            }
+
+            // Hut: 2×2 coarse footprint (2s × 2s), 2s tall walls, 4s × 4s roof.
+            val hx = campX + 3 * s
+            val hz = campZ + 2 * s
+            val hy = if (hx in 0 until sizeX && hz in 0 until sizeZ) {
+                val hh = heights[hz][hx] + 1
+                if (hh in 1 until sizeY - 5 * s && hh > waterLevel) hh else -1
+            } else {
+                -1
+            }
+            if (hy > 0) {
+                for (cdx in 0..1) {
+                    for (cdz in 0..1) {
+                        fillBox(world, hx + cdx * s, hy, hz + cdz * s, s, 2 * s, s, BlockType.HUT_WALL)
+                    }
+                }
+                for (cdx in -1..2) {
+                    for (cdz in -1..2) {
+                        fillBox(world, hx + cdx * s, hy + 2 * s, hz + cdz * s, s, s, s, BlockType.HUT_ROOF)
                     }
                 }
             }
         }
 
         world.rebuildHeightMap()
-        return GenerationResult(world, trees, resources, waterLevel)
+        return GenerationResult(world, trees, resources, waterLevel, biome)
+    }
+
+    private fun findCampSpot(
+        heights: Array<IntArray>,
+        biome: Array<Array<Biome>>,
+        sizeX: Int,
+        sizeZ: Int,
+        cx: Int,
+        cz: Int,
+        waterLevel: Int
+    ): IntArray {
+        var bestX = cx.coerceIn(2, sizeX - 3)
+        var bestZ = cz.coerceIn(2, sizeZ - 3)
+        var bestScore = Float.MAX_VALUE
+        for (z in 2 until sizeZ - 2 step 2) {
+            for (x in 2 until sizeX - 2 step 2) {
+                val b = biome[z][x]
+                if (b != Biome.MEADOW && b != Biome.FOREST) continue
+                val h = heights[z][x]
+                if (h <= waterLevel + 1) continue
+                val slope = abs(h - heights[z][x + 1]) + abs(h - heights[z][x - 1]) +
+                    abs(h - heights[z + 1][x]) + abs(h - heights[z - 1][x])
+                val ddx = (x - cx).toFloat()
+                val ddz = (z - cz).toFloat()
+                val dist = sqrt(ddx * ddx + ddz * ddz)
+                val score = dist + slope * 4f
+                if (score < bestScore) {
+                    bestScore = score
+                    bestX = x
+                    bestZ = z
+                }
+            }
+        }
+        return intArrayOf(bestX, bestZ)
+    }
+
+    private fun placeTreeAt(
+        world: TerrainWorld,
+        trees: MutableList<TreeSpec>,
+        x: Int,
+        y: Int,
+        z: Int,
+        style: TreeSpec.Style,
+        s: Int,
+        rng: Rng
+    ) {
+        val trunk = (3 + rng.nextInt(3)) * s
+        placeTree(world, x, y, z, trunk, style, s)
+        trees += TreeSpec(x, z, y, trunk, style)
+    }
+
+    private fun plantBerry(
+        world: TerrainWorld,
+        resources: MutableList<ResourcePatch>,
+        x: Int,
+        y: Int,
+        z: Int,
+        s: Int
+    ) {
+        placeCluster(world, x, y, z, BlockType.BERRY, s)
+        if (world.getBlock(x, y, z) == BlockType.BERRY) {
+            resources += ResourcePatch(x, y, z, ResourcePatch.Kind.BERRY)
+        }
+    }
+
+    private fun plantCrop(
+        world: TerrainWorld,
+        resources: MutableList<ResourcePatch>,
+        x: Int,
+        y: Int,
+        z: Int,
+        s: Int
+    ) {
+        placeCluster(world, x, y, z, BlockType.CROP, s)
+        if (world.getBlock(x, y, z) == BlockType.CROP) {
+            resources += ResourcePatch(x, y, z, ResourcePatch.Kind.CROP)
+        }
+    }
+
+    private fun plantRock(
+        world: TerrainWorld,
+        resources: MutableList<ResourcePatch>,
+        x: Int,
+        y: Int,
+        z: Int,
+        s: Int
+    ) {
+        placeCluster(world, x, y, z, BlockType.ROCK, s)
+        if (world.getBlock(x, y, z) == BlockType.ROCK) {
+            resources += ResourcePatch(x, y, z, ResourcePatch.Kind.ROCK)
+        }
+    }
+
+    private fun plantFlower(
+        world: TerrainWorld,
+        x: Int,
+        y: Int,
+        z: Int,
+        s: Int,
+        rng: Rng
+    ) {
+        val type = when (rng.nextInt(3)) {
+            0 -> BlockType.FLOWER
+            1 -> BlockType.FLOWER_YELLOW
+            else -> BlockType.FLOWER_BLUE
+        }
+        placeCluster(world, x, y, z, type, s)
+    }
+
+    private fun placeCactus(
+        world: TerrainWorld,
+        x: Int,
+        y: Int,
+        z: Int,
+        s: Int,
+        rng: Rng
+    ) {
+        val height = (2 + rng.nextInt(3)) * s
+        fillBox(world, x, y, z, s, height, s, BlockType.CACTUS)
+        if (rng.nextFloat() < 0.55f) {
+            val armY = y + ((height / 2) / s) * s
+            when (rng.nextInt(4)) {
+                0 -> {
+                    fillBox(world, x + s, armY, z, s, s, s, BlockType.CACTUS)
+                    fillBox(world, x + s, armY + s, z, s, s, s, BlockType.CACTUS)
+                }
+                1 -> {
+                    fillBox(world, x - s, armY, z, s, s, s, BlockType.CACTUS)
+                    fillBox(world, x - s, armY + s, z, s, s, s, BlockType.CACTUS)
+                }
+                2 -> {
+                    fillBox(world, x, armY, z + s, s, s, s, BlockType.CACTUS)
+                    fillBox(world, x, armY + s, z + s, s, s, s, BlockType.CACTUS)
+                }
+                else -> {
+                    fillBox(world, x, armY, z - s, s, s, s, BlockType.CACTUS)
+                    fillBox(world, x, armY + s, z - s, s, s, s, BlockType.CACTUS)
+                }
+            }
+        }
     }
 
     private fun placeTree(
@@ -228,10 +456,15 @@ class VoxelTerrainGenerator(
         y: Int,
         z: Int,
         trunkHeight: Int,
-        style: TreeSpec.Style
+        style: TreeSpec.Style,
+        s: Int
     ) {
         for (i in 0 until trunkHeight) {
-            world.setBlock(x, y + i, z, if (i == 0) BlockType.WOOD_DARK else BlockType.WOOD)
+            fillBox(
+                world, x, y + i, z,
+                s, 1, s,
+                if (i == 0) BlockType.WOOD_DARK else BlockType.WOOD
+            )
         }
         val top = y + trunkHeight
         val leaf = when (style) {
@@ -243,13 +476,11 @@ class VoxelTerrainGenerator(
             TreeSpec.Style.PINE -> {
                 for (layer in 0..3) {
                     val r = 2 - layer / 2
-                    val ly = top - 1 + layer
+                    val ly = top - s + layer * s
                     for (dx in -r..r) {
                         for (dz in -r..r) {
                             if (abs(dx) + abs(dz) <= r + 1) {
-                                if (world.isAir(x + dx, ly, z + dz)) {
-                                    world.setBlock(x + dx, ly, z + dz, leaf)
-                                }
+                                fillBoxIfAir(world, x + dx * s, ly, z + dz * s, s, s, s, leaf)
                             }
                         }
                     }
@@ -260,8 +491,8 @@ class VoxelTerrainGenerator(
                     for (dy in -1..2) {
                         for (dz in -2..2) {
                             val d2 = dx * dx + dy * dy * 1.4f + dz * dz
-                            if (d2 <= 6.2f && world.isAir(x + dx, top + dy - 1, z + dz)) {
-                                world.setBlock(x + dx, top + dy - 1, z + dz, leaf)
+                            if (d2 <= 6.2f) {
+                                fillBoxIfAir(world, x + dx * s, top + (dy - 1) * s, z + dz * s, s, s, s, leaf)
                             }
                         }
                     }
@@ -270,13 +501,102 @@ class VoxelTerrainGenerator(
         }
     }
 
-    private enum class Biome { SHORE, MEADOW, PLAIN, HILL, PEAK }
-
     companion object {
+        /** Fine-voxel multiplier per axis over the coarse grid. */
+        const val RESOLUTION = 2
+
+        /** Coarse grid per axis — 88 × 2 = 176 fine blocks (~10× the old area). */
+        const val COARSE_SIZE = 88
+        const val COARSE_HEIGHT = 24
+
+        const val DEFAULT_SIZE = COARSE_SIZE * RESOLUTION
+        const val DEFAULT_HEIGHT = COARSE_HEIGHT * RESOLUTION
+
+        /** Terrain relief in coarse cells above the water line. */
+        private const val HILL_AMPLITUDE = 12f
+
         fun smoothstep(edge0: Float, edge1: Float, x: Float): Float {
             val denom = (edge1 - edge0).takeIf { it != 0f } ?: 1f
             val t = ((x - edge0) / denom).coerceIn(0f, 1f)
             return t * t * (3f - 2f * t)
+        }
+
+        /** Fill an s×s×s cluster of [type], leaving existing blocks intact. */
+        fun placeCluster(
+            world: TerrainWorld,
+            x: Int,
+            y: Int,
+            z: Int,
+            type: BlockType,
+            size: Int = RESOLUTION
+        ) {
+            fillBoxIfAir(world, x, y, z, size, size, size, type)
+        }
+
+        /** Remove an s×s×s cluster of [type] (used when harvesting). */
+        fun clearCluster(
+            world: TerrainWorld,
+            x: Int,
+            y: Int,
+            z: Int,
+            type: BlockType,
+            size: Int = RESOLUTION
+        ) {
+            for (dy in 0 until size) {
+                for (dz in 0 until size) {
+                    for (dx in 0 until size) {
+                        val bx = x + dx
+                        val by = y + dy
+                        val bz = z + dz
+                        if (world.inBounds(bx, by, bz) && world.getBlock(bx, by, bz) == type) {
+                            world.setBlock(bx, by, bz, BlockType.AIR)
+                        }
+                    }
+                }
+            }
+        }
+
+        fun fillBox(
+            world: TerrainWorld,
+            x: Int,
+            y: Int,
+            z: Int,
+            sx: Int,
+            sy: Int,
+            sz: Int,
+            type: BlockType
+        ) {
+            for (dy in 0 until sy) {
+                for (dz in 0 until sz) {
+                    for (dx in 0 until sx) {
+                        world.setBlock(x + dx, y + dy, z + dz, type)
+                    }
+                }
+            }
+        }
+
+        fun fillBoxIfAir(
+            world: TerrainWorld,
+            x: Int,
+            y: Int,
+            z: Int,
+            sx: Int,
+            sy: Int,
+            sz: Int,
+            type: BlockType
+        ) {
+            for (dy in 0 until sy) {
+                for (dz in 0 until sz) {
+                    for (dx in 0 until sx) {
+                        val bx = x + dx
+                        val by = y + dy
+                        val bz = z + dz
+                        if (world.inBounds(bx, by, bz) && world.isAir(bx, by, bz)) {
+                            world.setBlock(bx, by, bz, type)
+                        }
+                    }
+                }
+            }
         }
     }
 }

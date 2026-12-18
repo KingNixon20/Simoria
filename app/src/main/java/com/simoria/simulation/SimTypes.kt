@@ -21,7 +21,9 @@ object SimTypes {
         DEER,
         SHEEP,
         WOLF,
-        FOX
+        FOX,
+        RABBIT,
+        CAMEL
     }
 
     enum class AnimalState {

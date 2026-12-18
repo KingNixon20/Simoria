@@ -146,7 +146,7 @@ class VillagerAI(
                 if (food != null && food.alive) {
                     targetX = food.x
                     targetZ = food.z
-                    if (reached(food.x, food.z, 1.1f)) {
+                    if (reached(food.x, food.z, 2.2f)) {
                         if (gatherTimer <= 0f) {
                             onHarvest(food, food.kind)
                             hunger = (hunger - 0.22f).coerceAtLeast(0f)
@@ -163,7 +163,7 @@ class VillagerAI(
                 if (tree != null && tree.alive) {
                     targetX = tree.x
                     targetZ = tree.z
-                    if (reached(tree.x, tree.z, 1.2f)) {
+                    if (reached(tree.x, tree.z, 2.4f)) {
                         if (gatherTimer <= 0f) {
                             onHarvest(tree, ResourceKind.TREE)
                             preferredWood += 1f
@@ -178,9 +178,9 @@ class VillagerAI(
                 // Pace around home / campfire and drop a hut block now and then
                 val hx = campfireX ?: homeX
                 val hz = campfireZ ?: homeZ
-                targetX = hx + (rng.nextFloat() - 0.5f) * 3f
-                targetZ = hz + (rng.nextFloat() - 0.5f) * 3f
-                if (gatherTimer <= 0f && reached(targetX, targetZ, 1.6f)) {
+                targetX = hx + (rng.nextFloat() - 0.5f) * 6f
+                targetZ = hz + (rng.nextFloat() - 0.5f) * 6f
+                if (gatherTimer <= 0f && reached(targetX, targetZ, 3.2f)) {
                     val bx = (targetX).toInt()
                     val bz = (targetZ).toInt()
                     onPlaceBlock(bx, bz)
@@ -189,8 +189,8 @@ class VillagerAI(
             }
             VillagerState.REST -> {
                 if (campfireX != null && campfireZ != null) {
-                    targetX = campfireX + (rng.nextFloat() - 0.5f) * 1.2f
-                    targetZ = campfireZ + (rng.nextFloat() - 0.5f) * 1.2f
+                    targetX = campfireX + (rng.nextFloat() - 0.5f) * 2.4f
+                    targetZ = campfireZ + (rng.nextFloat() - 0.5f) * 2.4f
                 } else {
                     targetX = homeX
                     targetZ = homeZ
@@ -209,23 +209,23 @@ class VillagerAI(
 
         // --- Movement ----------------------------------------------------
         val speed = when (state) {
-            VillagerState.FLEE -> 3.4f
-            VillagerState.GATHER_FOOD, VillagerState.CHOP_WOOD -> 2.1f
-            VillagerState.REST -> 0.55f
-            else -> 1.55f
+            VillagerState.FLEE -> 6.8f
+            VillagerState.GATHER_FOOD, VillagerState.CHOP_WOOD -> 4.2f
+            VillagerState.REST -> 1.1f
+            else -> 3.1f
         }
 
         val dx = targetX - x
         val dz = targetZ - z
         val dist = sqrt(dx * dx + dz * dz)
-        moving = dist > 0.18f
+        moving = dist > 0.36f
 
         if (moving) {
             val step = (speed * dt).coerceAtMost(dist)
             x += (dx / dist) * step
             z += (dz / dist) * step
             yaw = (atan2(dz.toDouble(), dx.toDouble()) * 180.0 / Math.PI).toFloat()
-            bobPhase += dt * (7.5f + speed * 1.8f)
+            bobPhase += dt * (7.5f + speed * 0.9f)
         } else {
             bobPhase += dt * 1.2f
         }
@@ -266,7 +266,7 @@ class VillagerAI(
         return best
     }
 
-    private fun reached(tx: Float, tz: Float, eps: Float = 0.35f): Boolean {
+    private fun reached(tx: Float, tz: Float, eps: Float = 0.7f): Boolean {
         val dx = tx - x
         val dz = tz - z
         return dx * dx + dz * dz < eps * eps

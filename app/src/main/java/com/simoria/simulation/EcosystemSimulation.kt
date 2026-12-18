@@ -11,6 +11,7 @@ import com.simoria.simulation.SimTypes.VillagerSnapshot
 import com.simoria.world.BlockType
 import com.simoria.world.TerrainWorld
 import com.simoria.world.VoxelTerrainGenerator
+import com.simoria.world.VoxelTerrainGenerator.Biome
 import kotlin.math.cos
 import kotlin.math.sin
 
@@ -18,7 +19,7 @@ import kotlin.math.sin
  * Fixed-tick ecosystem simulation for the floating voxel diorama.
  *
  * - Deterministic tick loop (default 16 Hz) with visual interpolation at 60 FPS
- * - Villager + animal survival AI
+ * - Villager + animal survival AI across three biomes (meadow, forest, desert)
  * - Day / night lighting tint
  * - Dynamic resource harvesting (berries, trees, crops)
  * - Campfire embers, drifting clouds, and night fireflies
@@ -31,10 +32,25 @@ class EcosystemSimulation(
 ) {
     companion object {
         const val DEFAULT_TICK_HZ = 16
-        const val DEFAULT_ISLAND = 28
-        const val DEFAULT_HEIGHT = 16
+        const val DEFAULT_ISLAND = VoxelTerrainGenerator.DEFAULT_SIZE
+        const val DEFAULT_HEIGHT = VoxelTerrainGenerator.DEFAULT_HEIGHT
         /** Full day length in simulation seconds. */
         const val DAY_LENGTH_SECONDS = 120f
+
+        private val ANIMAL_SPAWNS = listOf(
+            AnimalSpawn(AnimalKind.SHEEP, setOf(Biome.MEADOW), 8),
+            AnimalSpawn(AnimalKind.RABBIT, setOf(Biome.MEADOW, Biome.FOREST), 8),
+            AnimalSpawn(AnimalKind.DEER, setOf(Biome.FOREST), 8),
+            AnimalSpawn(AnimalKind.WOLF, setOf(Biome.FOREST), 3),
+            AnimalSpawn(AnimalKind.FOX, setOf(Biome.FOREST, Biome.MEADOW, Biome.DESERT), 5),
+            AnimalSpawn(AnimalKind.CAMEL, setOf(Biome.DESERT), 4)
+        )
+
+        private data class AnimalSpawn(
+            val kind: AnimalKind,
+            val biomes: Set<Biome>,
+            val count: Int
+        )
     }
 
     data class TerrainMutated(val x: Int, val y: Int, val z: Int, val block: BlockType)
@@ -80,6 +96,9 @@ class EcosystemSimulation(
     init {
         populateFromGeneration()
         spawnAmbience()
+        captureSnapshot()
+        prevVillagers = nextVillagers
+        prevAnimals = nextAnimals
     }
 
     // ------------------------------------------------------------------
@@ -146,56 +165,98 @@ class EcosystemSimulation(
             }
         }
 
-        // Villagers
-        val villagerCount = 5
+        // Villagers gather around the starting camp
+        val scale = VoxelTerrainGenerator.RESOLUTION.toFloat()
+        val camp = campfires.firstOrNull()
+        val homeX = camp?.x ?: cx
+        val homeZ = camp?.z ?: cz
+        val villagerCount = 10
         repeat(villagerCount) { i ->
             val ang = i * 2.1f
-            val rad = 4f + rng.nextFloat() * 4f
-            val vx = cx + cos(ang) * rad
-            val vz = cz + sin(ang) * rad
+            val rad = (4f + rng.nextFloat() * 10f) * scale
+            val vx = homeX + cos(ang) * rad
+            val vz = homeZ + sin(ang) * rad
             val vy = w.walkSurfaceY(vx.toInt().coerceIn(0, w.sizeX - 1), vz.toInt().coerceIn(0, w.sizeZ - 1))
             villagers += VillagerAI(i, vx, vz, vy, RngLite(seed + i * 97L))
         }
 
-        // Animals
-        val animalSpecs = listOf(
-            AnimalKind.SHEEP, AnimalKind.SHEEP, AnimalKind.SHEEP,
-            AnimalKind.DEER, AnimalKind.DEER,
-            AnimalKind.WOLF,
-            AnimalKind.FOX
-        )
-        animalSpecs.forEachIndexed { i, kind ->
-            val ang = i * 1.7f + 0.4f
-            val rad = 6f + rng.nextFloat() * 5f
-            val ax = cx + cos(ang) * rad
-            val az = cz + sin(ang) * rad
-            val ay = w.walkSurfaceY(ax.toInt().coerceIn(0, w.sizeX - 1), az.toInt().coerceIn(0, w.sizeZ - 1))
-            animals += AnimalAI(i, kind, ax, az, ay, RngLite(seed + 4000L + i * 31L))
+        // Animals spread across the biomes they belong to
+        var nextAnimalId = 0
+        ANIMAL_SPAWNS.forEach { spec ->
+            repeat(spec.count) {
+                val spot = findLandSpot(spec.biomes)
+                val ax: Float
+                val az: Float
+                val ay: Float
+                if (spot != null) {
+                    ax = spot[0]; ay = spot[1]; az = spot[2]
+                } else {
+                    val ang = rng.nextFloat() * 6.2831855f
+                    val rad = rng.nextFloat() * w.sizeX * 0.3f
+                    ax = cx + cos(ang) * rad
+                    az = cz + sin(ang) * rad
+                    ay = w.walkSurfaceY(
+                        ax.toInt().coerceIn(0, w.sizeX - 1),
+                        az.toInt().coerceIn(0, w.sizeZ - 1)
+                    )
+                }
+                animals += AnimalAI(
+                    nextAnimalId,
+                    spec.kind,
+                    ax, az, ay,
+                    RngLite(seed + 4000L + nextAnimalId * 31L)
+                )
+                nextAnimalId++
+            }
         }
+    }
+
+    /** Random dry, walkable column inside the requested biomes. */
+    private fun findLandSpot(biomes: Set<Biome>): FloatArray? {
+        val w = gen.world
+        repeat(160) {
+            val x = (3 + rng.nextFloat() * (w.sizeX - 6)).toInt().coerceIn(0, w.sizeX - 1)
+            val z = (3 + rng.nextFloat() * (w.sizeZ - 6)).toInt().coerceIn(0, w.sizeZ - 1)
+            if (gen.biomeAt(x.toFloat(), z.toFloat()) !in biomes) return@repeat
+            val surfY = w.surfaceY(x, z)
+            if (surfY <= w.waterLevel) return@repeat
+            val surf = w.getBlock(x, surfY, z)
+            val walkable = surf == BlockType.GRASS || surf == BlockType.GRASS_LIGHT ||
+                surf == BlockType.GRASS_FOREST || surf == BlockType.SAND
+            if (!walkable) return@repeat
+            return floatArrayOf(x + 0.5f, surfY + 1f, z + 0.5f)
+        }
+        return null
     }
 
     private fun spawnAmbience() {
         clouds.clear()
         fireflies.clear()
         val w = gen.world
-        repeat(7) { i ->
+        val scale = VoxelTerrainGenerator.RESOLUTION.toFloat()
+        val span = w.sizeX.toFloat()
+        val spanScale = span / 56f // speed relative to the original island width
+        repeat(18) {
             clouds += Cloud(
                 x = rng.nextFloat() * w.sizeX,
                 z = rng.nextFloat() * w.sizeZ,
-                y = w.sizeY * (0.85f + rng.nextFloat() * 0.25f),
-                scale = 1.2f + rng.nextFloat() * 2.2f,
-                speed = 0.25f + rng.nextFloat() * 0.45f,
+                y = w.sizeY * (0.85f + rng.nextFloat() * 0.22f),
+                scale = span * (0.045f + rng.nextFloat() * 0.075f),
+                speed = (0.25f + rng.nextFloat() * 0.45f) * scale * spanScale,
                 seed = rng.nextFloat() * 100f
             )
         }
-        repeat(18) { i ->
+        repeat(64) {
+            val fx = rng.nextFloat() * w.sizeX
+            val fz = rng.nextFloat() * w.sizeZ
+            val ground = w.walkSurfaceY(
+                fx.toInt().coerceIn(0, w.sizeX - 1),
+                fz.toInt().coerceIn(0, w.sizeZ - 1)
+            )
             fireflies += Firefly(
-                x = rng.nextFloat() * w.sizeX,
-                y = w.walkSurfaceY(
-                    rng.nextFloat().toInt().coerceIn(0, w.sizeX - 1),
-                    0
-                ) + 0.5f + rng.nextFloat() * 1.5f,
-                z = rng.nextFloat() * w.sizeZ,
+                x = fx,
+                y = ground + (0.5f + rng.nextFloat() * 1.5f) * scale,
+                z = fz,
                 phase = rng.nextFloat() * 6.28f,
                 speed = 0.4f + rng.nextFloat() * 0.8f
             )
@@ -243,6 +304,7 @@ class EcosystemSimulation(
         val cx = w.centerX
         val cz = w.centerZ
         val bounds = minOf(w.sizeX, w.sizeZ) * 0.46f
+        val scale = VoxelTerrainGenerator.RESOLUTION.toFloat()
 
         // Predators nearby? (for villager flee)
         val predatorXZ = animals.filter { it.isAlive && !it.isHerbivore }
@@ -254,7 +316,7 @@ class EcosystemSimulation(
             val threatened = predatorXZ.any { (px, pz) ->
                 val dx = px - v.x
                 val dz = pz - v.z
-                dx * dx + dz * dz < 20f
+                dx * dx + dz * dz < 20f * scale * scale
             }
             val camp = campfires.firstOrNull()
             v.update(
@@ -304,7 +366,9 @@ class EcosystemSimulation(
                 if (!r.alive && r.kind == ResourceKind.BERRY) {
                     r.alive = true
                     r.amount = 1f
-                    w.setBlock(r.x.toInt(), r.y.toInt(), r.z.toInt(), BlockType.BERRY)
+                    VoxelTerrainGenerator.placeCluster(
+                        w, r.x.toInt(), r.y.toInt(), r.z.toInt(), BlockType.BERRY
+                    )
                     terrainListeners.forEach {
                         it(TerrainMutated(r.x.toInt(), r.y.toInt(), r.z.toInt(), BlockType.BERRY))
                     }
@@ -315,20 +379,20 @@ class EcosystemSimulation(
         // --- Clouds + fireflies ----------------------------------------
         clouds.forEach { c ->
             c.x += c.speed * dt * 1.6f
-            if (c.x > w.sizeX + 4f) c.x = -4f
+            if (c.x > w.sizeX + 4f * scale) c.x = -4f * scale
         }
         val night = nightFactor(timeOfDay)
         fireflies.forEach { f ->
             f.phase += dt * f.speed * 2.2f
-            f.x += sin(f.phase * 0.7f) * dt * 0.6f
-            f.z += cos(f.phase * 0.5f) * dt * 0.6f
-            f.y += sin(f.phase) * dt * 0.35f
+            f.x += sin(f.phase * 0.7f) * dt * 0.6f * scale
+            f.z += cos(f.phase * 0.5f) * dt * 0.6f * scale
+            f.y += sin(f.phase) * dt * 0.35f * scale
             val ground = w.walkSurfaceY(
                 f.x.toInt().coerceIn(0, w.sizeX - 1),
                 f.z.toInt().coerceIn(0, w.sizeZ - 1)
             )
-            if (f.y < ground + 0.4f || f.y > ground + 3.5f) {
-                f.y = ground + 0.8f + rng.nextFloat() * 1.2f
+            if (f.y < ground + 0.4f * scale || f.y > ground + 3.5f * scale) {
+                f.y = ground + (0.8f + rng.nextFloat() * 1.2f) * scale
             }
         }
 
@@ -342,19 +406,35 @@ class EcosystemSimulation(
             ResourceKind.BERRY, ResourceKind.CROP -> {
                 node.alive = false
                 node.amount = 0f
-                w.setBlock(node.x.toInt(), node.y.toInt(), node.z.toInt(), BlockType.AIR)
+                val type = if (kind == ResourceKind.BERRY) BlockType.BERRY else BlockType.CROP
+                VoxelTerrainGenerator.clearCluster(
+                    w, node.x.toInt(), node.y.toInt(), node.z.toInt(), type
+                )
                 terrainListeners.forEach {
                     it(TerrainMutated(node.x.toInt(), node.y.toInt(), node.z.toInt(), BlockType.AIR))
                 }
             }
             ResourceKind.TREE -> {
-                node.amount -= 1f
-                // Chop a wood block from the trunk
+                // Chop one fine-block layer from the top of the trunk
+                val s = VoxelTerrainGenerator.RESOLUTION
                 val tx = node.x.toInt()
                 val tz = node.z.toInt()
-                val ty = node.y.toInt() + node.amount.toInt().coerceAtLeast(0)
-                if (w.getBlock(tx, ty, tz) == BlockType.WOOD || w.getBlock(tx, ty, tz) == BlockType.WOOD_DARK) {
-                    w.setBlock(tx, ty, tz, BlockType.AIR)
+                val layer = (node.amount.toInt() - 1).coerceAtLeast(0)
+                val ty = node.y.toInt() + layer
+                node.amount -= 1f
+                var chopped = false
+                for (dx in 0 until s) {
+                    for (dz in 0 until s) {
+                        val bx = tx + dx
+                        val bz = tz + dz
+                        val b = w.getBlock(bx, ty, bz)
+                        if (b == BlockType.WOOD || b == BlockType.WOOD_DARK) {
+                            w.setBlock(bx, ty, bz, BlockType.AIR)
+                            chopped = true
+                        }
+                    }
+                }
+                if (chopped) {
                     terrainListeners.forEach { it(TerrainMutated(tx, ty, tz, BlockType.AIR)) }
                 }
                 if (node.amount <= 0f) {
@@ -371,19 +451,32 @@ class EcosystemSimulation(
 
     private fun placeHutBlock(x: Int, z: Int) {
         val w = gen.world
+        val s = VoxelTerrainGenerator.RESOLUTION
         val y = w.walkSurfaceY(x.coerceIn(0, w.sizeX - 1), z.coerceIn(0, w.sizeZ - 1)).toInt()
-        if (y <= 0 || y >= w.sizeY - 1) return
-        if (!w.isAir(x, y, z)) return
-        val block = if (rng.nextFloat() < 0.65f) BlockType.HUT_WALL else BlockType.HUT_ROOF
-        w.setBlock(x, y, z, block)
-        terrainListeners.forEach { it(TerrainMutated(x, y, z, block)) }
+        if (y <= 0 || y >= w.sizeY - s) return
+        var placed = false
+        for (dx in 0 until s) {
+            for (dz in 0 until s) {
+                for (dy in 0 until s) {
+                    val bx = (x + dx).coerceIn(1, w.sizeX - 2)
+                    val bz = (z + dz).coerceIn(1, w.sizeZ - 2)
+                    val by = y + dy
+                    if (by >= w.sizeY - 1 || !w.isAir(bx, by, bz)) continue
+                    val block = if (rng.nextFloat() < 0.65f) BlockType.HUT_WALL else BlockType.HUT_ROOF
+                    w.setBlock(bx, by, bz, block)
+                    placed = true
+                }
+            }
+        }
+        if (placed) terrainListeners.forEach { it(TerrainMutated(x, y, z, BlockType.HUT_WALL)) }
     }
 
     /** Tap interaction: nudge nearest entity or drop a berry resource. */
     fun interactAt(worldX: Float, worldZ: Float) {
         val w = gen.world
+        val scale = VoxelTerrainGenerator.RESOLUTION.toFloat()
         var bestV: VillagerAI? = null
-        var bestD = 2.2f
+        var bestD = 2.2f * scale
         villagers.forEach { v ->
             if (!v.isAlive) return@forEach
             val d = dist2(v.x, v.z, worldX, worldZ)
@@ -398,7 +491,7 @@ class EcosystemSimulation(
         }
 
         var bestA: AnimalAI? = null
-        var bestAD = 2.2f
+        var bestAD = 2.2f * scale
         animals.forEach { a ->
             if (!a.isAlive) return@forEach
             val d = dist2(a.x, a.z, worldX, worldZ)
@@ -413,11 +506,12 @@ class EcosystemSimulation(
         }
 
         // Drop a berry bush
-        val x = worldX.toInt().coerceIn(1, w.sizeX - 2)
-        val z = worldZ.toInt().coerceIn(1, w.sizeZ - 2)
+        val s = VoxelTerrainGenerator.RESOLUTION
+        val x = worldX.toInt().coerceIn(1, w.sizeX - 1 - s)
+        val z = worldZ.toInt().coerceIn(1, w.sizeZ - 1 - s)
         val y = w.walkSurfaceY(x, z).toInt()
         if (w.isAir(x, y, z)) {
-            w.setBlock(x, y, z, BlockType.BERRY)
+            VoxelTerrainGenerator.placeCluster(w, x, y, z, BlockType.BERRY)
             resources += ResourceNode(
                 id = (90_000 + tick).toInt(),
                 kind = ResourceKind.BERRY,
@@ -499,22 +593,24 @@ class EcosystemSimulation(
         }
 
         val particles = buildList {
+            val scale = VoxelTerrainGenerator.RESOLUTION.toFloat()
+            val half = scale * 0.5f
             // Campfire embers
             campfires.forEach { c ->
                 repeat(4) { i ->
                     val t = (System.nanoTime() * 1e-9f + i * 0.37f) % 1f
-                    val rise = t * 1.4f
+                    val rise = t * 1.4f * scale
                     val flicker = 0.7f + 0.3f * kotlin.math.sin(t * 20f + i)
                     add(
                         SimTypes.ParticleSnapshot(
-                            x = c.x + 0.5f + sin(t * 6f + i) * 0.18f,
-                            y = c.y + 1f + rise,
-                            z = c.z + 0.5f + cos(t * 5f + i) * 0.18f,
+                            x = c.x + half + sin(t * 6f + i) * 0.18f * scale,
+                            y = c.y + scale + rise,
+                            z = c.z + half + cos(t * 5f + i) * 0.18f * scale,
                             r = 1f,
                             g = 0.55f + 0.25f * flicker,
                             b = 0.2f,
                             a = (1f - t) * 0.85f,
-                            size = 0.12f + 0.1f * (1f - t)
+                            size = (0.12f + 0.1f * (1f - t)) * scale
                         )
                     )
                 }
@@ -533,7 +629,7 @@ class EcosystemSimulation(
                             g = 0.95f,
                             b = 0.55f,
                             a = nf * twinkle * 0.9f,
-                            size = 0.1f + 0.05f * twinkle
+                            size = (0.1f + 0.05f * twinkle) * scale
                         )
                     )
                 }
