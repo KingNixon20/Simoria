@@ -154,6 +154,11 @@ class SceneRenderer(
     private var profWaterActiveMax = 0
     private var profDirtyOpaqueMax = 0
     private var profDirtyWaterMax = 0
+    private var dirtyChunksMeshedThisFrame = 0
+    private var profDirtyMeshedSum = 0L
+    private var profDirtyMeshedMax = 0
+    private var profJniPollNsSum = 0L
+    private var profJniPollNsMax = 0L
     private var profUiRecompsLast = 0
     private var profLodBuilds = 0
     private var profMegaCombines = 0
@@ -761,6 +766,13 @@ class SceneRenderer(
         if (dO > profDirtyOpaqueMax) profDirtyOpaqueMax = dO
         val dW = countDirty(waterDirtyFine)
         if (dW > profDirtyWaterMax) profDirtyWaterMax = dW
+        val jniNs = (sim.lastJniPollMs * 1_000_000f).toLong()
+        profJniPollNsSum += jniNs
+        if (jniNs > profJniPollNsMax) profJniPollNsMax = jniNs
+        profDirtyMeshedSum += dirtyChunksMeshedThisFrame
+        if (dirtyChunksMeshedThisFrame > profDirtyMeshedMax) {
+            profDirtyMeshedMax = dirtyChunksMeshedThisFrame
+        }
         val span = now - profWindowStart
         if (span < 2_000_000_000L || profFrames == 0) return
         val n = profFrames.toFloat()
@@ -779,6 +791,11 @@ class SceneRenderer(
         val tickMaxMs = sim.profTickNsMax / 1e6f
         val aiAvgMs = if (tickCount > 0) sim.profAiNsSum / 1e6f / tickCount else 0f
         val waterAvgMs = if (tickCount > 0) sim.profWaterNsSum / 1e6f / tickCount else 0f
+        val activeEntities = sim.activeEntityCount
+        val dirtyMeshedAvg = profDirtyMeshedSum.toFloat() / n
+        val jniPollAvgMs = profJniPollNsSum / 1e6f / n
+        val jniPollMaxMs = profJniPollNsMax / 1e6f
+        sim.reportMeshStats(dirtyChunksMeshedThisFrame, sim.lastJniPollMs)
         sim.resetProfileCounters()
 
         Log.i(
@@ -789,7 +806,8 @@ class SceneRenderer(
                     "ar=%.2f/%.2f sim=%.2f/%.2f mesh=%.2f/%.2f entity=%.2f/%.2f " +
                     "shadow=%.2f/%.2f draw=%.2f/%.2f ms (avg/max) | " +
                     "drawCalls=%.1f/%d simTicks=%d tickAvg=%.2f tickMax=%.2f " +
-                    "aiAvg=%.2f waterAvg=%.2f | " +
+                    "aiAvg=%.2f waterAvg=%.2f activeEntities=%d " +
+                    "dirtyMeshed=%.2f/%d jniPoll=%.2f/%.2fms | " +
                     "uiRecomp=%d uiRecompMaxGap=%.0fms | " +
                     "shadowRes=%d shadowPasses=%d lodBuilds=%d megaCombines=%d " +
                     "waterCells=%d activeMax=%d flowSteps=%d waterGrace=%.1f " +
@@ -818,6 +836,11 @@ class SceneRenderer(
                 tickMaxMs,
                 aiAvgMs,
                 waterAvgMs,
+                activeEntities,
+                dirtyMeshedAvg,
+                profDirtyMeshedMax,
+                jniPollAvgMs,
+                jniPollMaxMs,
                 uiDelta,
                 uiGapMaxMs,
                 preset.shadowMapSize,
@@ -856,6 +879,10 @@ class SceneRenderer(
         profWaterActiveMax = 0
         profDirtyOpaqueMax = 0
         profDirtyWaterMax = 0
+        profDirtyMeshedSum = 0L
+        profDirtyMeshedMax = 0
+        profJniPollNsSum = 0L
+        profJniPollNsMax = 0L
         profLodBuilds = 0
         profMegaCombines = 0
     }
@@ -1644,6 +1671,7 @@ class SceneRenderer(
             setupFreshMeshGrid(w, cols, rows)
         }
         val frameStart = SystemClock.elapsedRealtimeNanos()
+        dirtyChunksMeshedThisFrame = 0
         if (appliedLodStep != preset.lodStep) {
             appliedLodStep = preset.lodStep
             java.util.Arrays.fill(lodDirty, true)
@@ -1667,6 +1695,7 @@ class SceneRenderer(
             }
             i++
         }
+        dirtyChunksMeshedThisFrame += done
         if (fullRebuildActive && !anyDirty(opaqueDirtyFine)) fullRebuildActive = false
 
         // --- Water fine pass (throttled by quality tier) -----------------
@@ -1687,6 +1716,7 @@ class SceneRenderer(
                         rebuildWaterFine(wi)
                         waterDirtyFine[wi] = false
                         waterBudget--
+                        dirtyChunksMeshedThisFrame++
                         if (SystemClock.elapsedRealtimeNanos() - frameStart > REBUILD_TIME_BUDGET_NS) break
                     }
                     wi++

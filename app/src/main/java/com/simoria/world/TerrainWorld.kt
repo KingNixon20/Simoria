@@ -32,6 +32,13 @@ class TerrainWorld(
     private val chunksZ = (sizeZ + CHUNK_Z - 1) ushr CHUNK_Z_SHIFT
     private val chunks = arrayOfNulls<ByteArray>(chunksX * chunksY * chunksZ)
 
+    /**
+     * Optional hook fired for local (non-native-mirror) edits so the native
+     * simulation can be kept authoritative for create/terrain commands.
+     */
+    var onLocalEdit: ((x: Int, y: Int, z: Int, id: Int) -> Unit)? = null
+    private var applyingRemote = false
+
     /** Water surface height in world units (blocks); 0 when there is no sea. */
     var waterLevel: Int = 0
 
@@ -136,6 +143,64 @@ class TerrainWorld(
                 ny--
             }
             topAnyMap[col] = ny.toShort()
+        }
+
+        if (oldId != newId && !applyingRemote) {
+            onLocalEdit?.invoke(x, y, z, newId)
+        }
+    }
+
+    /** Apply a chunk snapshot pushed from the native simulation (render mirror). */
+    fun applyRawChunk(chunkIndex: Int, data: ByteArray, terrainChanged: Boolean) {
+        if (chunkIndex < 0 || chunkIndex >= chunks.size) return
+        val cx = chunkIndex % chunksX
+        val rem = chunkIndex / chunksX
+        val cz = rem % chunksZ
+        val cy = rem / chunksZ
+        var chunk = chunks[chunkIndex]
+        if (chunk == null) chunk = ByteArray(CHUNK_VOLUME)
+        var oldWater = 0
+        var newWater = 0
+        if (chunks[chunkIndex] != null) {
+            for (b in chunk) if ((b.toInt() and 0xFF) == 10) oldWater++
+        }
+        for (b in data) if ((b.toInt() and 0xFF) == 10) newWater++
+        waterBlocks += newWater - oldWater
+        System.arraycopy(data, 0, chunk, 0, CHUNK_VOLUME)
+        chunks[chunkIndex] = chunk
+
+        applyingRemote = true
+        val xStart = cx shl CHUNK_X_SHIFT
+        val xEnd = minOf(sizeX, xStart + CHUNK_X)
+        val zStart = cz shl CHUNK_Z_SHIFT
+        val zEnd = minOf(sizeZ, zStart + CHUNK_Z)
+        for (z in zStart until zEnd) {
+            for (x in xStart until xEnd) {
+                var h = -1
+                var any = -1
+                for (y in sizeY - 1 downTo 0) {
+                    val id = getBlockId(x, y, z)
+                    if (id == 0) continue
+                    if (any < 0) any = y
+                    if (id != 10) {
+                        h = y
+                        break
+                    }
+                }
+                val col = z * sizeX + x
+                heightMap[col] = h.toShort()
+                topAnyMap[col] = any.toShort()
+            }
+        }
+        applyingRemote = false
+        if (terrainChanged) terrainVersion++
+    }
+
+    /** Iterate all allocated chunk buffers (save/load upload). */
+    fun forEachChunk(action: (Int, ByteArray) -> Unit) {
+        for (i in chunks.indices) {
+            val c = chunks[i] ?: continue
+            action(i, c)
         }
     }
 

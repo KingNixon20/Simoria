@@ -1,0 +1,946 @@
+#include "simulation.h"
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+
+namespace sim {
+
+namespace {
+constexpr int kWaterDx[4] = {1, -1, 0, 0};
+constexpr int kWaterDz[4] = {0, 0, 1, -1};
+} // namespace
+
+Simulation::Simulation(uint64_t seed, int sizeX, int sizeY, int sizeZ, bool startWorker)
+    : async_(startWorker),
+      world_(sizeX, sizeY, sizeZ),
+      rng_(seed ^ 0xA5A5A5A5ULL) {
+    frameBuf_[0].reset(new uint8_t[kFrameBytes]);
+    frameBuf_[1].reset(new uint8_t[kFrameBytes]);
+    std::memset(frameBuf_[0].get(), 0, kFrameBytes);
+    std::memset(frameBuf_[1].get(), 0, kFrameBytes);
+    resetLocked(seed, sizeX, sizeY, sizeZ, 0);
+    if (startWorker) this->startWorker();
+}
+
+Simulation::~Simulation() {
+    stopWorker_.store(true, std::memory_order_relaxed);
+    if (worker_.joinable()) worker_.join();
+}
+
+void Simulation::startWorker() {
+    worker_ = std::thread([this]() { workerLoop(); });
+}
+
+void Simulation::workerLoop() {
+    using Clock = std::chrono::steady_clock;
+    const auto step = std::chrono::microseconds(16667);
+    auto next = Clock::now();
+    while (!stopWorker_.load(std::memory_order_relaxed)) {
+        next += step;
+        advance(1.f / 60.f);
+        auto now = Clock::now();
+        if (next > now) {
+            std::this_thread::sleep_until(next);
+        } else {
+            next = now;
+        }
+    }
+}
+
+void Simulation::resetLocked(uint64_t seed, int sx, int sy, int sz, int waterLevel) {
+    (void)waterLevel;
+    world_.resetDimensions(sx, sy, sz);
+    world_.resetFlat(kInitialRockLayers, kStoneDark, kStone);
+    water_.reset();
+    seed_ = seed;
+    rng_.importState(seed ^ 0xA5A5A5A5ULL);
+    tick_ = 0;
+    timeOfDay_ = 0.28f;
+    xpValue_ = 0;
+    levelValue_ = 1;
+    nextVillagerId_ = 0;
+    nextAnimalId_ = 0;
+    nextResourceId_ = 100;
+    ambienceSpawned_ = false;
+    aiAccumulator_ = 0.f;
+    waterTickAccum_ = 0.f;
+    waterFlowSteps_ = 0;
+    waterGraceTimer_ = 0.f;
+    waterRecheckAccum_ = 0.f;
+    waterMovedThisStep_ = false;
+    alpha_ = 1.f;
+    aiTickCounter_ = 0;
+    hudVillagers_ = 0;
+    hudAnimals_ = 0;
+    hudTrees_ = 0;
+    hudFood_ = 0.f;
+    activeEntityCount_ = 0;
+    hudDirtyMeshed_ = 0;
+    hudUploadMs_ = 0.f;
+
+    anCount_ = 0;
+    viCount_ = 0;
+    ptCount_ = 0;
+    acCount_ = 0;
+    reCount_ = 0;
+    spCount_ = 0;
+    cfCount_ = 0;
+    clCount_ = 0;
+    ffCount_ = 0;
+    prevVisV_.count = 0;
+    nextVisV_.count = 0;
+    prevVisA_.count = 0;
+    nextVisA_.count = 0;
+    cmdHead_ = cmdTail_ = 0;
+
+    predatorGrid_.configure(sx, sz);
+    herbivoreGrid_.configure(sx, sz);
+    threatGrid_.configure(sx, sz);
+    foodGrid_.configure(sx, sz);
+    treeGrid_.configure(sx, sz);
+    for (int k = 0; k < ANIMAL_KIND_COUNT; ++k) {
+        herdCX_[k] = 0.f;
+        herdCZ_[k] = 0.f;
+        herdCount_[k] = 0;
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(dirtyMutex_);
+        dirtyHead_ = dirtyTail_ = dirtyRingCount_ = 0;
+        dirtyPending_.store(0, std::memory_order_relaxed);
+    }
+    // Renderer full-rebuilds on reset; drop any leftover dirty chunks.
+    for (int ci = 0; ci < world_.totalChunks(); ++ci) world_.clearDirty(ci);
+
+    spawnAmbience();
+    ambienceSpawned_ = true;
+    updateDayTint(timeOfDay_);
+    captureSnapshot();
+    publishFrame();
+}
+
+void Simulation::reset(uint64_t seed, int sizeX, int sizeY, int sizeZ, int waterLevel) {
+    std::lock_guard<std::mutex> lk(stateMutex_);
+    resetLocked(seed, sizeX, sizeY, sizeZ, waterLevel);
+    flushDirty();
+}
+
+void Simulation::setPaused(bool p) { paused_.store(p, std::memory_order_relaxed); }
+void Simulation::setSimSpeed(float s) { simSpeed_.store(s, std::memory_order_relaxed); }
+void Simulation::setTickHz(float hz) {
+    tickHz_.store(clampf(hz, 5.f, 15.f), std::memory_order_relaxed);
+}
+void Simulation::setWaterQuality(int q) {
+    if (q < 0) q = 0;
+    if (q > 2) q = 2;
+    waterQuality_.store(q, std::memory_order_relaxed);
+}
+
+void Simulation::resetProfile() {
+    std::lock_guard<std::mutex> lk(stateMutex_);
+    profTickCount_ = 0;
+    profTickNsSum_ = 0.0;
+    profTickNsMax_ = 0.0;
+    profAiNsSum_ = 0.0;
+    profWaterNsSum_ = 0.0;
+}
+
+void Simulation::setBlockImmediate(int x, int y, int z, int id) {
+    if (id < 0 || id > 255) return;
+    std::lock_guard<std::mutex> lk(stateMutex_);
+    world_.setBlockId(x, y, z, static_cast<uint8_t>(id));
+}
+
+void Simulation::enqueueSpawnElement(int element, float x, float z, float groundY,
+                                     float spread, int brush) {
+    std::lock_guard<std::mutex> lk(stateMutex_);
+    int next = (cmdTail_ + 1) % 512;
+    if (next == cmdHead_) return;
+    Command& c = cmds_[cmdTail_];
+    c.type = CMD_SPAWN_ELEMENT;
+    c.a = x; c.b = z; c.c = groundY; c.d = spread;
+    c.i0 = element; c.i1 = brush; c.i2 = 0;
+    cmdTail_ = next;
+}
+
+void Simulation::enqueuePlaceObject(int element, float x, float z, float groundY,
+                                    int animalKindOrd) {
+    std::lock_guard<std::mutex> lk(stateMutex_);
+    int next = (cmdTail_ + 1) % 512;
+    if (next == cmdHead_) return;
+    Command& c = cmds_[cmdTail_];
+    c.type = CMD_PLACE_OBJECT;
+    c.a = x; c.b = z; c.c = groundY; c.d = 0.f;
+    c.i0 = element; c.i1 = animalKindOrd; c.i2 = 0;
+    cmdTail_ = next;
+}
+
+void Simulation::enqueueTerrainTool(int tool, float worldX, float worldZ, int brush) {
+    std::lock_guard<std::mutex> lk(stateMutex_);
+    int next = (cmdTail_ + 1) % 512;
+    if (next == cmdHead_) return;
+    Command& c = cmds_[cmdTail_];
+    c.type = CMD_TERRAIN_TOOL;
+    c.a = worldX; c.b = worldZ; c.c = 0.f; c.d = 0.f;
+    c.i0 = tool; c.i1 = brush; c.i2 = 0;
+    cmdTail_ = next;
+}
+
+void Simulation::enqueueInteract(float worldX, float worldZ) {
+    std::lock_guard<std::mutex> lk(stateMutex_);
+    int next = (cmdTail_ + 1) % 512;
+    if (next == cmdHead_) return;
+    Command& c = cmds_[cmdTail_];
+    c.type = CMD_INTERACT;
+    c.a = worldX; c.b = worldZ; c.c = 0.f; c.d = 0.f;
+    c.i0 = 0; c.i1 = 0; c.i2 = 0;
+    cmdTail_ = next;
+}
+
+void Simulation::enqueueSkip(bool day) {
+    std::lock_guard<std::mutex> lk(stateMutex_);
+    int next = (cmdTail_ + 1) % 512;
+    if (next == cmdHead_) return;
+    Command& c = cmds_[cmdTail_];
+    c.type = day ? CMD_SKIP_DAY : CMD_SKIP_NIGHT;
+    c.a = c.b = c.c = c.d = 0.f;
+    c.i0 = c.i1 = c.i2 = 0;
+    cmdTail_ = next;
+}
+
+void Simulation::processCommands() {
+    while (cmdHead_ != cmdTail_) {
+        Command c = cmds_[cmdHead_];
+        cmdHead_ = (cmdHead_ + 1) % 512;
+        switch (c.type) {
+            case CMD_SPAWN_ELEMENT: {
+                int element = c.i0;
+                if (element < 0 || element > 2) break;
+                if (ptCount_ >= kMaxParticles) break;
+                int sx = world_.sizeX(), sy = world_.sizeY(), sz = world_.sizeZ();
+                float spread = c.d;
+                float px = clampf(c.a + (rng_.nextFloat() - 0.5f) * 2.f * spread, 1.f, sx - 2.f);
+                float pz = clampf(c.b + (rng_.nextFloat() - 0.5f) * 2.f * spread, 1.f, sz - 2.f);
+                float baseY = std::max(c.c + 8.f, static_cast<float>(sy - 7));
+                float py = std::min(baseY + rng_.nextFloat() * 2.f, static_cast<float>(sy - 1));
+                int brush = c.i1;
+                if (brush < 1) brush = 1;
+                if (brush > 10) brush = 10;
+                int i = ptCount_++;
+                ptX_[i] = px; ptY_[i] = py; ptZ_[i] = pz; ptVy_[i] = 0.f;
+                ptKind_[i] = element; ptBrush_[i] = brush;
+                break;
+            }
+            case CMD_PLACE_OBJECT: {
+                int element = c.i0;
+                int sx = world_.sizeX(), sy = world_.sizeY(), sz = world_.sizeZ();
+                int ix = static_cast<int>(std::floor(c.a));
+                int iz = static_cast<int>(std::floor(c.b));
+                if (ix < 2) ix = 2;
+                if (ix > sx - 3) ix = sx - 3;
+                if (iz < 2) iz = 2;
+                if (iz > sz - 3) iz = sz - 3;
+                if (element == SAPLING) {
+                    int baseY = std::max(1, world_.surfaceY(ix, iz) + 1);
+                    while (baseY < sy - 40 && !world_.isAir(ix, baseY, iz)) ++baseY;
+                    if (baseY >= sy - 40) break;
+                    int style = rng_.nextInt(4);
+                    placeSaplingStage(ix, iz, baseY, style, 0);
+                    spreadGrass(ix, iz, 8.f);
+                    int headroom = sy - 1 - baseY - 14;
+                    int cap = std::max(3, headroom);
+                    int trunkH = std::min(treeTrunkHeight(style, 0), cap);
+                    if (reCount_ < kMaxResources && spCount_ < kMaxSaplings) {
+                        int ri = reCount_++;
+                        reId_[ri] = nextResourceId_++;
+                        reKind_[ri] = TREE;
+                        reX_[ri] = static_cast<float>(ix);
+                        reY_[ri] = static_cast<float>(baseY);
+                        reZ_[ri] = static_cast<float>(iz);
+                        reAmount_[ri] = static_cast<float>(trunkH);
+                        reAlive_[ri] = 1;
+                        int si = spCount_++;
+                        spX_[si] = ix; spZ_[si] = iz; spBaseY_[si] = baseY;
+                        spStyle_[si] = style; spStage_[si] = 0;
+                        spAge_[si] = 0.f; spAcornTimer_[si] = 0.f;
+                        spNode_[si] = ri;
+                    }
+                    awardXp(20);
+                } else if (element == ANIMAL_ELEM) {
+                    int kind = c.i1;
+                    if (kind < 0 || kind >= ANIMAL_KIND_COUNT) kind = rng_.nextInt(ANIMAL_KIND_COUNT);
+                    int id = nextAnimalId_++;
+                    int by = std::max(1, world_.surfaceY(ix, iz) + 1);
+                    while (by < sy - 12 && !world_.isAir(ix, by, iz)) ++by;
+                    spreadGrass(ix, iz, 15.f);
+                    scatterMeadowTufts(ix, iz, by, 15.f);
+                    addAnimal(id, kind, ix + 0.5f, iz + 0.5f, static_cast<float>(by));
+                    awardXp(25);
+                } else if (element == HUMAN) {
+                    int id = nextVillagerId_++;
+                    int by = std::max(1, world_.surfaceY(ix, iz) + 1);
+                    while (by < sy - 12 && !world_.isAir(ix, by, iz)) ++by;
+                    placeHumanCamp(ix, iz, by);
+                    addVillager(id, ix + 0.5f, iz + 0.5f, static_cast<float>(by));
+                    awardXp(30);
+                }
+                break;
+            }
+            case CMD_TERRAIN_TOOL:
+                applyTerrainTool(c.i0, c.a, c.b, c.i1);
+                break;
+            case CMD_INTERACT: {
+                float wx = c.a, wz = c.b;
+                float bestD = 2.2f * kObjectRangeScale;
+                int bestVi = -1;
+                for (int i = 0; i < viCount_; ++i) {
+                    if (viHealth_[i] <= 0.f) continue;
+                    float d = dist2(viX_[i], viZ_[i], wx, wz);
+                    if (d < bestD * bestD) {
+                        bestD = std::sqrt(d);
+                        bestVi = i;
+                    }
+                }
+                if (bestVi >= 0) {
+                    viTargetX_[bestVi] += (wx - viX_[bestVi]) * 0.35f;
+                    viTargetZ_[bestVi] += (wz - viZ_[bestVi]) * 0.35f;
+                    break;
+                }
+                float bestAD = 2.2f * kObjectRangeScale;
+                int bestAn = -1;
+                for (int i = 0; i < anCount_; ++i) {
+                    if (anHealth_[i] <= 0.f) continue;
+                    float d = dist2(anX_[i], anZ_[i], wx, wz);
+                    if (d < bestAD * bestAD) {
+                        bestAD = std::sqrt(d);
+                        bestAn = i;
+                    }
+                }
+                if (bestAn >= 0) {
+                    anTargetX_[bestAn] += (wx - anX_[bestAn]) * 0.4f;
+                    anTargetZ_[bestAn] += (wz - anZ_[bestAn]) * 0.4f;
+                    break;
+                }
+                int sx = world_.sizeX(), sy = world_.sizeY(), sz = world_.sizeZ();
+                int x = static_cast<int>(wx);
+                int z = static_cast<int>(wz);
+                if (x < 1) x = 1;
+                if (x > sx - 1 - kObjectSize) x = sx - 1 - kObjectSize;
+                if (z < 1) z = 1;
+                if (z > sz - 1 - kObjectSize) z = sz - 1 - kObjectSize;
+                int y = static_cast<int>(world_.walkSurfaceY(x, z));
+                if (y >= 0 && y < sy && world_.isAir(x, y, z)) {
+                    placeCluster(x, y, z, kBerry);
+                    if (reCount_ < kMaxResources) {
+                        int ri = reCount_++;
+                        reId_[ri] = 90000 + static_cast<int>(tick_);
+                        reKind_[ri] = BERRY;
+                        reX_[ri] = static_cast<float>(x);
+                        reY_[ri] = static_cast<float>(y);
+                        reZ_[ri] = static_cast<float>(z);
+                        reAmount_[ri] = 1.f;
+                        reAlive_[ri] = 1;
+                    }
+                }
+                break;
+            }
+            case CMD_SKIP_DAY:
+                timeOfDay_ = 0.5f;
+                updateDayTint(timeOfDay_);
+                break;
+            case CMD_SKIP_NIGHT:
+                timeOfDay_ = 0.f;
+                updateDayTint(timeOfDay_);
+                break;
+            default:
+                break;
+        }
+    }
+}
+
+void Simulation::advance(float dt) {
+    std::lock_guard<std::mutex> lk(stateMutex_);
+    advanceLocked(dt);
+}
+
+void Simulation::advanceLocked(float dt) {
+    processCommands();
+    float d = clampf(dt, 0.f, 0.05f);
+    updateElementPhysics(d);
+    if (paused_.load(std::memory_order_relaxed)) {
+        alpha_ = 1.f;
+        captureSnapshot();
+        flushDirty();
+        publishFrame();
+        return;
+    }
+    float scaled = clampf(d * simSpeed_.load(std::memory_order_relaxed), 0.f, 0.1f);
+    float hz = clampf(tickHz_.load(std::memory_order_relaxed), 5.f, 15.f);
+    float step = 1.f / hz;
+    aiAccumulator_ += scaled;
+    float maxBacklog = step * 2.f;
+    if (aiAccumulator_ > maxBacklog) aiAccumulator_ = maxBacklog;
+    int guard = 0;
+    while (aiAccumulator_ >= step && guard < 2) {
+        tickOnce(step);
+        aiAccumulator_ -= step;
+        ++guard;
+    }
+    alpha_ = clampf(aiAccumulator_ / step, 0.f, 1.f);
+    flushDirty();
+    publishFrame();
+}
+
+void Simulation::updateElementPhysics(float dt) {
+    if (dt > 0.f && ptCount_ > 0) {
+        int i = 0;
+        while (i < ptCount_) {
+            ptVy_[i] -= kElementGravity * dt;
+            if (ptVy_[i] < -140.f) ptVy_[i] = -140.f;
+            ptY_[i] += ptVy_[i] * dt;
+            int ix = static_cast<int>(std::floor(ptX_[i]));
+            int iz = static_cast<int>(std::floor(ptZ_[i]));
+            int sx = world_.sizeX(), sz = world_.sizeZ();
+            if (ix < 0 || ix >= sx || iz < 0 || iz >= sz) {
+                if (ptY_[i] < 0.f) {
+                    --ptCount_;
+                    if (i < ptCount_) {
+                        ptX_[i] = ptX_[ptCount_]; ptY_[i] = ptY_[ptCount_];
+                        ptZ_[i] = ptZ_[ptCount_]; ptVy_[i] = ptVy_[ptCount_];
+                        ptKind_[i] = ptKind_[ptCount_]; ptBrush_[i] = ptBrush_[ptCount_];
+                    }
+                } else {
+                    ++i;
+                }
+                continue;
+            }
+            int top = world_.surfaceY(ix, iz);
+            float groundTop = static_cast<float>(top + 1);
+            if (ptY_[i] <= groundTop + 0.5f) {
+                int kind = ptKind_[i];
+                int brush = ptBrush_[i];
+                --ptCount_;
+                if (i < ptCount_) {
+                    ptX_[i] = ptX_[ptCount_]; ptY_[i] = ptY_[ptCount_];
+                    ptZ_[i] = ptZ_[ptCount_]; ptVy_[i] = ptVy_[ptCount_];
+                    ptKind_[i] = ptKind_[ptCount_]; ptBrush_[i] = ptBrush_[ptCount_];
+                }
+                depositElement(kind, ix, iz, top, brush);
+            } else {
+                ++i;
+            }
+        }
+    }
+    if (!paused_.load(std::memory_order_relaxed) && dt > 0.f && acCount_ > 0) {
+        updateAcorns(dt);
+    }
+
+    // Fixed-rate water flow tick, decoupled from the render/AI rate.
+    bool hasWater = water_.cellCount() > 0;
+    bool waterBusy = water_.activeCount() > 0 || waterGraceTimer_ > 0.f;
+    if (hasWater && waterBusy) {
+        WaterQualityInfo q = waterQualityInfo(waterQuality_.load(std::memory_order_relaxed));
+        float period = 1.f / q.tickHz;
+        waterTickAccum_ += dt;
+        if (waterTickAccum_ > period * 2.f) waterTickAccum_ = period;
+        if (waterTickAccum_ >= period) {
+            waterTickAccum_ -= period;
+            if (water_.activeCount() == 0 && waterGraceTimer_ > 0.f) {
+                waterRecheckAccum_ += period;
+                if (waterRecheckAccum_ >= kWaterRecheckInterval) {
+                    waterRecheckAccum_ = 0.f;
+                    water_.wakeAll();
+                }
+            }
+            if (water_.activeCount() > 0) {
+                waterMovedThisStep_ = false;
+                auto t0 = std::chrono::steady_clock::now();
+                stepWaterFlow(q.flowBudget);
+                auto t1 = std::chrono::steady_clock::now();
+                profWaterNsSum_ += std::chrono::duration<double, std::nano>(t1 - t0).count();
+                if (waterMovedThisStep_) {
+                    waterGraceTimer_ = kWaterSettleGraceSeconds;
+                    waterRecheckAccum_ = 0.f;
+                }
+            }
+            waterGraceTimer_ = std::max(0.f, waterGraceTimer_ - period);
+        }
+    } else {
+        waterTickAccum_ = 0.f;
+        if (water_.cellCount() == 0) {
+            waterGraceTimer_ = 0.f;
+            waterRecheckAccum_ = 0.f;
+        }
+    }
+}
+
+void Simulation::depositElement(int kind, int ix, int iz, int top, int brush) {
+    int y = std::max(1, top + 1);
+    int sy = world_.sizeY();
+    if (y >= sy - 1) return;
+    int b = std::max(1, std::min(10, brush));
+    awardXp(1 + b / 4);
+    if (kind == SAND) {
+        stampMound(ix, iz, 4.f + b * 0.85f, 1.f, kSand);
+    } else if (kind == DIRT) {
+        stampMound(ix, iz, 5.f + b * 1.0f, 0.55f, kDirt);
+    } else if (kind == WATER_ELEM) {
+        float radius = 2.5f + b * 0.45f;
+        int height = std::max(2, static_cast<int>(2 + b * 0.8f));
+        stampWater(ix, iz, y, radius, height);
+    }
+}
+
+void Simulation::stampMound(int cx, int cz, float radius, float slope, uint8_t type) {
+    int sx = world_.sizeX(), sy = world_.sizeY(), sz = world_.sizeZ();
+    float r = std::max(1.f, radius);
+    float r2 = r * r;
+    int lim = static_cast<int>(std::ceil(r));
+    int minX = std::max(1, cx - lim);
+    int maxX = std::min(sx - 2, cx + lim);
+    int minZ = std::max(1, cz - lim);
+    int maxZ = std::min(sz - 2, cz + lim);
+    for (int z = minZ; z <= maxZ; ++z) {
+        int dz = z - cz;
+        for (int x = minX; x <= maxX; ++x) {
+            int dx = x - cx;
+            float d2 = static_cast<float>(dx * dx + dz * dz);
+            if (d2 > r2) continue;
+            int h = static_cast<int>((r - std::sqrt(d2)) * slope);
+            if (h <= 0) continue;
+            int y = std::max(1, world_.surfaceY(x, z) + 1);
+            for (int dy = 0; dy < h; ++dy) {
+                if (y >= sy - 1) break;
+                uint8_t cell = world_.getBlockId(x, y, z);
+                if (cell == kAir || isLiquid(cell)) {
+                    if (isLiquid(cell)) {
+                        water_.removeIndex(world_.linearIndex(x, y, z));
+                        waterGraceTimer_ = kWaterSettleGraceSeconds;
+                        waterRecheckAccum_ = 0.f;
+                    }
+                    world_.setBlockId(x, y, z, type);
+                    wakeWaterAround(x, y, z);
+                    ++y;
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+void Simulation::stampWater(int cx, int cz, int topY, float radius, int height) {
+    int sx = world_.sizeX(), sy = world_.sizeY(), sz = world_.sizeZ();
+    float r = std::max(1.f, radius);
+    float r2 = r * r;
+    int lim = static_cast<int>(std::ceil(r));
+    int minX = std::max(1, cx - lim);
+    int maxX = std::min(sx - 2, cx + lim);
+    int minZ = std::max(1, cz - lim);
+    int maxZ = std::min(sz - 2, cz + lim);
+    int maxCells = std::min(16000, waterQualityInfo(
+        waterQuality_.load(std::memory_order_relaxed)).maxCells);
+    bool placedAny = false;
+    for (int z = minZ; z <= maxZ; ++z) {
+        int dz = z - cz;
+        for (int x = minX; x <= maxX; ++x) {
+            int dx = x - cx;
+            if (static_cast<float>(dx * dx + dz * dz) > r2) continue;
+            int surf = std::max(1, world_.surfaceY(x, z) + 1);
+            int y = std::max(surf, topY);
+            while (y < sy - 1 && world_.getBlockId(x, y, z) == kWater) ++y;
+            int placed = 0;
+            while (placed < height && y < sy - 1) {
+                if (water_.cellCount() >= maxCells) {
+                    if (placedAny) {
+                        waterGraceTimer_ = kWaterSettleGraceSeconds;
+                        waterRecheckAccum_ = 0.f;
+                    }
+                    return;
+                }
+                uint8_t cell = world_.getBlockId(x, y, z);
+                if (cell == kAir) {
+                    world_.setBlockId(x, y, z, kWater);
+                    int idx = world_.linearIndex(x, y, z);
+                    water_.addCell(idx, sx, sy, sz);
+                    water_.wakeCell(idx);
+                    placedAny = true;
+                    ++placed;
+                    ++y;
+                } else if (cell == kWater) {
+                    ++y;
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+    if (placedAny) {
+        waterGraceTimer_ = kWaterSettleGraceSeconds;
+        waterRecheckAccum_ = 0.f;
+    }
+}
+
+void Simulation::spreadGrass(int cx, int cz, float radius) {
+    int sx = world_.sizeX(), sz = world_.sizeZ();
+    float r = std::max(1.f, radius);
+    float r2 = r * r;
+    int lim = static_cast<int>(std::ceil(r));
+    int minX = std::max(1, cx - lim);
+    int maxX = std::min(sx - 2, cx + lim);
+    int minZ = std::max(1, cz - lim);
+    int maxZ = std::min(sz - 2, cz + lim);
+    for (int z = minZ; z <= maxZ; ++z) {
+        int dz = z - cz;
+        for (int x = minX; x <= maxX; ++x) {
+            int dx = x - cx;
+            if (static_cast<float>(dx * dx + dz * dz) > r2) continue;
+            int top = world_.surfaceY(x, z);
+            if (top < 1 || top >= world_.sizeY() - 1) continue;
+            uint8_t b = world_.getBlockId(x, top, z);
+            if (b == kDirt || b == kDirtDark || b == kSand || b == kStone || b == kStoneDark) {
+                world_.setBlockId(x, top, z, kGrass);
+            }
+        }
+    }
+}
+
+void Simulation::scatterMeadowTufts(int cx, int cz, int baseY, float radius) {
+    (void)baseY;
+    int sx = world_.sizeX(), sz = world_.sizeZ();
+    for (int k = 0; k < 10; ++k) {
+        float ang = rng_.nextFloat() * 6.2831855f;
+        float dist = rng_.nextFloat() * radius;
+        int x = static_cast<int>(cx + std::cos(ang) * dist);
+        int z = static_cast<int>(cz + std::sin(ang) * dist);
+        if (x < 1 || x >= sx - 1 || z < 1 || z >= sz - 1) continue;
+        int y = std::max(1, world_.surfaceY(x, z) + 1);
+        if (y >= world_.sizeY() - 1 || !world_.isAir(x, y, z)) continue;
+        if (world_.getBlockId(x, y - 1, z) != kGrass) continue;
+        uint8_t type = rng_.nextFloat() < 0.3f ? kFlower : kTallGrass;
+        world_.setBlockId(x, y, z, type);
+    }
+}
+
+void Simulation::placeHumanCamp(int cx, int cz, int baseY) {
+    int sx = world_.sizeX(), sy = world_.sizeY(), sz = world_.sizeZ();
+    const int r = 8;
+    int padTop = baseY - 1;
+    int innerR2 = (r - 3) * (r - 3);
+    for (int dz = -r; dz <= r; ++dz) {
+        int z = cz + dz;
+        if (z < 1 || z >= sz - 1) continue;
+        for (int dx = -r; dx <= r; ++dx) {
+            int x = cx + dx;
+            if (x < 1 || x >= sx - 1) continue;
+            int d2 = dx * dx + dz * dz;
+            if (d2 > r * r) continue;
+            int surf = world_.surfaceY(x, z);
+            if (surf > padTop) {
+                for (int y = padTop + 1; y <= surf; ++y) setBlockTracked(x, y, z, kAir);
+            } else if (surf < padTop) {
+                for (int y = surf + 1; y <= padTop; ++y) setBlockTracked(x, y, z, kDirt);
+            }
+            setBlockTracked(x, padTop, z, d2 <= innerR2 ? kGrass : kDirt);
+        }
+    }
+    int fx = std::min(std::max(cx + 5, cx - r + 2), cx + r - 2);
+    int fz = cz;
+    if (world_.inBounds(fx, baseY, fz) && world_.inBounds(fx, baseY + 1, fz)) {
+        setBlockTracked(fx, baseY, fz, kCampfire);
+        setBlockTracked(fx, baseY + 1, fz, kEmber);
+        for (int dx = -2; dx <= 2; ++dx) {
+            for (int dz = -2; dz <= 2; ++dz) {
+                int d = dx * dx + dz * dz;
+                if (d >= 4 && d <= 5) {
+                    int x = fx + dx;
+                    int z = fz + dz;
+                    if (world_.isAir(x, baseY, z)) {
+                        setBlockTracked(x, baseY, z, kStoneDark);
+                    }
+                }
+            }
+        }
+        if (cfCount_ < kMaxCampfires) {
+            int ci = cfCount_++;
+            cfX_[ci] = static_cast<float>(fx);
+            cfY_[ci] = static_cast<float>(baseY);
+            cfZ_[ci] = static_cast<float>(fz);
+        }
+    }
+    (void)sy;
+}
+
+void Simulation::setBlockTracked(int x, int y, int z, uint8_t type) {
+    if (!world_.inBounds(x, y, z)) return;
+    uint8_t old = world_.getBlockId(x, y, z);
+    if (old == type) return;
+    if (isLiquid(old)) {
+        water_.removeIndex(world_.linearIndex(x, y, z));
+    }
+    world_.setBlockId(x, y, z, type);
+    if (isLiquid(old) || isLiquid(type)) {
+        waterGraceTimer_ = kWaterSettleGraceSeconds;
+        waterRecheckAccum_ = 0.f;
+    }
+    wakeWaterAround(x, y, z);
+}
+
+void Simulation::wakeWaterAround(int x, int y, int z) {
+    wakeWaterCell(x, y - 1, z);
+    wakeWaterCell(x, y + 1, z);
+    wakeWaterCell(x - 1, y, z);
+    wakeWaterCell(x + 1, y, z);
+    wakeWaterCell(x, y, z - 1);
+    wakeWaterCell(x, y, z + 1);
+}
+
+void Simulation::wakeWaterCell(int x, int y, int z) {
+    if (world_.getBlockId(x, y, z) == kWater) {
+        water_.wakeCell(world_.linearIndex(x, y, z));
+    }
+}
+
+void Simulation::moveWater(int x, int y, int z, int nx, int ny, int nz) {
+    int oldIdx = world_.linearIndex(x, y, z);
+    int newIdx = world_.linearIndex(nx, ny, nz);
+    world_.setBlockId(x, y, z, kAir);
+    world_.setBlockId(nx, ny, nz, kWater);
+    water_.removeIndex(oldIdx);
+    water_.addCell(newIdx, world_.sizeX(), world_.sizeY(), world_.sizeZ());
+    wakeWaterAround(x, y, z);
+    wakeWaterAround(nx, ny, nz);
+    waterMovedThisStep_ = true;
+    waterGraceTimer_ = kWaterSettleGraceSeconds;
+    waterRecheckAccum_ = 0.f;
+}
+
+void Simulation::stepWaterFlow(int budget) {
+    ++waterFlowSteps_;
+    if (water_.cellCount() == 0) {
+        return;
+    }
+    if (water_.activeCount() == 0) return;
+    int sx = world_.sizeX(), sy = world_.sizeY(), sz = world_.sizeZ();
+    int count = water_.beginStep();
+    const int32_t* snap = water_.snapshot();
+    int processed = 0;
+    for (int i = 0; i < count; ++i) {
+        int idx = snap[i];
+        if (processed >= budget) {
+            water_.wakeCell(idx);
+            continue;
+        }
+        ++processed;
+        int x = idx % sx;
+        int rest = idx / sx;
+        int z = rest % sz;
+        int y = rest / sz;
+        if (world_.getBlockId(x, y, z) != kWater) {
+            water_.removeIndex(idx);
+            continue;
+        }
+        if (y > 0 && world_.getBlockId(x, y - 1, z) == kAir) {
+            moveWater(x, y, z, x, y - 1, z);
+            continue;
+        }
+        bool hasAbove = y + 1 < sy && world_.getBlockId(x, y + 1, z) == kWater;
+        int start = rng_.nextInt(4);
+        for (int k = 0; k < 4; ++k) {
+            int d = (start + k) & 3;
+            int nx = x + kWaterDx[d];
+            int nz = z + kWaterDz[d];
+            if (nx < 1 || nx >= sx - 1 || nz < 1 || nz >= sz - 1) continue;
+            if (world_.getBlockId(nx, y, nz) != kAir) continue;
+            bool neighborAboveWater = y + 1 < sy && world_.getBlockId(nx, y + 1, nz) == kWater;
+            if (hasAbove && neighborAboveWater) continue;
+            bool canFallOff = y > 0 && world_.getBlockId(nx, y - 1, nz) == kAir;
+            if (hasAbove || canFallOff) {
+                moveWater(x, y, z, nx, y, nz);
+                break;
+            }
+            if (y > 0 && !neighborAboveWater &&
+                world_.getBlockId(nx, y - 1, nz) == kWater) {
+                bool lowerAhead = false;
+                int px = nx, pz = nz;
+                for (int step = 2; step <= kWaterSlopeLookahead; ++step) {
+                    px += kWaterDx[d];
+                    pz += kWaterDz[d];
+                    if (px < 1 || px >= sx - 1 || pz < 1 || pz >= sz - 1) break;
+                    if (world_.getBlockId(px, y, pz) != kAir) break;
+                    if (world_.getBlockId(px, y - 1, pz) == kAir) {
+                        lowerAhead = true;
+                        break;
+                    }
+                }
+                if (lowerAhead) {
+                    moveWater(x, y, z, nx, y, nz);
+                    break;
+                }
+            }
+        }
+    }
+}
+
+void Simulation::applyTerrainTool(int tool, float worldX, float worldZ, int brush) {
+    int sx = world_.sizeX(), sy = world_.sizeY(), sz = world_.sizeZ();
+    int cx = static_cast<int>(std::floor(worldX));
+    int cz = static_cast<int>(std::floor(worldZ));
+    cx = std::max(1, std::min(sx - 2, cx));
+    cz = std::max(1, std::min(sz - 2, cz));
+    int b = std::max(1, std::min(10, brush));
+    float radius = 2.5f + b * 1.1f;
+    float r2 = radius * radius;
+    int lim = static_cast<int>(std::ceil(radius));
+    int minX = std::max(1, cx - lim);
+    int maxX = std::min(sx - 2, cx + lim);
+    int minZ = std::max(1, cz - lim);
+    int maxZ = std::min(sz - 2, cz + lim);
+    int peak = 1 + b / 3;
+
+    auto terrainMaterials = [this](int x, int topY, int z, uint8_t& fill, uint8_t& cap) {
+        uint8_t base = topY >= 0 ? world_.getBlockId(x, topY, z) : kDirt;
+        switch (base) {
+            case kGrass:
+            case kGrassLight:
+            case kGrassForest:
+                fill = kDirt; cap = kGrass; break;
+            case kSand:
+                fill = kSand; cap = kSand; break;
+            case kSnow:
+                fill = kSnow; cap = kSnow; break;
+            case kSandstone:
+                fill = kSandstone; cap = kSandstone; break;
+            case kDirt:
+            case kDirtDark:
+                fill = kDirt; cap = kDirt; break;
+            case kStone:
+            case kStoneDark:
+            case kPath:
+            case kPlaza:
+                fill = base; cap = base; break;
+            default:
+                fill = kDirt; cap = kGrass; break;
+        }
+    };
+
+    if (tool == TOOL_SMOOTH) {
+        float sum = 0.f;
+        int count = 0;
+        for (int z = minZ; z <= maxZ; ++z) {
+            int dz = z - cz;
+            for (int x = minX; x <= maxX; ++x) {
+                int dx = x - cx;
+                if (static_cast<float>(dx * dx + dz * dz) > r2) continue;
+                int top = world_.terrainTop(x, z);
+                if (top < 0) continue;
+                sum += static_cast<float>(top);
+                ++count;
+            }
+        }
+        if (count == 0) return;
+        float avg = sum / count;
+        for (int z = minZ; z <= maxZ; ++z) {
+            int dz = z - cz;
+            for (int x = minX; x <= maxX; ++x) {
+                int dx = x - cx;
+                if (static_cast<float>(dx * dx + dz * dz) > r2) continue;
+                int top = world_.terrainTop(x, z);
+                if (top < 0) continue;
+                int target = static_cast<int>(std::lround(top + (avg - top) * 0.55f));
+                if (target > top) {
+                    uint8_t fill, cap;
+                    terrainMaterials(x, top, z, fill, cap);
+                    for (int y = top + 1; y <= target; ++y) {
+                        if (y < 1 || y >= sy - 1) break;
+                        uint8_t cell = world_.getBlockId(x, y, z);
+                        if (cell != kAir && !isLiquid(cell)) break;
+                        setBlockTracked(x, y, z, y == target ? cap : fill);
+                    }
+                } else if (target < top) {
+                    for (int y = top; y >= target + 1; --y) {
+                        if (y < 1) break;
+                        if (!isTerrain(world_.getBlockId(x, y, z))) continue;
+                        setBlockTracked(x, y, z, kAir);
+                    }
+                }
+            }
+        }
+    } else if (tool == TOOL_RAISE) {
+        for (int z = minZ; z <= maxZ; ++z) {
+            int dz = z - cz;
+            for (int x = minX; x <= maxX; ++x) {
+                int dx = x - cx;
+                float d2 = static_cast<float>(dx * dx + dz * dz);
+                if (d2 > r2) continue;
+                int top = world_.terrainTop(x, z);
+                if (top < 0) continue;
+                float falloff = 1.f - std::sqrt(d2) / radius;
+                int add = std::max(1, static_cast<int>(std::lround(falloff * peak)));
+                uint8_t fill, cap;
+                terrainMaterials(x, top, z, fill, cap);
+                for (int i = 1; i <= add; ++i) {
+                    int y = top + i;
+                    if (y < 1 || y >= sy - 1) break;
+                    uint8_t cell = world_.getBlockId(x, y, z);
+                    if (cell != kAir && !isLiquid(cell)) continue;
+                    setBlockTracked(x, y, z, i == add ? cap : fill);
+                }
+            }
+        }
+    } else if (tool == TOOL_LOWER) {
+        for (int z = minZ; z <= maxZ; ++z) {
+            int dz = z - cz;
+            for (int x = minX; x <= maxX; ++x) {
+                int dx = x - cx;
+                float d2 = static_cast<float>(dx * dx + dz * dz);
+                if (d2 > r2) continue;
+                int top = world_.terrainTop(x, z);
+                if (top < 1) continue;
+                float falloff = 1.f - std::sqrt(d2) / radius;
+                int sub = std::max(1, static_cast<int>(std::lround(falloff * peak)));
+                for (int i = 0; i < sub; ++i) {
+                    int y = top - i;
+                    if (y < 1) break;
+                    if (!isTerrain(world_.getBlockId(x, y, z))) continue;
+                    setBlockTracked(x, y, z, kAir);
+                }
+            }
+        }
+    } else if (tool == TOOL_REMOVE) {
+        int hitTop = std::max(world_.terrainTop(cx, cz), 1);
+        int cy = std::min(hitTop + 1, sy - 2);
+        float carveR = 2.f + b * 0.75f;
+        float cr2 = carveR * carveR;
+        int clim = static_cast<int>(std::ceil(carveR));
+        int y0 = std::max(1, cy - clim);
+        int y1 = std::min(sy - 1, cy + clim);
+        int x0 = std::max(1, cx - clim);
+        int x1 = std::min(sx - 2, cx + clim);
+        int z0 = std::max(1, cz - clim);
+        int z1 = std::min(sz - 2, cz + clim);
+        for (int y = y0; y <= y1; ++y) {
+            int dy = y - cy;
+            for (int z = z0; z <= z1; ++z) {
+                int dz = z - cz;
+                for (int x = x0; x <= x1; ++x) {
+                    int dx = x - cx;
+                    if (static_cast<float>(dx * dx + dy * dy + dz * dz) > cr2) continue;
+                    if (world_.getBlockId(x, y, z) == kAir) continue;
+                    setBlockTracked(x, y, z, kAir);
+                }
+            }
+        }
+    }
+}
+
+void Simulation::awardXp(int amount) {
+    if (amount <= 0) return;
+    xpValue_ += amount;
+    int lvl = static_cast<int>((1.0 + std::sqrt(1.0 + 8.0 * xpValue_ / 100.0)) / 2.0);
+    if (lvl < 1) lvl = 1;
+    levelValue_ = lvl;
+    (void)seed_;
+}
+
+} // namespace sim

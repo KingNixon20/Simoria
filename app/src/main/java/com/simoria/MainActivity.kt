@@ -121,7 +121,7 @@ class MainActivity : ComponentActivity() {
         window.statusBarColor = AndroidColor.TRANSPARENT
         window.navigationBarColor = AndroidColor.TRANSPARENT
 
-        simulation = EcosystemSimulation()
+        simulation = EcosystemSimulation(startWorker = true)
         synth = HarmonicSynth()
         worldStore = WorldStore(applicationContext)
 
@@ -717,6 +717,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onDestroy() {
         simulation.clearTerrainListeners()
+        simulation.destroy()
         synth.release()
         arController?.destroy()
         uiScope.cancel()

@@ -1,0 +1,126 @@
+package com.simoria.nativebridge
+
+/**
+ * Minimal JNI surface for the native C++ simulation backend.
+ *
+ * All large data handoffs use pre-allocated direct ByteBuffers (little-endian
+ * native order): a fixed 64 KiB frame snapshot double buffer and a dirty-chunk
+ * ring packet. One JNI call per frame for the snapshot, one batched call for
+ * dirty chunks; simulation runs on a native fixed-timestep worker thread.
+ */
+object NativeSim {
+    init {
+        System.loadLibrary("simoria_sim")
+    }
+
+    // Frame packet layout (must match app/src/main/cpp/sim_types.h).
+    const val FRAME_BYTES = 65536
+    const val HEADER_BYTES = 192
+    const val VILLAGERS_OFFSET = 192
+    const val VILLAGER_STRIDE_FLOATS = 12
+    const val ANIMALS_OFFSET = 6336
+    const val ANIMAL_STRIDE_FLOATS = 12
+    const val PARTICLES_OFFSET = 18624
+    const val PARTICLE_STRIDE_FLOATS = 8
+    const val CLOUDS_OFFSET = 63424
+    const val CLOUD_STRIDE_FLOATS = 6
+    const val CAMPFIRES_OFFSET = 63808
+    const val CAMPFIRE_STRIDE_FLOATS = 3
+
+    const val DIRTY_ENTRY_BYTES = 8 + 8192
+    const val DIRTY_MAX_ENTRIES = 8
+    const val DIRTY_BUFFER_BYTES = 4 + DIRTY_MAX_ENTRIES * DIRTY_ENTRY_BYTES
+
+    // Header byte offsets.
+    const val H_MAGIC = 0
+    const val H_VERSION = 4
+    const val H_TICK = 8
+    const val H_TIME_OF_DAY = 16
+    const val H_SIM_SPEED = 20
+    const val H_LIGHT_DIR_X = 24
+    const val H_LIGHT_DIR_Y = 28
+    const val H_LIGHT_DIR_Z = 32
+    const val H_LIGHT_COLOR_R = 36
+    const val H_LIGHT_COLOR_G = 40
+    const val H_LIGHT_COLOR_B = 44
+    const val H_AMBIENT = 48
+    const val H_DAY_PHASE = 52
+    const val H_SKY_R = 56
+    const val H_SKY_G = 60
+    const val H_SKY_B = 64
+    const val H_VILLAGERS = 68
+    const val H_ANIMALS = 72
+    const val H_PARTICLES = 76
+    const val H_CLOUDS = 80
+    const val H_CAMPFIRES = 84
+    const val H_TREES = 88
+    const val H_FOOD = 92
+    const val H_XP = 96
+    const val H_LEVEL = 100
+    const val H_WATER_CELLS = 104
+    const val H_ACTIVE_WATER = 108
+    const val H_FLOW_STEPS = 112
+    const val H_WATER_GRACE = 116
+    const val H_PROF_TICKS = 120
+    const val H_PROF_TICK_AVG_MS = 124
+    const val H_PROF_TICK_MAX_MS = 128
+    const val H_PROF_AI_AVG_MS = 132
+    const val H_PROF_WATER_AVG_MS = 136
+    const val H_DIRTY_MESHED = 140
+    const val H_DIRTY_PENDING = 144
+    const val H_ACTIVE_ENTITIES = 148
+    const val H_UPLOAD_MS = 152
+
+    @JvmStatic external fun nativeCreate(
+        seed: Long, sizeX: Int, sizeY: Int, sizeZ: Int, startWorker: Boolean
+    ): Long
+
+    @JvmStatic external fun nativeDestroy(handle: Long)
+    @JvmStatic external fun nativeReset(
+        handle: Long, seed: Long, sizeX: Int, sizeY: Int, sizeZ: Int, waterLevel: Int
+    )
+
+    @JvmStatic external fun nativeSetPaused(handle: Long, paused: Boolean)
+    @JvmStatic external fun nativeSetSimSpeed(handle: Long, speed: Float)
+    @JvmStatic external fun nativeSetTickHz(handle: Long, hz: Float)
+    @JvmStatic external fun nativeSetWaterQuality(handle: Long, quality: Int)
+
+    @JvmStatic external fun nativeAdvance(handle: Long, dt: Float)
+    @JvmStatic external fun nativeDrain(handle: Long)
+    @JvmStatic external fun nativeResetProfile(handle: Long)
+
+    @JvmStatic external fun nativePollFrame(handle: Long, directBuffer: java.nio.ByteBuffer): Int
+    @JvmStatic external fun nativePollDirty(
+        handle: Long, directBuffer: java.nio.ByteBuffer, maxEntries: Int
+    ): Int
+
+    @JvmStatic external fun nativeSetBlock(
+        handle: Long, x: Int, y: Int, z: Int, id: Int
+    )
+
+    @JvmStatic external fun nativeSpawnElement(
+        handle: Long, element: Int, x: Float, z: Float, groundY: Float, spread: Float, brush: Int
+    )
+
+    @JvmStatic external fun nativePlaceObject(
+        handle: Long, element: Int, x: Float, z: Float, groundY: Float, animalKindOrd: Int
+    )
+
+    @JvmStatic external fun nativeTerrainTool(
+        handle: Long, tool: Int, worldX: Float, worldZ: Float, brush: Int
+    )
+
+    @JvmStatic external fun nativeInteract(handle: Long, worldX: Float, worldZ: Float)
+    @JvmStatic external fun nativeSkipDay(handle: Long)
+    @JvmStatic external fun nativeSkipNight(handle: Long)
+
+    @JvmStatic external fun nativeUploadChunks(
+        handle: Long, directBuffer: java.nio.ByteBuffer, count: Int
+    )
+
+    @JvmStatic external fun nativeExportState(handle: Long): ByteArray
+    @JvmStatic external fun nativeImportState(handle: Long, blob: ByteArray)
+    @JvmStatic external fun nativeReportMeshStats(
+        handle: Long, dirtyMeshed: Int, uploadMs: Float
+    )
+}

@@ -47,6 +47,8 @@ jobs:
             cmdline-tools;latest
             platforms;android-34
             build-tools;34.0.0
+            ndk;25.2.9519653
+            cmake;3.22.1
 
       - name: Accept Android SDK licenses
         run: yes | sdkmanager --licenses > /dev/null || true

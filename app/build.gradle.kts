@@ -7,6 +7,7 @@ plugins {
 android {
     namespace = "com.simoria"
     compileSdk = 34
+    ndkVersion = "25.2.9519653"
 
     defaultConfig {
         applicationId = "com.simoria"
@@ -20,6 +21,23 @@ android {
         versionName = System.getenv("VERSION_NAME")
             ?: project.findProperty("VERSION_NAME")?.toString()
             ?: "1.0.0"
+
+        ndk {
+            // Native simulation is tuned for 64-bit ARM devices.
+            abiFilters += listOf("arm64-v8a")
+        }
+        externalNativeBuild {
+            cmake {
+                arguments += listOf("-DANDROID_STL=c++_static")
+            }
+        }
+    }
+
+    externalNativeBuild {
+        cmake {
+            path = file("src/main/cpp/CMakeLists.txt")
+            version = "3.22.1"
+        }
     }
 
     buildTypes {

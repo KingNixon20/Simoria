@@ -1,0 +1,728 @@
+#include "simulation.h"
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+
+namespace sim {
+
+namespace {
+constexpr float kSandColor[3] = {0.88f, 0.76f, 0.52f};
+constexpr float kDirtColor[3] = {0.62f, 0.42f, 0.24f};
+constexpr float kWaterColor[3] = {0.16f, 0.48f, 0.86f};
+inline void putU32(uint8_t* buf, int off, uint32_t v) {
+    std::memcpy(buf + off, &v, 4);
+}
+inline void putI32(uint8_t* buf, int off, int32_t v) {
+    std::memcpy(buf + off, &v, 4);
+}
+inline void putF32(uint8_t* buf, int off, float v) {
+    std::memcpy(buf + off, &v, 4);
+}
+inline void putI64(uint8_t* buf, int off, int64_t v) {
+    std::memcpy(buf + off, &v, 8);
+}
+} // namespace
+
+void Simulation::updateDayTint(float phase) {
+    float sunAngle = (phase - 0.25f) * 2.f * 3.14159265358979f;
+    float elevation = std::sin(sunAngle);
+    float azimuth = std::cos(sunAngle);
+    float daylight = smoothstep(clampf((elevation + 0.12f) / 0.30f, 0.f, 1.f));
+    float warm = 1.f - std::fabs(elevation);
+    float lightR = lerp(0.55f, 1.f, daylight) * lerp(1.f, 1.12f, warm);
+    float lightG = lerp(0.58f, 0.98f, daylight) * lerp(1.f, 0.92f, warm * 0.6f);
+    float lightB = lerp(0.72f, 0.92f, daylight) * lerp(1.05f, 0.88f, warm);
+    float lx = azimuth * 0.55f;
+    float ly = std::max(0.12f, elevation * 0.85f + 0.35f);
+    float lz = std::sin(sunAngle * 0.7f) * 0.35f;
+    float llen = std::max(0.001f, std::sqrt(lx * lx + ly * ly + lz * lz));
+    lightDirX_ = lx / llen;
+    lightDirY_ = ly / llen;
+    lightDirZ_ = lz / llen;
+    lightColorR_ = lightR;
+    lightColorG_ = lightG;
+    lightColorB_ = lightB;
+    ambient_ = 0.35f + 0.55f * daylight;
+    dayPhase_ = phase;
+    skyTintR_ = lerp(0.08f, 0.72f, daylight) + warm * 0.08f;
+    skyTintG_ = lerp(0.10f, 0.78f, daylight);
+    skyTintB_ = lerp(0.18f, 0.88f, daylight);
+}
+
+float Simulation::nightFactor(float phase) const {
+    float elevation = std::sin((phase - 0.25f) * 2.f * 3.14159265358979f);
+    return smoothstep(clampf((-elevation + 0.10f) / 0.28f, 0.f, 1.f));
+}
+
+void Simulation::captureSnapshot() {
+    // Double buffer the visual entity snapshot.
+    std::swap(prevVisV_, nextVisV_);
+    nextVisV_.count = 0;
+    int aliveV = 0;
+    for (int i = 0; i < viCount_ && nextVisV_.count < kFrameVillagerCap; ++i) {
+        if (viHealth_[i] <= 0.f) continue;
+        ++aliveV;
+        int o = nextVisV_.count++;
+        nextVisV_.id[o] = viId_[i];
+        nextVisV_.state[o] = viState_[i];
+        nextVisV_.moving[o] = viMoving_[i];
+        nextVisV_.x[o] = viX_[i];
+        nextVisV_.y[o] = viY_[i];
+        nextVisV_.z[o] = viZ_[i];
+        nextVisV_.yaw[o] = viYaw_[i];
+        nextVisV_.hunger[o] = viHunger_[i];
+        nextVisV_.energy[o] = viEnergy_[i];
+        nextVisV_.health[o] = viHealth_[i];
+        nextVisV_.bobPhase[o] = viBobPhase_[i];
+    }
+
+    std::swap(prevVisA_, nextVisA_);
+    nextVisA_.count = 0;
+    int aliveA = 0;
+    for (int i = 0; i < anCount_ && nextVisA_.count < kFrameAnimalCap; ++i) {
+        if (anHealth_[i] <= 0.f) continue;
+        ++aliveA;
+        const AnimalKindInfo& info = animalKindInfo(anKind_[i]);
+        float growth = 1.f;
+        if (info.isFarm) {
+            float m = info.maturitySeconds;
+            growth = m <= 0.f ? 1.f : (0.45f + 0.55f * clampf(anAge_[i] / m, 0.f, 1.f));
+        }
+        int o = nextVisA_.count++;
+        nextVisA_.id[o] = anId_[i];
+        nextVisA_.kind[o] = anKind_[i];
+        nextVisA_.state[o] = anState_[i];
+        nextVisA_.moving[o] = anMoving_[i];
+        nextVisA_.x[o] = anX_[i];
+        nextVisA_.y[o] = anY_[i];
+        nextVisA_.z[o] = anZ_[i];
+        nextVisA_.yaw[o] = anYaw_[i];
+        nextVisA_.health[o] = anHealth_[i];
+        nextVisA_.hunger[o] = anHunger_[i];
+        nextVisA_.hopPhase[o] = anHopPhase_[i];
+        nextVisA_.growth[o] = growth;
+    }
+
+    int trees = 0;
+    float food = 0.f;
+    for (int i = 0; i < reCount_; ++i) {
+        if (!reAlive_[i]) continue;
+        if (reKind_[i] == TREE) ++trees;
+        else if (reKind_[i] == BERRY || reKind_[i] == CROP) food += reAmount_[i];
+    }
+    hudVillagers_ = aliveV;
+    hudAnimals_ = aliveA;
+    hudTrees_ = trees;
+    hudFood_ = food;
+    activeEntityCount_ = aliveV + aliveA;
+}
+
+void Simulation::publishFrame() {
+    int write = 1 - frameActive_;
+    uint8_t* buf = frameBuf_[write].get();
+    std::memset(buf, 0, kFrameBytes);
+
+    putU32(buf, 0, kFrameMagic);
+    putI32(buf, 4, kFrameVersion);
+    putI64(buf, 8, static_cast<int64_t>(tick_));
+    putF32(buf, 16, timeOfDay_);
+    putF32(buf, 20, paused_.load(std::memory_order_relaxed)
+                          ? 0.f
+                          : simSpeed_.load(std::memory_order_relaxed));
+    putF32(buf, 24, lightDirX_);
+    putF32(buf, 28, lightDirY_);
+    putF32(buf, 32, lightDirZ_);
+    putF32(buf, 36, lightColorR_);
+    putF32(buf, 40, lightColorG_);
+    putF32(buf, 44, lightColorB_);
+    putF32(buf, 48, ambient_);
+    putF32(buf, 52, dayPhase_);
+    putF32(buf, 56, skyTintR_);
+    putF32(buf, 60, skyTintG_);
+    putF32(buf, 64, skyTintB_);
+    putI32(buf, 68, hudVillagers_);
+    putI32(buf, 72, hudAnimals_);
+
+    // --- Interpolated villagers -----------------------------------------
+    int vWritten = 0;
+    for (int i = 0; i < nextVisV_.count; ++i) {
+        int id = nextVisV_.id[i];
+        int prevIdMatch = -1;
+        if (i < prevVisV_.count && prevVisV_.id[i] == id) prevIdMatch = i;
+        float x, y, z, yaw, bob;
+        if (prevIdMatch >= 0) {
+            float a = alpha_;
+            x = lerp(prevVisV_.x[i], nextVisV_.x[i], a);
+            y = lerp(prevVisV_.y[i], nextVisV_.y[i], a);
+            z = lerp(prevVisV_.z[i], nextVisV_.z[i], a);
+            yaw = lerpAngle(prevVisV_.yaw[i], nextVisV_.yaw[i], a);
+            bob = lerp(prevVisV_.bobPhase[i], nextVisV_.bobPhase[i], a);
+        } else {
+            x = nextVisV_.x[i]; y = nextVisV_.y[i]; z = nextVisV_.z[i];
+            yaw = nextVisV_.yaw[i]; bob = nextVisV_.bobPhase[i];
+        }
+        int o = kFrameVillagersOffset + vWritten * kVillagerStride * 4;
+        putI32(buf, o + 0, id);
+        putI32(buf, o + 4, nextVisV_.state[i]);
+        putF32(buf, o + 8, x);
+        putF32(buf, o + 12, y);
+        putF32(buf, o + 16, z);
+        putF32(buf, o + 20, yaw);
+        putF32(buf, o + 24, nextVisV_.hunger[i]);
+        putF32(buf, o + 28, nextVisV_.energy[i]);
+        putF32(buf, o + 32, nextVisV_.health[i]);
+        putI32(buf, o + 36, nextVisV_.moving[i] ? 1 : 0);
+        putF32(buf, o + 40, bob);
+        ++vWritten;
+    }
+    putI32(buf, 68, vWritten);
+
+    // --- Interpolated animals -------------------------------------------
+    int aWritten = 0;
+    for (int i = 0; i < nextVisA_.count; ++i) {
+        int id = nextVisA_.id[i];
+        int prevIdMatch = -1;
+        if (i < prevVisA_.count && prevVisA_.id[i] == id) prevIdMatch = i;
+        float x, y, z, yaw, hop;
+        if (prevIdMatch >= 0) {
+            float a = alpha_;
+            x = lerp(prevVisA_.x[i], nextVisA_.x[i], a);
+            y = lerp(prevVisA_.y[i], nextVisA_.y[i], a);
+            z = lerp(prevVisA_.z[i], nextVisA_.z[i], a);
+            yaw = lerpAngle(prevVisA_.yaw[i], nextVisA_.yaw[i], a);
+            hop = lerp(prevVisA_.hopPhase[i], nextVisA_.hopPhase[i], a);
+        } else {
+            x = nextVisA_.x[i]; y = nextVisA_.y[i]; z = nextVisA_.z[i];
+            yaw = nextVisA_.yaw[i]; hop = nextVisA_.hopPhase[i];
+        }
+        int o = kFrameAnimalsOffset + aWritten * kAnimalStride * 4;
+        putI32(buf, o + 0, id);
+        putI32(buf, o + 4, nextVisA_.kind[i]);
+        putI32(buf, o + 8, nextVisA_.state[i]);
+        putF32(buf, o + 12, x);
+        putF32(buf, o + 16, y);
+        putF32(buf, o + 20, z);
+        putF32(buf, o + 24, yaw);
+        putF32(buf, o + 28, nextVisA_.health[i]);
+        putF32(buf, o + 32, nextVisA_.hunger[i]);
+        putI32(buf, o + 36, nextVisA_.moving[i] ? 1 : 0);
+        putF32(buf, o + 40, hop);
+        putF32(buf, o + 44, nextVisA_.growth[i]);
+        ++aWritten;
+    }
+    putI32(buf, 72, aWritten);
+
+    // --- Particles -------------------------------------------------------
+    int pCount = 0;
+    auto emitParticle = [&](float x, float y, float z, float r, float g, float b,
+                            float a, float size) {
+        if (pCount >= kFrameParticleCap) return;
+        int o = kFrameParticlesOffset + pCount * kParticleStride * 4;
+        putF32(buf, o + 0, x);
+        putF32(buf, o + 4, y);
+        putF32(buf, o + 8, z);
+        putF32(buf, o + 12, r);
+        putF32(buf, o + 16, g);
+        putF32(buf, o + 20, b);
+        putF32(buf, o + 24, a);
+        putF32(buf, o + 28, size);
+        ++pCount;
+    };
+    for (int i = 0; i < ptCount_; ++i) {
+        const float* col = ptKind_[i] == SAND ? kSandColor
+                            : ptKind_[i] == DIRT ? kDirtColor : kWaterColor;
+        float grain = ptKind_[i] == SAND ? 1.6f + ptBrush_[i] * 0.55f
+                      : ptKind_[i] == DIRT ? 1.8f + ptBrush_[i] * 0.62f
+                                           : 2.2f + ptBrush_[i] * 0.75f;
+        emitParticle(ptX_[i], ptY_[i], ptZ_[i], col[0], col[1], col[2], 1.f, grain);
+    }
+    for (int i = 0; i < acCount_; ++i) {
+        emitParticle(acX_[i], acY_[i] + 0.85f, acZ_[i], 0.56f, 0.36f, 0.16f, 1.f, 1.75f);
+    }
+    if (cfCount_ > 0) {
+        auto now = std::chrono::steady_clock::now().time_since_epoch();
+        float nowSec = static_cast<float>(std::chrono::duration<double>(now).count());
+        for (int ci = 0; ci < cfCount_; ++ci) {
+            for (int k = 0; k < 4; ++k) {
+                float t = std::fmod(nowSec + k * 0.37f, 1.f);
+                float rise = t * 10.8f;
+                float flicker = 0.7f + 0.3f * std::sin(t * 20.f + k);
+                float x = cfX_[ci] + 0.5f + std::sin(t * 6.f + k) * 0.96f;
+                float y = cfY_[ci] + 1.1f + rise;
+                float z = cfZ_[ci] + 0.5f + std::cos(t * 5.f + k) * 0.96f;
+                emitParticle(x, y, z, 1.f, 0.55f + 0.25f * flicker, 0.2f,
+                             (1.f - t) * 0.85f, 0.96f + 0.84f * (1.f - t));
+            }
+        }
+    }
+    float nf = nightFactor(timeOfDay_);
+    if (nf > 0.15f) {
+        for (int i = 0; i < ffCount_; ++i) {
+            float twinkle = 0.5f + 0.5f * std::sin(ffPhase_[i] * 3.f);
+            emitParticle(ffX_[i], ffY_[i], ffZ_[i], 0.85f, 0.95f, 0.55f,
+                         nf * twinkle * 0.9f, 0.72f + 0.48f * twinkle);
+        }
+    }
+    putI32(buf, 76, pCount);
+
+    // --- Clouds ----------------------------------------------------------
+    int cWritten = 0;
+    for (int i = 0; i < clCount_ && cWritten < kFrameCloudCap; ++i) {
+        int o = kFrameCloudsOffset + cWritten * kCloudStride * 4;
+        putF32(buf, o + 0, clX_[i]);
+        putF32(buf, o + 4, clY_[i]);
+        putF32(buf, o + 8, clZ_[i]);
+        putF32(buf, o + 12, clScale_[i]);
+        putF32(buf, o + 16, clSpeed_[i]);
+        putF32(buf, o + 20, clSeed_[i]);
+        ++cWritten;
+    }
+    putI32(buf, 80, cWritten);
+
+    // --- Campfires -------------------------------------------------------
+    int cfWritten = 0;
+    for (int i = 0; i < cfCount_ && cfWritten < kFrameCampfireCap; ++i) {
+        int o = kFrameCampfiresOffset + cfWritten * kCampfireStride * 4;
+        putF32(buf, o + 0, cfX_[i]);
+        putF32(buf, o + 4, cfY_[i]);
+        putF32(buf, o + 8, cfZ_[i]);
+        ++cfWritten;
+    }
+    putI32(buf, 84, cfWritten);
+    putI32(buf, 88, hudTrees_);
+    putF32(buf, 92, hudFood_);
+    putI32(buf, 96, xpValue_);
+    putI32(buf, 100, levelValue_);
+    putI32(buf, 104, water_.cellCount());
+    putI32(buf, 108, water_.activeCount());
+    putI32(buf, 112, waterFlowSteps_);
+    putF32(buf, 116, waterGraceTimer_);
+    putI32(buf, 120, profTickCount_);
+    float tickAvg = profTickCount_ > 0
+        ? static_cast<float>(profTickNsSum_ / 1e6 / profTickCount_) : 0.f;
+    float aiAvg = profTickCount_ > 0
+        ? static_cast<float>(profAiNsSum_ / 1e6 / profTickCount_) : 0.f;
+    float waterAvg = profTickCount_ > 0
+        ? static_cast<float>(profWaterNsSum_ / 1e6 / profTickCount_) : 0.f;
+    putF32(buf, 124, tickAvg);
+    putF32(buf, 128, static_cast<float>(profTickNsMax_ / 1e6));
+    putF32(buf, 132, aiAvg);
+    putF32(buf, 136, waterAvg);
+    putI32(buf, 140, hudDirtyMeshed_);
+    putI32(buf, 144, world_.dirtyChunkCount() + dirtyPending_.load(std::memory_order_relaxed));
+    putI32(buf, 148, activeEntityCount_);
+    putF32(buf, 152, hudUploadMs_);
+
+    std::lock_guard<std::mutex> lk(frameMutex_);
+    frameActive_ = write;
+}
+
+int Simulation::pollFrame(uint8_t* dst, int bytes) {
+    if (!dst || bytes < kFrameBytes) return 0;
+    std::lock_guard<std::mutex> lk(frameMutex_);
+    std::memcpy(dst, frameBuf_[frameActive_].get(), kFrameBytes);
+    return 1;
+}
+
+void Simulation::flushDirty() {
+    if (world_.dirtyChunkCount() <= 0) {
+        std::lock_guard<std::mutex> lk(dirtyMutex_);
+        dirtyPending_.store(dirtyRingCount_, std::memory_order_relaxed);
+        return;
+    }
+    std::lock_guard<std::mutex> lk(dirtyMutex_);
+    int total = world_.totalChunks();
+    for (int ci = 0; ci < total; ++ci) {
+        if (dirtyRingCount_ >= kDirtyRingCap) break;
+        uint8_t flags = world_.dirtyFlags(ci);
+        if (flags == 0) continue;
+        const uint8_t* bytes = world_.chunkBytes(ci);
+        if (bytes) {
+            DirtyRingEntry& e = dirtyRing_[dirtyTail_];
+            e.index = ci;
+            e.flags = flags;
+            std::memcpy(e.data, bytes, kChunkVolume);
+            dirtyTail_ = (dirtyTail_ + 1) % kDirtyRingCap;
+            ++dirtyRingCount_;
+        }
+        world_.clearDirty(ci);
+    }
+    dirtyPending_.store(dirtyRingCount_, std::memory_order_relaxed);
+}
+
+int Simulation::pollDirty(uint8_t* dst, int maxEntries) {
+    if (!dst || maxEntries <= 0) return 0;
+    std::lock_guard<std::mutex> lk(dirtyMutex_);
+    int count = std::min(maxEntries, dirtyRingCount_);
+    int32_t c = count;
+    std::memcpy(dst, &c, sizeof(int32_t));
+    for (int i = 0; i < count; ++i) {
+        DirtyRingEntry& e = dirtyRing_[dirtyHead_];
+        uint8_t* out = dst + 4 + i * kDirtyEntryBytes;
+        std::memcpy(out, &e.index, sizeof(int32_t));
+        std::memcpy(out + 4, &e.flags, sizeof(uint32_t));
+        std::memcpy(out + 8, e.data, kChunkVolume);
+        dirtyHead_ = (dirtyHead_ + 1) % kDirtyRingCap;
+        --dirtyRingCount_;
+    }
+    dirtyPending_.store(dirtyRingCount_, std::memory_order_relaxed);
+    return count;
+}
+
+void Simulation::reportMeshStats(int dirtyMeshed, float uploadMs) {
+    std::lock_guard<std::mutex> lk(stateMutex_);
+    hudDirtyMeshed_ = dirtyMeshed;
+    hudUploadMs_ = uploadMs;
+}
+
+void Simulation::drainCommands() {
+    std::lock_guard<std::mutex> lk(stateMutex_);
+    processCommands();
+    captureSnapshot();
+    flushDirty();
+    publishFrame();
+}
+
+void Simulation::uploadChunks(const uint8_t* packed, int count) {
+    std::lock_guard<std::mutex> lk(stateMutex_);
+    world_.uploadChunks(packed, count);
+    {
+        std::lock_guard<std::mutex> dlk(dirtyMutex_);
+        dirtyHead_ = dirtyTail_ = dirtyRingCount_ = 0;
+        dirtyPending_.store(0, std::memory_order_relaxed);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Save / load (native ecosystem payload, version 1)
+// ---------------------------------------------------------------------------
+std::vector<uint8_t> Simulation::exportState() {
+    std::lock_guard<std::mutex> lk(stateMutex_);
+    std::vector<uint8_t> out;
+    out.reserve(1 << 16);
+    int32_t version = 1;
+    writeVal(out, version);
+    writeVal(out, seed_);
+    writeVal(out, timeOfDay_);
+    writeVal(out, tick_);
+    writeVal(out, xpValue_);
+    writeVal(out, levelValue_);
+    writeVal(out, nextVillagerId_);
+    writeVal(out, nextAnimalId_);
+    writeVal(out, nextResourceId_);
+    uint8_t amb = ambienceSpawned_ ? 1 : 0;
+    writeVal(out, amb);
+    writeVal(out, rng_.exportState());
+    writeVal(out, waterFlowSteps_);
+    writeVal(out, waterGraceTimer_);
+    writeVal(out, waterRecheckAccum_);
+    writeVal(out, waterTickAccum_);
+    writeVal(out, alpha_);
+    writeVal(out, aiAccumulator_);
+    writeVal(out, aiTickCounter_);
+    int32_t pendingSnapshot = dirtyPending_.load(std::memory_order_relaxed);
+    writeVal(out, pendingSnapshot);
+
+    int32_t n = ptCount_;
+    writeVal(out, n);
+    for (int i = 0; i < ptCount_; ++i) {
+        writeVal(out, ptX_[i]); writeVal(out, ptY_[i]); writeVal(out, ptZ_[i]);
+        writeVal(out, ptVy_[i]);
+        int32_t k = ptKind_[i], b = ptBrush_[i];
+        writeVal(out, k); writeVal(out, b);
+    }
+
+    n = viCount_;
+    writeVal(out, n);
+    for (int i = 0; i < viCount_; ++i) {
+        writeVal(out, viId_[i]);
+        int32_t st = viState_[i];
+        writeVal(out, st);
+        uint8_t mv = viMoving_[i];
+        writeVal(out, mv);
+        writeVal(out, viX_[i]); writeVal(out, viY_[i]); writeVal(out, viZ_[i]);
+        writeVal(out, viYaw_[i]); writeVal(out, viHunger_[i]); writeVal(out, viEnergy_[i]);
+        writeVal(out, viHealth_[i]); writeVal(out, viBobPhase_[i]);
+        writeVal(out, viTargetX_[i]); writeVal(out, viTargetZ_[i]);
+        writeVal(out, viStateTimer_[i]); writeVal(out, viGatherTimer_[i]);
+        writeVal(out, viHomeX_[i]); writeVal(out, viHomeZ_[i]);
+        writeVal(out, viPreferredWood_[i]); writeVal(out, viRng_[i]);
+        writeVal(out, viHarvestReq_[i]);
+        int32_t hk = viHarvestKind_[i];
+        writeVal(out, hk);
+        writeVal(out, viHutReqX_[i]); writeVal(out, viHutReqZ_[i]);
+    }
+
+    n = anCount_;
+    writeVal(out, n);
+    for (int i = 0; i < anCount_; ++i) {
+        writeVal(out, anId_[i]);
+        int32_t kd = anKind_[i], st = anState_[i];
+        writeVal(out, kd); writeVal(out, st);
+        uint8_t mv = anMoving_[i];
+        writeVal(out, mv);
+        uint8_t br = anBirthReq_[i];
+        writeVal(out, br);
+        writeVal(out, anX_[i]); writeVal(out, anY_[i]); writeVal(out, anZ_[i]);
+        writeVal(out, anYaw_[i]); writeVal(out, anHealth_[i]); writeVal(out, anHunger_[i]);
+        writeVal(out, anHopPhase_[i]); writeVal(out, anAge_[i]);
+        writeVal(out, anGestation_[i]); writeVal(out, anBreedCd_[i]);
+        writeVal(out, anHomeX_[i]); writeVal(out, anHomeZ_[i]);
+        writeVal(out, anTargetX_[i]); writeVal(out, anTargetZ_[i]);
+        writeVal(out, anStateTimer_[i]); writeVal(out, anPackX_[i]); writeVal(out, anPackZ_[i]);
+        writeVal(out, anRng_[i]);
+    }
+
+    n = reCount_;
+    writeVal(out, n);
+    for (int i = 0; i < reCount_; ++i) {
+        writeVal(out, reId_[i]);
+        int32_t k = reKind_[i];
+        writeVal(out, k);
+        writeVal(out, reX_[i]); writeVal(out, reY_[i]); writeVal(out, reZ_[i]);
+        writeVal(out, reAmount_[i]);
+        uint8_t a = reAlive_[i];
+        writeVal(out, a);
+    }
+
+    n = spCount_;
+    writeVal(out, n);
+    for (int i = 0; i < spCount_; ++i) {
+        writeVal(out, spX_[i]); writeVal(out, spZ_[i]); writeVal(out, spBaseY_[i]);
+        writeVal(out, spStyle_[i]); writeVal(out, spStage_[i]);
+        writeVal(out, spAge_[i]); writeVal(out, spAcornTimer_[i]); writeVal(out, spNode_[i]);
+    }
+
+    n = acCount_;
+    writeVal(out, n);
+    for (int i = 0; i < acCount_; ++i) {
+        writeVal(out, acX_[i]); writeVal(out, acY_[i]); writeVal(out, acZ_[i]);
+        writeVal(out, acVx_[i]); writeVal(out, acVy_[i]); writeVal(out, acVz_[i]);
+        uint8_t l = acLanded_[i];
+        writeVal(out, l);
+        writeVal(out, acLife_[i]);
+    }
+
+    n = cfCount_;
+    writeVal(out, n);
+    for (int i = 0; i < cfCount_; ++i) {
+        writeVal(out, cfX_[i]); writeVal(out, cfY_[i]); writeVal(out, cfZ_[i]);
+    }
+
+    n = clCount_;
+    writeVal(out, n);
+    for (int i = 0; i < clCount_; ++i) {
+        writeVal(out, clX_[i]); writeVal(out, clZ_[i]); writeVal(out, clY_[i]);
+        writeVal(out, clScale_[i]); writeVal(out, clSpeed_[i]); writeVal(out, clSeed_[i]);
+    }
+
+    n = ffCount_;
+    writeVal(out, n);
+    for (int i = 0; i < ffCount_; ++i) {
+        writeVal(out, ffX_[i]); writeVal(out, ffY_[i]); writeVal(out, ffZ_[i]);
+        writeVal(out, ffPhase_[i]); writeVal(out, ffSpeed_[i]);
+    }
+
+    n = water_.cellCount();
+    writeVal(out, n);
+    for (int i = 0; i < water_.cellCount(); ++i) {
+        int32_t idx = water_.cellIndex(i);
+        uint8_t act = 0;
+        // active pill is not directly exposed; enqueue state is rebuilt via grace.
+        writeVal(out, idx);
+        writeVal(out, act);
+    }
+    return out;
+}
+
+void Simulation::importState(const uint8_t* data, size_t len) {
+    std::lock_guard<std::mutex> lk(stateMutex_);
+    const uint8_t* p = data;
+    const uint8_t* end = data + len;
+    int32_t version = 0;
+    if (!readVal(p, end, version) || version != 1) return;
+
+    readVal(p, end, seed_);
+    readVal(p, end, timeOfDay_);
+    readVal(p, end, tick_);
+    readVal(p, end, xpValue_);
+    readVal(p, end, levelValue_);
+    readVal(p, end, nextVillagerId_);
+    readVal(p, end, nextAnimalId_);
+    readVal(p, end, nextResourceId_);
+    uint8_t amb = 0;
+    readVal(p, end, amb);
+    ambienceSpawned_ = amb != 0;
+    uint64_t rngState = 0;
+    readVal(p, end, rngState);
+    rng_.importState(rngState);
+    readVal(p, end, waterFlowSteps_);
+    readVal(p, end, waterGraceTimer_);
+    readVal(p, end, waterRecheckAccum_);
+    readVal(p, end, waterTickAccum_);
+    readVal(p, end, alpha_);
+    readVal(p, end, aiAccumulator_);
+    readVal(p, end, aiTickCounter_);
+    int32_t pendingPlaceholder = 0;
+    readVal(p, end, pendingPlaceholder);
+
+    anCount_ = 0;
+    viCount_ = 0;
+    ptCount_ = 0;
+    acCount_ = 0;
+    reCount_ = 0;
+    spCount_ = 0;
+    cfCount_ = 0;
+    clCount_ = 0;
+    ffCount_ = 0;
+    water_.reset();
+    prevVisV_.count = nextVisV_.count = 0;
+    prevVisA_.count = nextVisA_.count = 0;
+
+    int32_t n = 0;
+    if (!readVal(p, end, n)) return;
+    if (n < 0) n = 0;
+    if (n > kMaxParticles) n = kMaxParticles;
+    for (int i = 0; i < n; ++i) {
+        readVal(p, end, ptX_[i]); readVal(p, end, ptY_[i]); readVal(p, end, ptZ_[i]);
+        readVal(p, end, ptVy_[i]);
+        int32_t k = 0, b = 0;
+        readVal(p, end, k); readVal(p, end, b);
+        ptKind_[i] = k; ptBrush_[i] = b;
+        ptCount_ = i + 1;
+    }
+
+    if (!readVal(p, end, n)) return;
+    if (n < 0) n = 0;
+    if (n > kMaxVillagers) n = kMaxVillagers;
+    for (int i = 0; i < n; ++i) {
+        readVal(p, end, viId_[i]);
+        int32_t st = 0;
+        readVal(p, end, st);
+        viState_[i] = st;
+        uint8_t mv = 0;
+        readVal(p, end, mv);
+        viMoving_[i] = mv;
+        readVal(p, end, viX_[i]); readVal(p, end, viY_[i]); readVal(p, end, viZ_[i]);
+        readVal(p, end, viYaw_[i]); readVal(p, end, viHunger_[i]); readVal(p, end, viEnergy_[i]);
+        readVal(p, end, viHealth_[i]); readVal(p, end, viBobPhase_[i]);
+        readVal(p, end, viTargetX_[i]); readVal(p, end, viTargetZ_[i]);
+        readVal(p, end, viStateTimer_[i]); readVal(p, end, viGatherTimer_[i]);
+        readVal(p, end, viHomeX_[i]); readVal(p, end, viHomeZ_[i]);
+        readVal(p, end, viPreferredWood_[i]); readVal(p, end, viRng_[i]);
+        readVal(p, end, viHarvestReq_[i]);
+        int32_t hk = 0;
+        readVal(p, end, hk);
+        viHarvestKind_[i] = hk;
+        readVal(p, end, viHutReqX_[i]); readVal(p, end, viHutReqZ_[i]);
+        viCount_ = i + 1;
+    }
+
+    if (!readVal(p, end, n)) return;
+    if (n < 0) n = 0;
+    if (n > kMaxAnimals) n = kMaxAnimals;
+    for (int i = 0; i < n; ++i) {
+        readVal(p, end, anId_[i]);
+        int32_t kd = 0, st = 0;
+        readVal(p, end, kd); readVal(p, end, st);
+        anKind_[i] = kd; anState_[i] = st;
+        uint8_t mv = 0, br = 0;
+        readVal(p, end, mv); readVal(p, end, br);
+        anMoving_[i] = mv; anBirthReq_[i] = br;
+        readVal(p, end, anX_[i]); readVal(p, end, anY_[i]); readVal(p, end, anZ_[i]);
+        readVal(p, end, anYaw_[i]); readVal(p, end, anHealth_[i]); readVal(p, end, anHunger_[i]);
+        readVal(p, end, anHopPhase_[i]); readVal(p, end, anAge_[i]);
+        readVal(p, end, anGestation_[i]); readVal(p, end, anBreedCd_[i]);
+        readVal(p, end, anHomeX_[i]); readVal(p, end, anHomeZ_[i]);
+        readVal(p, end, anTargetX_[i]); readVal(p, end, anTargetZ_[i]);
+        readVal(p, end, anStateTimer_[i]); readVal(p, end, anPackX_[i]); readVal(p, end, anPackZ_[i]);
+        readVal(p, end, anRng_[i]);
+        anCount_ = i + 1;
+    }
+
+    if (!readVal(p, end, n)) return;
+    if (n < 0) n = 0;
+    if (n > kMaxResources) n = kMaxResources;
+    for (int i = 0; i < n; ++i) {
+        readVal(p, end, reId_[i]);
+        int32_t k = 0;
+        readVal(p, end, k);
+        reKind_[i] = k;
+        readVal(p, end, reX_[i]); readVal(p, end, reY_[i]); readVal(p, end, reZ_[i]);
+        readVal(p, end, reAmount_[i]);
+        uint8_t a = 0;
+        readVal(p, end, a);
+        reAlive_[i] = a;
+        reCount_ = i + 1;
+    }
+
+    if (!readVal(p, end, n)) return;
+    if (n < 0) n = 0;
+    if (n > kMaxSaplings) n = kMaxSaplings;
+    for (int i = 0; i < n; ++i) {
+        readVal(p, end, spX_[i]); readVal(p, end, spZ_[i]); readVal(p, end, spBaseY_[i]);
+        readVal(p, end, spStyle_[i]); readVal(p, end, spStage_[i]);
+        readVal(p, end, spAge_[i]); readVal(p, end, spAcornTimer_[i]); readVal(p, end, spNode_[i]);
+        spCount_ = i + 1;
+    }
+
+    if (!readVal(p, end, n)) return;
+    if (n < 0) n = 0;
+    if (n > kMaxAcorns) n = kMaxAcorns;
+    for (int i = 0; i < n; ++i) {
+        readVal(p, end, acX_[i]); readVal(p, end, acY_[i]); readVal(p, end, acZ_[i]);
+        readVal(p, end, acVx_[i]); readVal(p, end, acVy_[i]); readVal(p, end, acVz_[i]);
+        uint8_t l = 0;
+        readVal(p, end, l);
+        acLanded_[i] = l;
+        readVal(p, end, acLife_[i]);
+        acCount_ = i + 1;
+    }
+
+    if (!readVal(p, end, n)) return;
+    if (n < 0) n = 0;
+    if (n > kMaxCampfires) n = kMaxCampfires;
+    for (int i = 0; i < n; ++i) {
+        readVal(p, end, cfX_[i]); readVal(p, end, cfY_[i]); readVal(p, end, cfZ_[i]);
+        cfCount_ = i + 1;
+    }
+
+    if (!readVal(p, end, n)) return;
+    if (n < 0) n = 0;
+    if (n > kMaxClouds) n = kMaxClouds;
+    for (int i = 0; i < n; ++i) {
+        readVal(p, end, clX_[i]); readVal(p, end, clZ_[i]); readVal(p, end, clY_[i]);
+        readVal(p, end, clScale_[i]); readVal(p, end, clSpeed_[i]); readVal(p, end, clSeed_[i]);
+        clCount_ = i + 1;
+    }
+
+    if (!readVal(p, end, n)) return;
+    if (n < 0) n = 0;
+    if (n > kMaxFireflies) n = kMaxFireflies;
+    for (int i = 0; i < n; ++i) {
+        readVal(p, end, ffX_[i]); readVal(p, end, ffY_[i]); readVal(p, end, ffZ_[i]);
+        readVal(p, end, ffPhase_[i]); readVal(p, end, ffSpeed_[i]);
+        ffCount_ = i + 1;
+    }
+
+    if (!readVal(p, end, n)) return;
+    if (n < 0) n = 0;
+    int sx = world_.sizeX(), sy = world_.sizeY(), sz = world_.sizeZ();
+    for (int i = 0; i < n; ++i) {
+        int32_t idx = 0;
+        uint8_t act = 0;
+        if (!readVal(p, end, idx)) break;
+        readVal(p, end, act);
+        water_.addCell(idx, sx, sy, sz);
+        if (act) water_.wakeCell(idx);
+    }
+    if (water_.cellCount() > 0 && waterGraceTimer_ > 0.f) water_.wakeAll();
+
+    world_.rebuildMapsFromChunks();
+    updateDayTint(timeOfDay_);
+    captureSnapshot();
+    flushDirty();
+    publishFrame();
+}
+
+} // namespace sim
