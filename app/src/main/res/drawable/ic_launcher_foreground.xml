@@ -1,29 +1,119 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Minimal geometric mark: concentric arcs + node — Theoria-inspired -->
+<!-- Hand sprinkling sand grains — matte grey background, layered on top -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="108dp"
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
+
+    <!-- Stylized hand, tilted downward toward the sprinkle -->
+    <group
+        android:pivotX="46"
+        android:pivotY="50"
+        android:rotation="16">
+
+        <!-- Forearm -->
+        <path
+            android:fillColor="#00000000"
+            android:strokeColor="#F2E0C8"
+            android:strokeWidth="18"
+            android:strokeLineCap="round"
+            android:pathData="M36,50 L43,50" />
+
+        <!-- Dark cuff -->
+        <path
+            android:fillColor="#474C54"
+            android:pathData="M29,41 L33,41 A2,2 0 0 1 35,43 L35,57 A2,2 0 0 1 33,59 L29,59 A2,2 0 0 1 27,57 L27,43 A2,2 0 0 1 29,41 Z" />
+
+        <!-- Thumb tucked under the palm -->
+        <path
+            android:fillColor="#00000000"
+            android:strokeColor="#DFC6A4"
+            android:strokeWidth="7"
+            android:strokeLineCap="round"
+            android:pathData="M53,58 L46,67" />
+
+        <!-- Palm -->
+        <path
+            android:fillColor="#F2E0C8"
+            android:pathData="M46,36 L52,36 A8,8 0 0 1 60,44 L60,52 A8,8 0 0 1 52,60 L46,60 A8,8 0 0 1 38,52 L38,44 A8,8 0 0 1 46,36 Z" />
+
+        <!-- Fingers -->
+        <path
+            android:fillColor="#00000000"
+            android:strokeColor="#F2E0C8"
+            android:strokeWidth="5.4"
+            android:strokeLineCap="round"
+            android:pathData="M57,39 L73,39" />
+        <path
+            android:fillColor="#00000000"
+            android:strokeColor="#F2E0C8"
+            android:strokeWidth="5.4"
+            android:strokeLineCap="round"
+            android:pathData="M57,45.4 L76,45.4" />
+        <path
+            android:fillColor="#00000000"
+            android:strokeColor="#F2E0C8"
+            android:strokeWidth="5.4"
+            android:strokeLineCap="round"
+            android:pathData="M57,51.8 L74,51.8" />
+        <path
+            android:fillColor="#00000000"
+            android:strokeColor="#F2E0C8"
+            android:strokeWidth="5.4"
+            android:strokeLineCap="round"
+            android:pathData="M57,58.2 L67,58.2" />
+
+        <!-- Soft palm crease -->
+        <path
+            android:fillColor="#00000000"
+            android:strokeColor="#DFC6A4"
+            android:strokeWidth="1.2"
+            android:strokeLineCap="round"
+            android:pathData="M44,52 L54,52" />
+    </group>
+
+    <!-- Sand grains falling from the fingertips -->
     <path
-        android:fillColor="#00000000"
-        android:strokeColor="#4CE8E0"
-        android:strokeWidth="1.6"
-        android:pathData="M54,22 A32,32 0 1 1 53.9,22" />
+        android:fillColor="#F7E6BE"
+        android:pathData="M74.0,55.5 m-0.7,0 a0.7,0.7 0 1 0 1.4,0 a0.7,0.7 0 1 0 -1.4,0" />
     <path
-        android:fillColor="#00000000"
-        android:strokeColor="#4CE8E0"
-        android:strokeWidth="1.2"
-        android:pathData="M54,32 A22,22 0 1 1 53.9,32" />
+        android:fillColor="#EBCB8E"
+        android:pathData="M72.5,58.2 m-1.0,0 a1.0,1.0 0 1 0 2.0,0 a1.0,1.0 0 1 0 -2.0,0" />
     <path
-        android:fillColor="#00000000"
-        android:strokeColor="#F5B971"
-        android:strokeWidth="1.0"
-        android:pathData="M54,42 A12,12 0 1 1 53.9,42" />
+        android:fillColor="#EBCB8E"
+        android:pathData="M78.5,61.5 m-1.3,0 a1.3,1.3 0 1 0 2.6,0 a1.3,1.3 0 1 0 -2.6,0" />
     <path
-        android:fillColor="#F0F4F8"
-        android:pathData="M54,48 A6,6 0 1 1 53.9,48" />
+        android:fillColor="#EBCB8E"
+        android:pathData="M67.0,63.5 m-1.2,0 a1.2,1.2 0 1 0 2.4,0 a1.2,1.2 0 1 0 -2.4,0" />
     <path
-        android:fillColor="#4CE8E0"
-        android:pathData="M54,20 m-2.2,0 a2.2,2.2 0 1 0 4.4,0 a2.2,2.2 0 1 0 -4.4,0" />
+        android:fillColor="#E4B96E"
+        android:pathData="M74.0,66.5 m-1.9,0 a1.9,1.9 0 1 0 3.8,0 a1.9,1.9 0 1 0 -3.8,0" />
+    <path
+        android:fillColor="#F7E6BE"
+        android:pathData="M81.5,66.0 m-1.2,0 a1.2,1.2 0 1 0 2.4,0 a1.2,1.2 0 1 0 -2.4,0" />
+    <path
+        android:fillColor="#D9A95E"
+        android:pathData="M63.0,70.0 m-1.4,0 a1.4,1.4 0 1 0 2.8,0 a1.4,1.4 0 1 0 -2.8,0" />
+    <path
+        android:fillColor="#EBD09A"
+        android:pathData="M70.5,72.5 m-1.8,0 a1.8,1.8 0 1 0 3.6,0 a1.8,1.8 0 1 0 -3.6,0" />
+    <path
+        android:fillColor="#D9A95E"
+        android:pathData="M77.5,74.5 m-1.5,0 a1.5,1.5 0 1 0 3.0,0 a1.5,1.5 0 1 0 -3.0,0" />
+    <path
+        android:fillColor="#EBCB8E"
+        android:pathData="M58.5,75.0 m-1.1,0 a1.1,1.1 0 1 0 2.2,0 a1.1,1.1 0 1 0 -2.2,0" />
+    <path
+        android:fillColor="#E4B96E"
+        android:pathData="M66.5,79.0 m-1.7,0 a1.7,1.7 0 1 0 3.4,0 a1.7,1.7 0 1 0 -3.4,0" />
+    <path
+        android:fillColor="#F7E6BE"
+        android:pathData="M73.5,78.5 m-1.2,0 a1.2,1.2 0 1 0 2.4,0 a1.2,1.2 0 1 0 -2.4,0" />
+    <path
+        android:fillColor="#EBCB8E"
+        android:pathData="M61.5,82.0 m-1.0,0 a1.0,1.0 0 1 0 2.0,0 a1.0,1.0 0 1 0 -2.0,0" />
+    <path
+        android:fillColor="#D9A95E"
+        android:pathData="M70.0,83.0 m-0.9,0 a0.9,0.9 0 1 0 1.8,0 a0.9,0.9 0 1 0 -1.8,0" />
 </vector>
