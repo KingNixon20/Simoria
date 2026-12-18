@@ -20,12 +20,16 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawBehind
@@ -45,6 +49,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.simoria.rendering.PerfCounters
 import com.simoria.simulation.CreateElement
+import com.simoria.simulation.SimSpeed
 import com.simoria.simulation.SimTypes.AnimalKind
 import com.simoria.simulation.TerrainTool
 
@@ -297,7 +302,7 @@ private enum class HudIcon { CREATE, TERRAIN, PLAY, PAUSE, FAST, NEW, RESET, WAT
 fun HudOverlay(
     isPlaced: Boolean,
     freeMode: Boolean,
-    simSpeedLabel: String,
+    simSpeed: SimSpeed,
     tickSpeedLabel: String,
     waterQualityLabel: String,
     perfPresetLabel: String,
@@ -305,6 +310,9 @@ fun HudOverlay(
     statusHint: String,
     onSaveWorld: () -> Unit,
     onCyclePerfPreset: () -> Unit,
+    onSetSimSpeed: (SimSpeed) -> Unit,
+    onSkipToDay: () -> Unit,
+    onSkipToNight: () -> Unit,
     createMode: Boolean,
     terrainMode: Boolean,
     selectedElement: CreateElement,
@@ -324,6 +332,7 @@ fun HudOverlay(
     modifier: Modifier = Modifier
 ) {
     SideEffect { PerfCounters.onHudRecompose() }
+    ScaledUi {
     Box(modifier = modifier.fillMaxSize()) {
 
         // --- Top stats bar ------------------------------------------------
@@ -334,12 +343,15 @@ fun HudOverlay(
                 .padding(horizontal = 6.dp, vertical = 6.dp),
             isPlaced = isPlaced,
             freeMode = freeMode,
-            simSpeedLabel = simSpeedLabel,
+            simSpeed = simSpeed,
             tickSpeedLabel = tickSpeedLabel,
             hudState = hudState,
             perfPresetLabel = perfPresetLabel,
             onCyclePerfPreset = onCyclePerfPreset,
-            onSaveWorld = onSaveWorld
+            onSaveWorld = onSaveWorld,
+            onSetSimSpeed = onSetSimSpeed,
+            onSkipToDay = onSkipToDay,
+            onSkipToNight = onSkipToNight
         )
 
         // --- Bottom stack: hint → create tray → control dock --------------
@@ -406,7 +418,7 @@ fun HudOverlay(
                 freeMode = freeMode,
                 createMode = createMode,
                 terrainMode = terrainMode,
-                simSpeedLabel = simSpeedLabel,
+                simSpeed = simSpeed,
                 onCreateToggle = onCreateToggle,
                 onTerrainToggle = onTerrainToggle,
                 onCycleSpeed = onCycleSpeed,
@@ -417,6 +429,7 @@ fun HudOverlay(
             )
         }
     }
+    }
 }
 
 @Composable
@@ -424,17 +437,21 @@ private fun TopStatsBar(
     modifier: Modifier,
     isPlaced: Boolean,
     freeMode: Boolean,
-    simSpeedLabel: String,
+    simSpeed: SimSpeed,
     tickSpeedLabel: String,
     hudState: HudState,
     perfPresetLabel: String,
     onCyclePerfPreset: () -> Unit,
-    onSaveWorld: () -> Unit
+    onSaveWorld: () -> Unit,
+    onSetSimSpeed: (SimSpeed) -> Unit,
+    onSkipToDay: () -> Unit,
+    onSkipToNight: () -> Unit
 ) {
     SideEffect { PerfCounters.onHudRecompose() }
-    val speedSprite = when (simSpeedLabel) {
-        "PAUSE" -> SPR_PAUSE
-        "2×" -> SPR_FAST
+    var timeMenuOpen by remember { mutableStateOf(false) }
+    val speedSprite = when (simSpeed) {
+        SimSpeed.PAUSE -> SPR_PAUSE
+        SimSpeed.X2, SimSpeed.X5 -> SPR_FAST
         else -> SPR_PLAY
     }
     // derivedStateOf: visible strings only invalidate when their output changes.
@@ -484,14 +501,71 @@ private fun TopStatsBar(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                StatCell(
-                    modifier = Modifier.weight(1f),
-                    sprite = if (isDay) SPR_SUN else SPR_MOON,
-                    palette = if (isDay) SunPalette else MoonPalette,
-                    label = "TIME",
-                    value = clock,
-                    accent = if (isDay) Gold else Color(0xFFBFD8FF)
-                )
+                Box(modifier = Modifier.weight(1f)) {
+                    StatCell(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null,
+                                onClick = { timeMenuOpen = true }
+                            ),
+                        sprite = if (isDay) SPR_SUN else SPR_MOON,
+                        palette = if (isDay) SunPalette else MoonPalette,
+                        label = "TIME ▾",
+                        value = clock,
+                        accent = if (isDay) Gold else Color(0xFFBFD8FF)
+                    )
+                    DropdownMenu(
+                        expanded = timeMenuOpen,
+                        onDismissRequest = { timeMenuOpen = false }
+                    ) {
+                        SimSpeed.entries.forEach { mode ->
+                            DropdownMenuItem(
+                                text = {
+                                    PixelText(
+                                        text = if (mode == simSpeed) "▶ ${mode.label}" else "   ${mode.label}",
+                                        color = if (mode == simSpeed) Gold else Cream,
+                                        fontSize = 9.sp,
+                                        letterSpacing = 1.sp
+                                    )
+                                },
+                                onClick = {
+                                    timeMenuOpen = false
+                                    onSetSimSpeed(mode)
+                                }
+                            )
+                        }
+                        DropdownMenuItem(
+                            text = {
+                                PixelText(
+                                    text = "SKIP TO DAY",
+                                    color = Sage,
+                                    fontSize = 9.sp,
+                                    letterSpacing = 1.sp
+                                )
+                            },
+                            onClick = {
+                                timeMenuOpen = false
+                                onSkipToDay()
+                            }
+                        )
+                        DropdownMenuItem(
+                            text = {
+                                PixelText(
+                                    text = "SKIP TO NIGHT",
+                                    color = Color(0xFFBFD8FF),
+                                    fontSize = 9.sp,
+                                    letterSpacing = 1.sp
+                                )
+                            },
+                            onClick = {
+                                timeMenuOpen = false
+                                onSkipToNight()
+                            }
+                        )
+                    }
+                }
                 CellDivider()
                 StatCell(
                     modifier = Modifier.weight(1f),
@@ -516,7 +590,7 @@ private fun TopStatsBar(
                     sprite = speedSprite,
                     palette = SpeedPalette,
                     label = "SPEED",
-                    value = simSpeedLabel,
+                    value = simSpeed.label,
                     accent = Amber
                 )
                 CellDivider()
@@ -679,7 +753,7 @@ private fun BottomControlBar(
     freeMode: Boolean,
     createMode: Boolean,
     terrainMode: Boolean,
-    simSpeedLabel: String,
+    simSpeed: SimSpeed,
     waterQualityLabel: String,
     onCreateToggle: () -> Unit,
     onTerrainToggle: () -> Unit,
@@ -688,9 +762,9 @@ private fun BottomControlBar(
     onRegenerate: () -> Unit,
     onResetAnchor: () -> Unit
 ) {
-    val speedIcon = when (simSpeedLabel) {
-        "PAUSE" -> HudIcon.PAUSE
-        "2×" -> HudIcon.FAST
+    val speedIcon = when (simSpeed) {
+        SimSpeed.PAUSE -> HudIcon.PAUSE
+        SimSpeed.X2, SimSpeed.X5 -> HudIcon.FAST
         else -> HudIcon.PLAY
     }
     Box(
@@ -720,9 +794,9 @@ private fun BottomControlBar(
             )
             SquareTileButton(
                 icon = speedIcon,
-                label = simSpeedLabel,
+                label = simSpeed.label,
                 tint = Amber,
-                active = simSpeedLabel != "1×",
+                active = simSpeed != SimSpeed.X1,
                 onClick = onCycleSpeed
             )
             SquareTileButton(

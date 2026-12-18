@@ -66,16 +66,20 @@ class VoxelTerrainGenerator(
         const val TREE_AMBER = 2
         const val TREE_OAK = 3
         const val TREE_STYLE_COUNT = 4
-        /** Maximum trunk half-width in blocks (used by sim harvest too). */
-        const val TREE_TRUNK_HALF = 3
+        /** Max trunk half-width for thin trunks (2×2 blocks; base flares to 4×4). */
+        const val TREE_TRUNK_HALF = 1
+        /** Generous chop box around the swaying trunk when harvesting one layer. */
+        const val TREE_CHOP_HALF = 6
+        /** Vertical headroom reserved for the crown when clamping tree height. */
+        const val TREE_HEADROOM = 14
 
         /** Growth stages: 0 = sprout … 5 = mature tree. */
         const val SAPLING_MAX_STAGE = 5
 
-        /** Trunk height at each growth stage (stage-scaled per species). */
-        private val STAGE_TRUNK = intArrayOf(4, 10, 18, 28, 40, 52)
-        /** Canopy radius at each growth stage (stage-scaled per species). */
-        private val STAGE_CANOPY = floatArrayOf(3.5f, 6.5f, 10f, 14f, 18f, 22f)
+        /** Nominal trunk height at each growth stage (taller, varied per tree). */
+        private val STAGE_TRUNK = intArrayOf(4, 12, 21, 33, 48, 62)
+        /** Canopy reach at each growth stage (branch + leaf tuft extent). */
+        private val STAGE_CANOPY = floatArrayOf(3f, 5.5f, 8.5f, 11.5f, 14.5f, 17.5f)
         /** Seconds spent in each stage before advancing to the next. */
         private val STAGE_SECONDS = floatArrayOf(4f, 6f, 8f, 12f, 16f)
 
@@ -85,23 +89,50 @@ class VoxelTerrainGenerator(
         fun treeTrunkHeight(style: Int, stage: Int): Int {
             val st = stage.coerceIn(0, SAPLING_MAX_STAGE)
             val f = when (style) {
-                TREE_PINE -> 1.16f
-                TREE_OLIVE -> 0.70f
+                TREE_PINE -> 1.12f
+                TREE_OLIVE -> 0.78f
                 TREE_AMBER -> 0.86f
                 else -> 1.0f
             }
             return (STAGE_TRUNK[st] * f).toInt().coerceAtLeast(3)
         }
 
+        /**
+         * Deterministic per-tree height variation (constant across growth stages)
+         * so neighbouring trees of the same species reach different heights.
+         */
+        fun treeHeightScale(x: Int, z: Int, style: Int): Float {
+            var h = treeSeed(x * 31 + 7, z * 17 - 11, style + 5)
+            h = h xor (h ushr 31)
+            h *= -4658895280553007687L
+            h = h xor (h ushr 27)
+            val f = ((h ushr 40).toInt() and 0xFFFFFF) / 16777216f
+            return 0.78f + 0.38f * f
+        }
+
+        /** Per-tree varied trunk height, optionally capped to available headroom. */
+        fun treeTrunkHeight(
+            style: Int,
+            stage: Int,
+            x: Int,
+            z: Int,
+            maxTrunkHeight: Int = Int.MAX_VALUE
+        ): Int {
+            val nominal = treeTrunkHeight(style, stage)
+            val varied = (nominal * treeHeightScale(x, z, style)).roundToInt()
+            val cap = maxTrunkHeight.coerceAtLeast(3)
+            return varied.coerceAtLeast(3).coerceAtMost(cap)
+        }
+
         fun treeCanopyRadius(style: Int, stage: Int): Float {
             val st = stage.coerceIn(0, SAPLING_MAX_STAGE)
             val f = when (style) {
-                TREE_PINE -> 0.78f
-                TREE_OLIVE -> 1.08f
-                TREE_AMBER -> 0.94f
+                TREE_PINE -> 0.80f
+                TREE_OLIVE -> 1.0f
+                TREE_AMBER -> 0.92f
                 else -> 1.0f
             }
-            return (STAGE_CANOPY[st] * f).coerceAtLeast(2.5f)
+            return (STAGE_CANOPY[st] * f).coerceAtLeast(2.4f)
         }
 
         /** Back-compat helper (trunk height of an oak-style default tree). */
@@ -217,8 +248,9 @@ class VoxelTerrainGenerator(
             val st = stage.coerceIn(0, SAPLING_MAX_STAGE)
             val sp = style.coerceIn(0, TREE_STYLE_COUNT - 1)
             val rng = TreeRng(treeSeed(x, z, sp))
-            val maxTrunk = treeTrunkHeight(sp, SAPLING_MAX_STAGE)
-            val trunkH = treeTrunkHeight(sp, st)
+            val headroomCap = (world.sizeY - 1 - baseY - TREE_HEADROOM).coerceAtLeast(6)
+            val maxTrunk = treeTrunkHeight(sp, SAPLING_MAX_STAGE, x, z, headroomCap)
+            val trunkH = treeTrunkHeight(sp, st, x, z, headroomCap)
             val canopyR = treeCanopyRadius(sp, st)
             val maxCanopy = treeCanopyRadius(sp, SAPLING_MAX_STAGE)
             val progress = (canopyR / maxCanopy).coerceIn(0.28f, 1f)
@@ -228,10 +260,10 @@ class VoxelTerrainGenerator(
             val phaseX = rng.nextFloat() * 6.283f
             val phaseZ = rng.nextFloat() * 6.283f
             val leanBase = when (sp) {
-                TREE_OLIVE -> 3.6f
-                TREE_AMBER -> 2.1f
-                TREE_OAK -> 1.5f
-                else -> 0.7f
+                TREE_OLIVE -> 2.6f
+                TREE_AMBER -> 1.7f
+                TREE_OAK -> 1.2f
+                else -> 0.5f
             }
             val leanX = leanBase * (0.7f + rng.nextFloat() * 0.5f)
             val leanZ = leanBase * (0.7f + rng.nextFloat() * 0.5f)
@@ -243,18 +275,19 @@ class VoxelTerrainGenerator(
                 (kotlin.math.cos(phaseZ + y * 0.11f) * leanZ * (y / maxTrunkF))
                     .roundToInt()
 
-            // Plan all branches up-front (fixed RNG consumption per species).
+            // Plan all branches + secondary twigs up-front (fixed RNG
+            // consumption per species so every growth stage matches).
             val branches = ArrayList<Branch>(8)
             if (sp == TREE_PINE) {
                 val tiers = 7
                 for (i in 0 until tiers) {
                     val t = i / (tiers - 1f)
-                    val attach = (maxTrunk * (0.20f + 0.74f * t)).roundToInt()
+                    val attach = (maxTrunk * (0.18f + 0.74f * t)).roundToInt()
                         .coerceAtLeast(2)
-                    val len = maxCanopy * (1f - 0.80f * t) *
-                        (0.80f + rng.nextFloat() * 0.35f)
+                    val len = maxCanopy * (1f - 0.78f * t) *
+                        (0.75f + rng.nextFloat() * 0.32f)
                     val ang = rng.nextFloat() * 6.283f
-                    branches += Branch(attach, ang, len, -0.10f, 0f, 0.20f)
+                    branches += Branch(attach, ang, len, -0.08f, 0f, 0.14f)
                 }
             } else {
                 val count = when (sp) {
@@ -264,99 +297,167 @@ class VoxelTerrainGenerator(
                 }
                 val golden = 2.399963f + rng.nextFloat() * 0.5f
                 for (i in 0 until count) {
-                    val t = i / (count - 1f)
-                    val attach = (maxTrunk * (0.34f + 0.52f * t)).roundToInt()
+                    val t = i / (count - 1f).coerceAtLeast(1f)
+                    val attach = (maxTrunk * (0.36f + 0.46f * t)).roundToInt()
                         .coerceAtLeast(2)
                     val ang = i * golden + (rng.nextFloat() - 0.5f) * 0.6f
                     val lenScale = when (sp) {
-                        TREE_OLIVE -> 1.15f
+                        TREE_OLIVE -> 1.12f
                         TREE_AMBER -> 0.92f
                         else -> 1.0f
                     }
-                    val len = maxCanopy * (0.45f + rng.nextFloat() * 0.35f) *
-                        (1f - 0.25f * t) * lenScale
+                    val len = maxCanopy * (0.42f + rng.nextFloat() * 0.28f) *
+                        (1f - 0.16f * t) * lenScale
                     val rise = when (sp) {
-                        TREE_OLIVE -> 0.22f
+                        TREE_OLIVE -> 0.24f
                         TREE_OAK -> 0.42f
-                        else -> 0.48f
+                        else -> 0.46f
                     } * (0.8f + rng.nextFloat() * 0.4f)
-                    val cluster = maxCanopy * (0.30f + rng.nextFloat() * 0.16f) *
-                        (if (sp == TREE_OLIVE) 0.85f else 1f)
-                    val curve = if (sp == TREE_OLIVE) 0.45f else 0.15f
+                    val cluster = maxCanopy * (0.17f + rng.nextFloat() * 0.11f) *
+                        (if (sp == TREE_OLIVE) 0.92f else 1f)
+                    val curve = if (sp == TREE_OLIVE) 0.32f else 0.14f
                     branches += Branch(attach, ang, len, rise, cluster, curve)
                 }
             }
+            // Secondary twigs fork off broadleaf scaffold branches.
+            val twigs = ArrayList<Twig>(12)
+            if (sp != TREE_PINE) {
+                for (bi in 0 until branches.size) {
+                    val baseAng = branches[bi].angle
+                    for (ti in 0 until 2) {
+                        val side = if (ti == 0) 1f else -1f
+                        val frac = 0.48f + 0.30f * ti + rng.nextFloat() * 0.12f
+                        val ang = baseAng + side * (0.55f + rng.nextFloat() * 0.45f)
+                        val lenFrac = 0.30f + rng.nextFloat() * 0.16f
+                        val rise = 0.34f + rng.nextFloat() * 0.26f
+                        twigs += Twig(bi, frac, ang, lenFrac, rise)
+                    }
+                }
+            }
 
-            // --- Trunk: tapered, slightly swaying, with root flare --------
+            // --- Trunk: thin tapered column + small root collar ----------
             for (y in 0 until trunkH) {
                 val yy = baseY + y
                 if (yy < 0 || yy >= world.sizeY) break
                 val ox = trunkOx(y)
                 val oz = trunkOz(y)
                 val r = when {
-                    y == 0 -> TREE_TRUNK_HALF + 1
-                    y <= 2 -> TREE_TRUNK_HALF
-                    y >= trunkH - 2 -> 1
-                    y * 100 / trunkH >= 78 -> 2
-                    else -> TREE_TRUNK_HALF
+                    y == 0 -> if (trunkH <= 6) 1 else 2      // root collar 4×4
+                    trunkH <= 6 -> if (y == trunkH - 1) 0 else 1
+                    y < 3 -> 1                                // 2×2 lower trunk
+                    y * 100 / trunkH >= 82 -> 0               // 1×1 tip
+                    else -> 1                                 // 2×2 main trunk
                 }
                 val type = if (y <= 1) BlockType.WOOD_DARK else BlockType.WOOD
                 fillWoodSquare(world, x + ox, z + oz, yy, r, type)
             }
             if (sp == TREE_OAK || sp == TREE_AMBER) {
-                val rootReach = if (sp == TREE_OAK) 6 else 4
+                val rootReach = if (sp == TREE_OAK) 4 else 3
                 for (dir in 0 until 4) {
                     val ang = dir * 1.5708f + 0.78f
                     val dx = kotlin.math.cos(ang)
                     val dz = kotlin.math.sin(ang)
-                    for (step in TREE_TRUNK_HALF + 1..rootReach) {
+                    for (step in 2..rootReach) {
                         val rx = (x + dx * step).roundToInt()
                         val rz = (z + dz * step).roundToInt()
-                        val rr = if (step >= rootReach - 1) 1 else 2
-                        fillWoodSquare(world, rx, rz, baseY, rr, BlockType.WOOD_DARK)
-                        if (step < rootReach - 2) {
-                            fillWoodSquare(world, rx, rz, baseY + 1, 1, BlockType.WOOD_DARK)
-                        }
+                        fillWoodSquare(
+                            world, rx, rz, baseY,
+                            if (step <= 2) 1 else 0,
+                            BlockType.WOOD_DARK
+                        )
                     }
                 }
             }
 
-            // --- Branches + limb foliage ---------------------------------
+            // --- Branches + twigs + leaf tufts ---------------------------
             val leafA = leafPrimary(sp)
             val leafB = leafSecondary(sp)
-            for (b in branches) {
+            for (bi in branches.indices) {
+                val b = branches[bi]
                 if (b.attachY > trunkH - 1) continue
                 val ax = x + trunkOx(b.attachY)
                 val ay = baseY + b.attachY
                 val az = z + trunkOz(b.attachY)
                 if (sp == TREE_PINE) {
-                    val len = b.length * (0.42f + 0.58f * progress)
+                    val len = b.length * (0.40f + 0.60f * progress)
+                    if (len < 1.8f) continue
                     for (k in 0 until 4) {
                         val ang = b.angle + k * 1.5708f
+                        val dx = kotlin.math.cos(ang)
+                        val dz = kotlin.math.sin(ang)
                         drawWoodBranch(
                             world, ax.toFloat(), ay.toFloat(), az.toFloat(),
-                            ang, len * 0.72f, b.rise, 0.9f + 1.3f * progress, b.curve
+                            ang, len * 0.82f, b.rise,
+                            0.98f + 0.34f * progress, b.curve
                         )
+                        val tipX = (ax + dx * len * 0.82f).roundToInt()
+                        val tipZ = (az + dz * len * 0.82f).roundToInt()
+                        val tipY = (ay + b.rise * len * 0.82f + b.curve * len * 0.25f).roundToInt()
+                        val tuftR = (len * 0.42f).coerceIn(1.7f, 4.9f) *
+                            (0.55f + 0.45f * progress)
+                        fillLeafEllipsoid(
+                            world, tipX, tipY + 1, tipZ,
+                            tuftR, tuftR * 0.55f, tuftR, leafA, leafB
+                        )
+                        // Mid-branch needle clump keeps tiers full without
+                        // forming a solid blob around the trunk.
+                        if (progress > 0.5f) {
+                            val midX = (ax + dx * len * 0.55f).roundToInt()
+                            val midZ = (az + dz * len * 0.55f).roundToInt()
+                            val midY = (ay + b.rise * len * 0.55f + b.curve * len * 0.18f).roundToInt()
+                            val mr = (tuftR * 0.62f).coerceAtLeast(1.4f)
+                            fillLeafEllipsoid(
+                                world, midX, midY + 1, midZ,
+                                mr, mr * 0.5f, mr, leafA, leafB
+                            )
+                        }
                     }
-                    val padR = (len * 0.95f).coerceAtLeast(2.5f)
-                    fillLeafEllipsoid(
-                        world, ax, ay + 1, az,
-                        padR, 1.7f + 1.1f * progress, padR,
-                        leafA, leafB
-                    )
                 } else {
-                    val len = b.length * (0.40f + 0.60f * progress)
+                    val len = b.length * (0.38f + 0.62f * progress)
+                    if (len < 1.5f) continue
                     val dx = kotlin.math.cos(b.angle)
                     val dz = kotlin.math.sin(b.angle)
                     drawWoodBranch(
                         world, ax.toFloat(), ay.toFloat(), az.toFloat(),
-                        b.angle, len, b.rise, 0.9f + 1.4f * progress, b.curve
+                        b.angle, len, b.rise,
+                        1.05f + 0.42f * progress, b.curve
                     )
                     val tipX = (ax + dx * len).roundToInt()
                     val tipZ = (az + dz * len).roundToInt()
                     val tipY = (ay + b.rise * len + b.curve * len * 0.25f).roundToInt()
-                    val cr = (b.clusterR * (0.45f + 0.55f * progress)).coerceAtLeast(2f)
-                    fillLeafEllipsoid(world, tipX, tipY + 1, tipZ, cr, cr * 0.72f, cr, leafA, leafB)
+                    val cr = (b.clusterR * (0.42f + 0.58f * progress)).coerceAtLeast(1.6f)
+                    fillLeafEllipsoid(world, tipX, tipY + 1, tipZ, cr, cr * 0.65f, cr, leafA, leafB)
+                    // Small mid-branch leaf clump on mature trees.
+                    if (progress > 0.45f) {
+                        val midFrac = 0.56f
+                        val midX = (ax + dx * len * midFrac).roundToInt()
+                        val midZ = (az + dz * len * midFrac).roundToInt()
+                        val midY = (ay + b.rise * len * midFrac + b.curve * len * 0.3f).roundToInt()
+                        val mr = (cr * 0.58f).coerceAtLeast(1.3f)
+                        fillLeafEllipsoid(world, midX, midY + 1, midZ, mr, mr * 0.55f, mr, leafA, leafB)
+                    }
+                    // Secondary twigs forking off this branch.
+                    for (ti in 0 until twigs.size) {
+                        val tw = twigs[ti]
+                        if (tw.branchIndex != bi) continue
+                        val sx = ax + dx * len * tw.frac
+                        val sz = az + dz * len * tw.frac
+                        val sy = ay + b.rise * len * tw.frac + b.curve * len * tw.frac * tw.frac
+                        val twLen = len * tw.lenFrac
+                        if (twLen < 1.2f) continue
+                        val tdx = kotlin.math.cos(tw.angle)
+                        val tdz = kotlin.math.sin(tw.angle)
+                        drawWoodBranch(
+                            world, sx, sy, sz,
+                            tw.angle, twLen, tw.rise,
+                            0.92f, 0.10f
+                        )
+                        val tx = (sx + tdx * twLen).roundToInt()
+                        val tz = (sz + tdz * twLen).roundToInt()
+                        val ty = (sy + tw.rise * twLen + 0.10f * twLen * 0.25f).roundToInt()
+                        val tr = (cr * 0.85f).coerceAtLeast(1.4f)
+                        fillLeafEllipsoid(world, tx, ty + 1, tz, tr, tr * 0.62f, tr, leafA, leafB)
+                    }
                 }
             }
 
@@ -365,36 +466,46 @@ class VoxelTerrainGenerator(
             val topOx = trunkOx(trunkH - 1)
             val topOz = trunkOz(trunkH - 1)
             if (sp == TREE_PINE) {
-                val spireH = (4f + canopyR * 0.55f).toInt().coerceAtLeast(3)
+                val spireH = (3f + canopyR * 0.34f).toInt().coerceAtLeast(2)
                 for (i in 0 until spireH) {
                     val t = i / (spireH - 1f).coerceAtLeast(1f)
-                    val r = (canopyR * 0.42f * (1f - t)).coerceAtLeast(1.2f)
+                    val r = (canopyR * 0.24f * (1f - t)).coerceAtLeast(1.1f)
                     fillLeafEllipsoid(
                         world, x + topOx, topY + i, z + topOz,
-                        r, 1.2f, r, leafA, leafB
+                        r, 1.0f, r, leafA, leafB
                     )
                 }
             } else {
-                val topR = canopyR * (if (sp == TREE_OAK) 0.62f else 0.55f)
+                val crownScale = 0.25f + 0.75f * progress * progress
+                val baseTopR = canopyR * (if (sp == TREE_OAK) 0.38f else 0.34f) * crownScale
+                val topR = baseTopR.coerceAtLeast(1.7f)
                 fillLeafEllipsoid(
-                    world, x + topOx, topY + (topR * 0.25f).roundToInt(), z + topOz,
-                    topR, topR * 0.78f, topR, leafA, leafB
+                    world, x + topOx, topY + (topR * 0.22f).roundToInt(), z + topOz,
+                    topR, topR * 0.72f, topR, leafA, leafB
                 )
-                val lobes = if (sp == TREE_OAK) 4 else 3
+                val lobes = if (sp == TREE_OAK) 3 else 2
                 for (i in 0 until lobes) {
                     val ang = i * (6.283f / lobes) + 0.4f
-                    val d = topR * 0.55f
-                    val lr = (topR * 0.62f).coerceAtLeast(1.8f)
+                    val d = topR * 0.85f
+                    val lr = (topR * 0.55f).coerceAtLeast(1.3f)
                     fillLeafEllipsoid(
                         world,
                         (x + topOx + kotlin.math.cos(ang) * d).roundToInt(),
-                        topY + (topR * 0.1f).roundToInt(),
+                        topY + (topR * 0.08f).roundToInt(),
                         (z + topOz + kotlin.math.sin(ang) * d).roundToInt(),
-                        lr, lr * 0.80f, lr, leafA, leafB
+                        lr, lr * 0.68f, lr, leafA, leafB
                     )
                 }
             }
         }
+
+        private data class Twig(
+            val branchIndex: Int,
+            val frac: Float,
+            val angle: Float,
+            val lenFrac: Float,
+            val rise: Float
+        )
 
         private data class Branch(
             val attachY: Int,
@@ -452,6 +563,12 @@ class VoxelTerrainGenerator(
             cx: Int, cz: Int, y: Int, half: Int, type: BlockType
         ) {
             if (y < 0 || y >= world.sizeY) return
+            if (half <= 0) {
+                if (world.inBounds(cx, y, cz) && world.isAir(cx, y, cz)) {
+                    world.setBlock(cx, y, cz, type)
+                }
+                return
+            }
             for (dz in -half until half) {
                 for (dx in -half until half) {
                     val bx = cx + dx
@@ -540,7 +657,7 @@ class VoxelTerrainGenerator(
                         if (!world.inBounds(gx, y, bz)) continue
                         if (!world.isAir(gx, y, bz)) continue
                         val h = cellHash(gx, y, bz)
-                        if (d2 > 0.72f && ((h ushr 8) and 7) < 2) continue
+                        if (d2 > 0.55f && ((h ushr 8) and 7) < 3) continue
                         // Cluster the alternate leaf tone on a coarse 4³ grid
                         // so greedy meshing still merges large same-tone faces.
                         val ch = cellHash(gx shr 2, y shr 2, bz shr 2)

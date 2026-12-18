@@ -13,9 +13,9 @@ import kotlin.math.cos
 import kotlin.math.sin
 
 /**
- * Builds miniature voxel entities — villagers (blocky pawns built from small
- * cubes), animals (voxel silhouettes), campfire flames and particles — plus
- * the separate soft cloud-puff mesh.
+ * Builds miniature voxel entities — villagers (detailed multi-part figures),
+ * animals (species-specific voxel silhouettes), campfire flames and particles
+ * — plus the separate soft cloud-puff mesh.
  *
  * Entity geometry is rebuilt from interpolated sim snapshots into one reused
  * [VoxelMeshBuilder.BoxBatch] (no per-box / per-palette allocations). Supports
@@ -32,15 +32,26 @@ class VoxelEntityRenderer {
         floatArrayOf(0.40f, 0.62f, 0.44f)
     )
     private val villagerClothsDark = Array(villagerCloths.size) { i ->
-        val c = villagerCloths[i]
-        floatArrayOf(c[0] * 0.82f, c[1] * 0.82f, c[2] * 0.82f)
+        scaleColor(villagerCloths[i], 0.82f)
+    }
+    private val villagerBelts = Array(villagerCloths.size) { i ->
+        scaleColor(villagerCloths[i], 0.48f)
     }
 
     private val skinColor = floatArrayOf(0.92f, 0.76f, 0.60f)
     private val hairColor = floatArrayOf(0.30f, 0.22f, 0.16f)
     private val legColor = floatArrayOf(0.32f, 0.26f, 0.22f)
+    private val shoeColor = floatArrayOf(0.19f, 0.15f, 0.13f)
+    private val eyeColor = floatArrayOf(0.07f, 0.06f, 0.06f)
     private val emberColor = floatArrayOf(1f, 0.58f, 0.22f)
     private val flameCore = floatArrayOf(1f, 0.86f, 0.48f)
+    private val whiteColor = floatArrayOf(0.95f, 0.94f, 0.90f)
+    private val darkColor = floatArrayOf(0.17f, 0.16f, 0.15f)
+    private val pinkColor = floatArrayOf(0.94f, 0.68f, 0.68f)
+    private val hornColor = floatArrayOf(0.84f, 0.78f, 0.64f)
+    private val beakColor = floatArrayOf(0.95f, 0.66f, 0.22f)
+    private val combColor = floatArrayOf(0.82f, 0.22f, 0.18f)
+    private val greyColor = floatArrayOf(0.55f, 0.55f, 0.57f)
 
     // Precomputed animal palettes + proportions per AnimalKind ordinal:
     // DEER, SHEEP, WOLF, FOX, RABBIT, CAMEL, CHICKEN, COW, PIG.
@@ -55,6 +66,7 @@ class VoxelEntityRenderer {
         floatArrayOf(0.93f, 0.91f, 0.87f), // COW
         floatArrayOf(0.93f, 0.66f, 0.67f)  // PIG
     )
+    private val animalBodyDark = Array(animalBody.size) { i -> scaleColor(animalBody[i], 0.74f) }
     private val animalLeg = arrayOf(
         floatArrayOf(0.50f, 0.38f, 0.28f),
         floatArrayOf(0.45f, 0.40f, 0.36f),
@@ -77,14 +89,42 @@ class VoxelEntityRenderer {
         floatArrayOf(0.34f, 0.31f, 0.30f), // COW head
         floatArrayOf(0.96f, 0.72f, 0.72f)  // PIG snout
     )
-    private val animalLengthCols = intArrayOf(3, 3, 3, 2, 2, 4, 2, 4, 3)
-    private val animalBodyRows = intArrayOf(2, 2, 2, 1, 1, 2, 1, 2, 2)
-    private val animalLegRows = intArrayOf(2, 1, 1, 1, 1, 3, 1, 2, 1)
-    private val animalScale = floatArrayOf(1f, 1f, 1f, 1f, 1f, 1f, 0.62f, 1.12f, 0.9f)
+
+    // Fine-unit proportions (multiplied by FINE_UNIT * species scale * growth).
+    private val anBodyLen = floatArrayOf(3.6f, 3.4f, 3.8f, 2.8f, 2.0f, 4.8f, 1.8f, 4.8f, 3.5f)
+    private val anBodyH = floatArrayOf(1.7f, 2.0f, 1.6f, 1.3f, 1.2f, 1.8f, 1.4f, 2.1f, 1.8f)
+    private val anBodyW = floatArrayOf(1.3f, 1.6f, 1.4f, 1.2f, 1.2f, 1.5f, 1.4f, 1.7f, 1.6f)
+    private val anLegH = floatArrayOf(2.2f, 1.2f, 1.8f, 1.2f, 0.8f, 3.0f, 1.0f, 1.8f, 1.0f)
+    private val anNeck = floatArrayOf(1.2f, 0.45f, 0.65f, 0.45f, 0.25f, 1.8f, 0.55f, 0.65f, 0.45f)
+    private val animalScale = floatArrayOf(1.15f, 1.05f, 1.05f, 0.95f, 0.85f, 1.10f, 1.15f, 1.20f, 1.00f)
 
     // Reused box batches — avoid a ~250 KB FloatArray allocation per rebuild.
     private val entityBatch = VoxelMeshBuilder.BoxBatch(256)
     private val cloudBatch = VoxelMeshBuilder.BoxBatch(64)
+    // Reused animal part emitter (single GL thread) — no per-animal lambdas.
+    private val partCtx = AnimalPartCtx()
+
+    private class AnimalPartCtx {
+        lateinit var batch: VoxelMeshBuilder.BoxBatch
+        var ax = 0f; var ay = 0f; var az = 0f
+        var fx = 0f; var fz = 0f; var rx = 0f; var rz = 0f
+        var u = 1f
+
+        fun put(
+            ox: Float, oy: Float, oz: Float,
+            sx: Float, sy: Float, sz: Float,
+            color: FloatArray
+        ) {
+            val lx = ox * u
+            val lz = oz * u
+            batch.addBox(
+                ax + rx * lx + fx * lz,
+                ay + oy * u,
+                az + rz * lx + fz * lz,
+                sx * u, sy * u, sz * u, color
+            )
+        }
+    }
 
     /**
      * Assemble the opaque entity batch: villagers + animals + campfire
@@ -154,63 +194,112 @@ class VoxelEntityRenderer {
         return batch.toMesh()
     }
 
-    /** Voxel-built pawn: 2 cubes wide × 5 cubes tall (coarse drops arms/hair). */
+    /**
+     * Detailed villager: multi-part mini-voxel figure oriented by yaw, with
+     * articulated legs/arms, layered tunic/belt, face and hair. Coarse LOD
+     * keeps a simple pawn silhouette without face/hands/hair detail.
+     */
     private fun addVillager(batch: VoxelMeshBuilder.BoxBatch, v: VillagerSnapshot, coarse: Boolean) {
         val clothIdx = v.id % villagerCloths.size
         val cloth = villagerCloths[clothIdx]
         val clothDark = villagerClothsDark[clothIdx]
-        val bob = if (v.moving) sin(v.bobPhase) * 0.42f else 0f
-        val swing = if (v.moving) sin(v.bobPhase) * 0.84f else 0f
+        val belt = villagerBelts[clothIdx]
+        val bob = if (v.moving) sin(v.bobPhase) * 0.22f else 0f
+        val swing = if (v.moving) sin(v.bobPhase) * 0.34f else 0f
         val baseY = v.y + bob
 
-        val leftX = v.x - VOX_HALF
-        val rightX = v.x + VOX_HALF
-        val row0 = baseY + 0.5f * VOX
-        val row1 = baseY + 1.5f * VOX
-        val row2 = baseY + 2.5f * VOX
-        val row3 = baseY + 3.5f * VOX
-        val row4 = baseY + 4.5f * VOX
+        val yawRad = v.yaw * PI.toFloat() / 180f
+        val fx = sin(yawRad)
+        val fz = cos(yawRad)
+        val rx = fz
+        val rz = -fx
 
-        // Legs (row 0)
-        batch.addBox(leftX, row0, v.z + swing, 2.4f, VOX, 2.4f, legColor)
-        batch.addBox(rightX, row0, v.z - swing, 2.4f, VOX, 2.4f, legColor)
-
-        // Tunic body (rows 1–2)
-        batch.addBox(leftX, row1, v.z, VOX, VOX, 2.64f, cloth)
-        batch.addBox(rightX, row1, v.z, VOX, VOX, 2.64f, cloth)
-        batch.addBox(leftX, row2, v.z, VOX, VOX, 2.64f, cloth)
-        batch.addBox(rightX, row2, v.z, VOX, VOX, 2.64f, cloth)
-
-        if (!coarse) {
-            // Arms outside the body
-            val armX = VOX * 1.5f
-            batch.addBox(v.x - armX, row2 + swing * 0.4f, v.z, 2.28f, VOX, 2.28f, clothDark)
-            batch.addBox(v.x + armX, row2 - swing * 0.4f, v.z, 2.28f, VOX, 2.28f, clothDark)
+        fun put(
+            ox: Float, oy: Float, oz: Float,
+            sx: Float, sy: Float, sz: Float,
+            color: FloatArray
+        ) {
+            batch.addBox(
+                v.x + rx * ox + fx * oz,
+                baseY + oy,
+                v.z + rz * ox + fz * oz,
+                sx, sy, sz, color
+            )
         }
 
-        // Head (row 3)
-        batch.addBox(leftX, row3, v.z, VOX, VOX, 2.76f, skinColor)
-        batch.addBox(rightX, row3, v.z, VOX, VOX, 2.76f, skinColor)
-
-        if (!coarse) {
-            // Hair cap (row 4)
-            batch.addBox(leftX, row4, v.z, 3.12f, VOX, 3.0f, hairColor)
-            batch.addBox(rightX, row4, v.z, 3.12f, VOX, 3.0f, hairColor)
+        if (coarse) {
+            // Simplified pawn: legs, tunic, arms, head, hair.
+            put(-0.42f, 0.95f, swing, 0.66f, 1.9f, 0.72f, legColor)
+            put(0.42f, 0.95f, -swing, 0.66f, 1.9f, 0.72f, legColor)
+            put(0f, 3.25f, 0f, 1.75f, 2.5f, 1.05f, cloth)
+            put(-1.06f, 3.45f, -swing * 0.6f, 0.55f, 1.7f, 0.62f, clothDark)
+            put(1.06f, 3.45f, swing * 0.6f, 0.55f, 1.7f, 0.62f, clothDark)
+            put(0f, 5.35f, 0.02f, 1.35f, 1.35f, 1.35f, skinColor)
+            put(0f, 6.25f, -0.02f, 1.45f, 0.55f, 1.5f, hairColor)
+            return
         }
+
+        // --- Legs: hip/thigh, shin, shoe (alternating forward swing) -----
+        val legZ = swing
+        val legZOpp = -swing
+        for (side in 0..1) {
+            val sxSign = if (side == 0) -1f else 1f
+            val zSwing = if (side == 0) legZ else legZOpp
+            val lx = sxSign * 0.44f
+            // thigh
+            put(lx, 1.55f, zSwing * 0.5f, 0.68f, 1.05f, 0.76f, legColor)
+            // shin
+            put(lx, 0.66f, zSwing, 0.58f, 0.82f, 0.66f, legColor)
+            // shoe (toe forward)
+            put(lx, 0.18f, zSwing + 0.12f, 0.66f, 0.36f, 0.96f, shoeColor)
+        }
+
+        // --- Torso: tunic hem, belt, chest, shoulders/collar -------------
+        put(0f, 2.35f, 0f, 1.82f, 0.62f, 1.04f, clothDark)       // hem
+        put(0f, 2.86f, 0f, 1.72f, 0.34f, 0.98f, belt)            // belt
+        put(0f, 3.62f, 0f, 1.80f, 1.18f, 1.02f, cloth)           // chest
+        put(0f, 4.34f, 0f, 1.98f, 0.38f, 1.10f, clothDark)       // shoulders
+        put(0f, 4.70f, 0f, 0.72f, 0.42f, 0.72f, skinColor)       // neck
+
+        // --- Arms: shoulder, upper arm, forearm, hand --------------------
+        for (side in 0..1) {
+            val sxSign = if (side == 0) -1f else 1f
+            val armSwing = if (side == 0) -swing * 0.75f else swing * 0.75f
+            val ax = sxSign * 1.13f
+            put(ax, 4.18f, armSwing * 0.35f, 0.58f, 0.72f, 0.66f, cloth)
+            put(ax, 3.56f, armSwing * 0.75f, 0.52f, 0.78f, 0.58f, clothDark)
+            put(ax, 2.98f, armSwing, 0.46f, 0.48f, 0.48f, skinColor)
+        }
+
+        // --- Head: skull, face, nose, eyes, ears, hair -------------------
+        put(0f, 5.42f, 0f, 1.34f, 1.32f, 1.32f, skinColor)        // skull
+        put(-0.70f, 5.34f, 0f, 0.16f, 0.42f, 0.34f, skinColor)    // ear L
+        put(0.70f, 5.34f, 0f, 0.16f, 0.42f, 0.34f, skinColor)     // ear R
+        put(0f, 5.44f, 0.72f, 0.28f, 0.30f, 0.24f, skinColor)     // nose
+        put(-0.30f, 5.72f, 0.67f, 0.20f, 0.20f, 0.10f, eyeColor)  // eye L
+        put(0.30f, 5.72f, 0.67f, 0.20f, 0.20f, 0.10f, eyeColor)   // eye R
+        put(0f, 5.24f, 0.67f, 0.52f, 0.12f, 0.10f, hairColor)     // brow/mouth shade
+        put(0f, 6.26f, -0.02f, 1.46f, 0.56f, 1.50f, hairColor)    // hair cap
+        put(0f, 5.98f, 0.68f, 1.30f, 0.34f, 0.16f, hairColor)     // fringe
+        put(-0.72f, 5.82f, -0.05f, 0.16f, 0.62f, 1.18f, hairColor) // side hair L
+        put(0.72f, 5.82f, -0.05f, 0.16f, 0.62f, 1.18f, hairColor)  // side hair R
+        put(0f, 5.62f, -0.68f, 1.30f, 1.05f, 0.16f, hairColor)    // back hair
     }
 
-    /** Voxel quadruped built from 0.5-unit cubes along the yaw direction. */
+    /**
+     * Species-specific voxel animal built from layered fine boxes with yaw
+     * orientation, leg animation and growth scaling. Coarse LOD draws a
+     * simplified body/head/leg silhouette in the species palette.
+     */
     private fun addAnimal(batch: VoxelMeshBuilder.BoxBatch, a: AnimalSnapshot, coarse: Boolean) {
-        val hop = if (a.moving) abs(sin(a.hopPhase)) * 0.6f else 0f
+        val hop = if (a.moving) abs(sin(a.hopPhase)) * 0.34f else 0f
         val baseY = a.y + hop
 
         val k = a.kind.ordinal
         val body = animalBody[k]
+        val bodyDark = animalBodyDark[k]
         val leg = animalLeg[k]
         val head = animalHead[k]
-        val lengthCols = animalLengthCols[k]
-        val bodyRows = animalBodyRows[k]
-        val legRows = animalLegRows[k]
 
         val yawRad = a.yaw * PI.toFloat() / 180f
         val fx = sin(yawRad)
@@ -218,62 +307,274 @@ class VoxelEntityRenderer {
         val rx = fz
         val rz = -fx
 
-        // Juveniles scale down uniformly around their feet as they grow.
         val g = if (a.kind.isFarm) a.growth.coerceIn(0.45f, 1f) else 1f
-        val sc = animalScale[k] * g
+        val u = FINE_UNIT * animalScale[k] * g
+        val ctx = partCtx
+        ctx.batch = batch
+        ctx.ax = a.x; ctx.ay = baseY; ctx.az = a.z
+        ctx.fx = fx; ctx.fz = fz; ctx.rx = rx; ctx.rz = rz
+        ctx.u = u
+        fun put(
+            ox: Float, oy: Float, oz: Float,
+            sx: Float, sy: Float, sz: Float,
+            color: FloatArray
+        ) = ctx.put(ox, oy, oz, sx, sy, sz, color)
 
-        val widthCols = 2
-        val halfW = (widthCols - 1) * 0.5f * VOX
-        val bodyBaseY = legRows * VOX
-        fun put(ox: Float, oy: Float, oz: Float, sx: Float, sy: Float, sz: Float, color: FloatArray) {
-            val lox = ox * sc
-            val loz = oz * sc
-            batch.addBox(
-                a.x + rx * lox + fx * loz,
-                baseY + oy * sc,
-                a.z + rz * lox + fz * loz,
-                sx * sc, sy * sc, sz * sc, color
-            )
+        if (coarse) {
+            addAnimalCoarse(ctx, k, body, leg, head)
+            return
         }
 
-        // Legs (four corners, one cube column per leg row)
-        if (!coarse) {
-            val legZ = (lengthCols - 1) * 0.5f * VOX
-            for (sxi in 0..1) {
-                val sx = if (sxi == 0) -1f else 1f
-                for (szi in 0..1) {
-                    val sz = if (szi == 0) -1f else 1f
-                    val ox = sx * halfW
-                    val oz = sz * legZ
-                    for (j in 0 until legRows) {
-                        val oy = (j + 0.5f) * VOX
-                        put(ox, oy, oz, 2.4f, VOX, 2.4f, leg)
-                    }
-                }
+        if (a.kind == AnimalKind.CHICKEN) {
+            addChicken(ctx, body, bodyDark, leg, head, a)
+            return
+        }
+
+        val len = anBodyLen[k]
+        val bh = anBodyH[k]
+        val bw = anBodyW[k]
+        val legH = anLegH[k]
+        val neckLen = anNeck[k]
+        val bodyBase = legH
+        val bodyMidY = bodyBase + bh * 0.5f
+        val bodyTopY = bodyBase + bh
+        val frontZ = len * 0.5f
+        val backZ = -len * 0.5f
+        val legX = (bw * 0.5f) - 0.32f
+        val legZ = frontZ - 0.62f
+        val stride = if (a.moving) sin(a.hopPhase) * 0.42f else 0f
+
+        // --- Legs: upper, lower, hoof/foot (diagonal stride) ------------
+        for (li in 0..3) {
+            val sxi = if (li and 1 == 0) -1f else 1f
+            val szi = if (li < 2) -1f else 1f
+            val phase = ((li and 1) xor (li ushr 1)) * 2 - 1 // -1 / +1
+            val zOff = stride * phase * 0.5f
+            val lx = sxi * legX
+            val lz = szi * legZ
+            val upperH = legH * 0.56f
+            val lowerH = legH * 0.48f
+            put(lx, upperH * 0.5f + lowerH, lz + zOff * 0.5f, 0.62f, upperH, 0.70f, leg)
+            put(lx, lowerH * 0.5f, lz + zOff, 0.50f, lowerH, 0.56f, leg)
+            // hoof/foot accent
+            put(lx, 0.18f, lz + zOff + 0.08f, 0.56f, 0.34f, 0.70f, bodyDark)
+        }
+
+        // --- Body: main barrel + chest/rump shaping ----------------------
+        put(0f, bodyMidY, 0f, bw, bh, len, body)
+        put(0f, bodyBase - 0.07f, 0f, bw * 0.88f, 0.34f, len * 0.92f, bodyDark)
+        if (k == AnimalKind.SHEEP.ordinal) {
+            // Fluffy wool layers.
+            put(0f, bodyBase + bh * 0.82f, 0f, bw * 1.12f, bh * 0.42f, len * 1.04f, whiteColor)
+            put(0f, bodyBase + bh * 0.35f, 0.02f, bw * 1.06f, bh * 0.30f, len * 0.96f, body)
+        }
+        if (k == AnimalKind.COW.ordinal) {
+            // Dark spots on flanks/back.
+            put(bw * 0.48f, bodyMidY + 0.2f, 0.55f, 0.22f, bh * 0.55f, 1.25f, darkColor)
+            put(-bw * 0.48f, bodyMidY - 0.1f, -0.75f, 0.22f, bh * 0.60f, 1.45f, darkColor)
+            put(0.35f, bodyTopY - 0.1f, -0.55f, 1.0f, 0.24f, 1.2f, darkColor)
+            put(0f, bodyBase - 0.25f, -len * 0.22f, 0.62f, 0.52f, 0.86f, pinkColor) // udder
+        }
+        if (k == AnimalKind.WOLF.ordinal) {
+            put(0f, bodyTopY - 0.05f, -0.2f, bw * 0.62f, 0.26f, len * 0.78f, greyColor)
+        }
+        if (k == AnimalKind.CAMEL.ordinal) {
+            put(0f, bodyTopY + 0.55f, 0.15f, bw * 0.82f, 1.25f, len * 0.42f, body) // hump
+            put(0f, bodyTopY + 0.15f, -len * 0.32f, bw * 0.72f, 0.5f, len * 0.28f, bodyDark)
+        }
+        if (k == AnimalKind.FOX.ordinal) {
+            put(0f, bodyBase + 0.02f, 0.1f, bw * 0.86f, 0.30f, len * 0.80f, whiteColor)
+        }
+        if (k == AnimalKind.RABBIT.ordinal) {
+            put(0f, bodyBase + bh * 0.18f, -len * 0.36f, bw * 1.06f, bh * 0.58f, len * 0.46f, bodyDark) // haunch
+        }
+
+        // --- Neck + head ------------------------------------------------
+        val neckZ = frontZ - 0.25f
+        var headY = bodyTopY + neckLen * 0.62f
+        var headZ = frontZ + neckLen * 0.42f
+        if (neckLen > 0.9f) {
+            // Long-necked species (deer/camel): sloped neck stack.
+            val steps = 3
+            for (i in 0 until steps) {
+                val t = i / (steps - 1f).coerceAtLeast(1f)
+                put(
+                    0f,
+                    bodyTopY - 0.1f + neckLen * 0.52f * t,
+                    neckZ - 0.1f + (0.35f + neckLen * 0.35f) * t,
+                    bw * 0.52f, neckLen * 0.42f, 0.72f, body
+                )
             }
+            headY = bodyTopY + neckLen * 0.78f
+            headZ = neckZ + neckLen * 0.58f
+        } else if (neckLen > 0.15f) {
+            put(0f, bodyTopY + neckLen * 0.42f, neckZ, bw * 0.56f, neckLen * 0.95f, 0.78f, body)
         }
+        val headW = if (k == AnimalKind.COW.ordinal) 1.35f else 1.18f
+        val headH = if (k == AnimalKind.COW.ordinal) 1.25f else 1.12f
+        val headL = if (k == AnimalKind.COW.ordinal) 1.55f else 1.32f
+        put(0f, headY, headZ, headW, headH, headL, head)
+        // Snout/muzzle forward
+        val muzzleW = when (k) {
+            AnimalKind.PIG.ordinal -> 0.92f
+            AnimalKind.COW.ordinal -> 1.08f
+            AnimalKind.RABBIT.ordinal -> 0.62f
+            else -> 0.78f
+        }
+        val muzzleColor = when (k) {
+            AnimalKind.PIG.ordinal -> pinkColor
+            AnimalKind.COW.ordinal -> pinkColor
+            AnimalKind.FOX.ordinal -> whiteColor
+            AnimalKind.WOLF.ordinal -> greyColor
+            else -> bodyDark
+        }
+        put(0f, headY - headH * 0.14f, headZ + headL * 0.55f, muzzleW, headH * 0.52f, 0.62f, muzzleColor)
+        // Eyes
+        val eyeY = headY + headH * 0.20f
+        val eyeZ = headZ + headL * 0.42f
+        put(-headW * 0.42f, eyeY, eyeZ, 0.18f, 0.18f, 0.14f, eyeColor)
+        put(headW * 0.42f, eyeY, eyeZ, 0.18f, 0.18f, 0.14f, eyeColor)
 
-        // Body block
-        for (kk in 0 until lengthCols) {
-            val oz = (kk - (lengthCols - 1) * 0.5f) * VOX
-            for (i in 0 until widthCols) {
-                val ox = (i - (widthCols - 1) * 0.5f) * VOX
-                for (j in 0 until bodyRows) {
-                    val oy = bodyBaseY + (j + 0.5f) * VOX
-                    put(ox, oy, oz, VOX, VOX, VOX, body)
-                }
+        // --- Species head gear + tail -----------------------------------
+        when (a.kind) {
+            AnimalKind.SHEEP -> {
+                put(-headW * 0.62f, headY + 0.22f, headZ - 0.1f, 0.52f, 0.26f, 0.42f, head)
+                put(headW * 0.62f, headY + 0.22f, headZ - 0.1f, 0.52f, 0.26f, 0.42f, head)
+                put(0f, bodyTopY + 0.08f, backZ - 0.25f, 0.72f, 0.72f, 0.72f, whiteColor)
             }
+            AnimalKind.COW -> {
+                put(-headW * 0.42f, headY + headH * 0.62f, headZ - 0.05f, 0.26f, 0.62f, 0.26f, hornColor)
+                put(headW * 0.42f, headY + headH * 0.62f, headZ - 0.05f, 0.26f, 0.62f, 0.26f, hornColor)
+                put(-headW * 0.72f, headY + 0.1f, headZ - 0.1f, 0.46f, 0.24f, 0.48f, head)
+                put(headW * 0.72f, headY + 0.1f, headZ - 0.1f, 0.46f, 0.24f, 0.48f, head)
+                put(0f, bodyMidY + 0.25f, backZ - 0.55f, 0.28f, 0.30f, 1.15f, leg)
+                put(0f, bodyMidY - 0.25f, backZ - 1.25f, 0.42f, 0.52f, 0.42f, darkColor) // tuft
+            }
+            AnimalKind.PIG -> {
+                // Snout disc + ears + curly tail.
+                put(0f, headY - headH * 0.10f, headZ + headL * 0.55f + 0.36f, 0.72f, 0.54f, 0.22f, bodyDark)
+                put(-headW * 0.5f, headY + headH * 0.55f, headZ, 0.44f, 0.38f, 0.24f, head)
+                put(headW * 0.5f, headY + headH * 0.55f, headZ, 0.44f, 0.38f, 0.24f, head)
+                put(0f, bodyMidY + 0.2f, backZ - 0.35f, 0.28f, 0.28f, 0.62f, leg)
+                put(0.18f, bodyMidY + 0.42f, backZ - 0.7f, 0.24f, 0.24f, 0.34f, leg)
+            }
+            AnimalKind.DEER -> {
+                // Antlers branching upward.
+                put(-headW * 0.34f, headY + headH * 0.68f, headZ - 0.05f, 0.20f, 0.82f, 0.20f, hornColor)
+                put(headW * 0.34f, headY + headH * 0.68f, headZ - 0.05f, 0.20f, 0.82f, 0.20f, hornColor)
+                put(-headW * 0.34f - 0.30f, headY + headH * 0.98f, headZ - 0.05f, 0.44f, 0.18f, 0.18f, hornColor)
+                put(headW * 0.34f + 0.30f, headY + headH * 0.98f, headZ - 0.05f, 0.44f, 0.18f, 0.18f, hornColor)
+                put(-headW * 0.7f, headY + 0.22f, headZ - 0.15f, 0.46f, 0.24f, 0.4f, head)
+                put(headW * 0.7f, headY + 0.22f, headZ - 0.15f, 0.46f, 0.24f, 0.4f, head)
+                put(0f, bodyMidY + 0.35f, backZ - 0.2f, 0.36f, 0.44f, 0.52f, whiteColor)
+            }
+            AnimalKind.WOLF -> {
+                put(-headW * 0.36f, headY + headH * 0.62f, headZ - 0.08f, 0.34f, 0.52f, 0.22f, bodyDark)
+                put(headW * 0.36f, headY + headH * 0.62f, headZ - 0.08f, 0.34f, 0.52f, 0.22f, bodyDark)
+                put(0f, bodyMidY + 0.15f, backZ - 0.45f, 0.42f, 0.44f, 0.95f, bodyDark)
+                put(0f, bodyMidY - 0.15f, backZ - 0.95f, 0.34f, 0.34f, 0.55f, greyColor)
+            }
+            AnimalKind.FOX -> {
+                put(-headW * 0.36f, headY + headH * 0.62f, headZ - 0.08f, 0.30f, 0.50f, 0.20f, bodyDark)
+                put(headW * 0.36f, headY + headH * 0.62f, headZ - 0.08f, 0.30f, 0.50f, 0.20f, bodyDark)
+                put(0f, bodyMidY + 0.22f, backZ - 0.45f, 0.46f, 0.48f, 0.95f, bodyDark)
+                put(0f, bodyMidY + 0.28f, backZ - 1.05f, 0.34f, 0.34f, 0.42f, whiteColor)
+            }
+            AnimalKind.RABBIT -> {
+                // Tall ears + cotton tail.
+                put(-0.26f, headY + headH * 0.85f, headZ - 0.05f, 0.24f, 0.95f, 0.22f, body)
+                put(0.26f, headY + headH * 0.85f, headZ - 0.05f, 0.24f, 0.95f, 0.22f, body)
+                put(-0.26f, headY + headH * 0.95f, headZ + 0.02f, 0.12f, 0.60f, 0.14f, pinkColor)
+                put(0.26f, headY + headH * 0.95f, headZ + 0.02f, 0.12f, 0.60f, 0.14f, pinkColor)
+                put(0f, bodyMidY + 0.18f, backZ - 0.30f, 0.52f, 0.52f, 0.52f, whiteColor)
+            }
+            AnimalKind.CAMEL -> {
+                put(-headW * 0.68f, headY + 0.22f, headZ - 0.12f, 0.42f, 0.22f, 0.40f, head)
+                put(headW * 0.68f, headY + 0.22f, headZ - 0.12f, 0.42f, 0.22f, 0.40f, head)
+                put(0f, bodyMidY + 0.15f, backZ - 0.4f, 0.26f, 0.28f, 0.95f, leg)
+                put(0f, bodyMidY - 0.15f, backZ - 0.95f, 0.40f, 0.46f, 0.40f, bodyDark)
+            }
+            else -> {}
         }
+    }
 
-        // Head
-        val ozHead = (lengthCols * 0.25f + 0.25f) * 6f
-        val headY = bodyBaseY + bodyRows * VOX - 1.5f
-        put(0f, headY, ozHead, VOX, VOX, VOX, head)
-
-        if (!coarse) {
-            // Tail nub
-            put(0f, headY - 0.6f, -ozHead, 2.1f, 2.1f, 2.4f, leg)
+    /** Simplified distant-LOD silhouette shared by all animal species. */
+    private fun addAnimalCoarse(
+        ctx: AnimalPartCtx,
+        k: Int,
+        body: FloatArray,
+        leg: FloatArray,
+        head: FloatArray
+    ) {
+        fun put(
+            ox: Float, oy: Float, oz: Float,
+            sx: Float, sy: Float, sz: Float,
+            color: FloatArray
+        ) = ctx.put(ox, oy, oz, sx, sy, sz, color)
+        val len = anBodyLen[k]
+        val bh = anBodyH[k]
+        val bw = anBodyW[k]
+        val legH = anLegH[k]
+        val bodyBase = legH
+        val bodyMidY = bodyBase + bh * 0.5f
+        val frontZ = len * 0.5f
+        val legX = (bw * 0.5f) - 0.30f
+        val legZ = frontZ - 0.65f
+        // Four simple legs.
+        for (li in 0..3) {
+            val sxi = if (li and 1 == 0) -1f else 1f
+            val szi = if (li < 2) -1f else 1f
+            put(sxi * legX, legH * 0.5f, szi * legZ, 0.72f, legH, 0.76f, leg)
         }
+        put(0f, bodyMidY, 0f, bw, bh, len, body)
+        val headY = bodyBase + bh + anNeck[k] * 0.55f
+        val headZ = frontZ + anNeck[k] * 0.35f + 0.30f
+        put(0f, headY, headZ, 1.25f, 1.15f, 1.35f, head)
+    }
+
+    /** Chicken: plump body, wings, fan tail, beak, comb, wattle, thin legs. */
+    private fun addChicken(
+        ctx: AnimalPartCtx,
+        body: FloatArray,
+        bodyDark: FloatArray,
+        leg: FloatArray,
+        head: FloatArray,
+        a: AnimalSnapshot
+    ) {
+        fun put(
+            ox: Float, oy: Float, oz: Float,
+            sx: Float, sy: Float, sz: Float,
+            color: FloatArray
+        ) = ctx.put(ox, oy, oz, sx, sy, sz, color)
+        val stride = if (a.moving) sin(a.hopPhase) * 0.34f else 0f
+        // Two thin legs with feet.
+        for (si in 0..1) {
+            val sx = if (si == 0) -0.34f else 0.34f
+            val z = if (si == 0) stride else -stride
+            put(sx, 0.42f, z, 0.20f, 0.84f, 0.20f, leg)
+            put(sx, 0.10f, z + 0.10f, 0.34f, 0.16f, 0.62f, leg)
+        }
+        // Plump layered body.
+        put(0f, 1.15f, -0.05f, 1.35f, 1.25f, 1.65f, body)
+        put(0f, 0.95f, 0.10f, 1.10f, 0.85f, 1.25f, bodyDark)
+        put(0f, 1.55f, -0.25f, 1.05f, 0.52f, 0.95f, body)
+        // Wings on both sides.
+        put(-0.78f, 1.18f, -0.05f, 0.20f, 0.82f, 1.15f, bodyDark)
+        put(0.78f, 1.18f, -0.05f, 0.20f, 0.82f, 1.15f, bodyDark)
+        // Fan tail (three stepped feathers).
+        put(0f, 1.55f, -1.15f, 0.72f, 0.28f, 0.86f, bodyDark)
+        put(-0.28f, 1.72f, -1.35f, 0.34f, 0.24f, 0.72f, body)
+        put(0.28f, 1.72f, -1.35f, 0.34f, 0.24f, 0.72f, body)
+        // Neck + head.
+        put(0f, 2.05f, 0.55f, 0.62f, 0.62f, 0.62f, body)
+        put(0f, 2.45f, 0.62f, 0.88f, 0.82f, 0.88f, head)
+        // Beak + wattle + comb.
+        put(0f, 2.40f, 1.15f, 0.34f, 0.26f, 0.38f, beakColor)
+        put(0f, 2.20f, 1.02f, 0.22f, 0.34f, 0.20f, combColor)
+        put(0f, 2.94f, 0.60f, 0.24f, 0.34f, 0.56f, combColor)
+        // Eyes.
+        put(-0.34f, 2.56f, 0.98f, 0.14f, 0.16f, 0.10f, eyeColor)
+        put(0.34f, 2.56f, 0.98f, 0.14f, 0.16f, 0.10f, eyeColor)
     }
 
     /** Small flame body sitting on top of a campfire block. */
@@ -364,8 +665,10 @@ class VoxelEntityRenderer {
     }
 
     companion object {
-        /** Entity voxel size in world units (half of a terrain block). */
-        private const val VOX = 3.0f
-        private const val VOX_HALF = VOX * 0.5f
+        /** Fine entity voxel unit in world units. */
+        private const val FINE_UNIT = 0.82f
+
+        private fun scaleColor(c: FloatArray, f: Float): FloatArray =
+            floatArrayOf(c[0] * f, c[1] * f, c[2] * f)
     }
 }

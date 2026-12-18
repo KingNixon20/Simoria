@@ -4,5 +4,5 @@
     <color name="cyan_biolum">#4CE8E0</color>
     <color name="amber_warm">#F5B971</color>
     <color name="white_soft">#F0F4F8</color>
-    <color name="ic_launcher_background">#8C9094</color>
+    <color name="ic_launcher_background">#000000</color>
 </resources>

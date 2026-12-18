@@ -38,12 +38,14 @@ import com.simoria.save.WorldStore
 import com.simoria.simulation.CreateElement
 import com.simoria.simulation.EcosystemSimulation
 import com.simoria.simulation.PerfPreset
+import com.simoria.simulation.SimSpeed
 import com.simoria.simulation.SimTypes.AnimalKind
 import com.simoria.simulation.TerrainTool
 import com.simoria.simulation.WaterQuality
 import com.simoria.ui.HudOverlay
 import com.simoria.ui.HudState
 import com.simoria.ui.ModeSelectScreen
+import com.simoria.ui.ScaledUi
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -88,7 +90,7 @@ class MainActivity : ComponentActivity() {
     private var isPlaced by mutableStateOf(false)
     private var statusHint by mutableStateOf("Tap a surface to place the island")
     private var statusHintLockedUntil = 0L
-    private var speedIndex by mutableIntStateOf(SPEED_1X)
+    private var speedMode by mutableStateOf(SimSpeed.X1)
     private var createMode by mutableStateOf(false)
     private var selectedElement by mutableStateOf(CreateElement.SAND)
     private var selectedAnimalKind by mutableStateOf(AnimalKind.CHICKEN)
@@ -139,14 +141,16 @@ class MainActivity : ComponentActivity() {
             )
             setContent {
                 MaterialTheme(colorScheme = darkColorScheme()) {
-                    ModeSelectScreen(
-                        onPickAr = { enterMode(arMode = true) },
-                        onPickFree = { enterMode(arMode = false) },
-                        saves = saves,
-                        loadedName = loadedWorldName,
-                        onRefreshSaves = { saves = worldStore.listSaves() },
-                        onLoadSave = { info -> loadSaveFromMenu(info) }
-                    )
+                    ScaledUi {
+                        ModeSelectScreen(
+                            onPickAr = { enterMode(arMode = true) },
+                            onPickFree = { enterMode(arMode = false) },
+                            saves = saves,
+                            loadedName = loadedWorldName,
+                            onRefreshSaves = { saves = worldStore.listSaves() },
+                            onLoadSave = { info -> loadSaveFromMenu(info) }
+                        )
+                    }
                 }
             }
         }
@@ -161,10 +165,11 @@ class MainActivity : ComponentActivity() {
             }
             if (ok) {
                 loadedWorldName = info.name
-                speedIndex = when {
-                    simulation.isPaused -> SPEED_PAUSE
-                    simulation.simSpeed >= 1.5f -> SPEED_2X
-                    else -> SPEED_1X
+                speedMode = when {
+                    simulation.isPaused -> SimSpeed.PAUSE
+                    simulation.simSpeed >= 4.5f -> SimSpeed.X5
+                    simulation.simSpeed >= 1.5f -> SimSpeed.X2
+                    else -> SimSpeed.X1
                 }
                 Log.i(TAG, "Loaded save '${info.name}' seed=${simulation.seed} ticks=${simulation.currentTick}")
             } else {
@@ -396,20 +401,38 @@ class MainActivity : ComponentActivity() {
                         HudOverlay(
                             isPlaced = isPlaced,
                             freeMode = freeMode,
-                            simSpeedLabel = when (speedIndex) {
-                                SPEED_PAUSE -> "PAUSE"
-                                SPEED_2X -> "2×"
-                                else -> "1×"
-                            },
-                            tickSpeedLabel = when (speedIndex) {
-                                SPEED_PAUSE -> "0/S"
-                                SPEED_2X -> "2X RATE"
+                            simSpeed = speedMode,
+                            tickSpeedLabel = when {
+                                speedMode.paused -> "0/S"
+                                speedMode.multiplier > 1f ->
+                                    "${speedMode.multiplier.toInt()}X RATE"
                                 else -> "${perfPreset.simTickHz.toInt()}/S"
                             },
                             waterQualityLabel = waterQuality.label,
                             perfPresetLabel = perfPreset.label,
                             hudState = hudState,
                             statusHint = statusHint,
+                            onSetSimSpeed = { mode ->
+                                applySpeedMode(mode)
+                                synth.playTone(
+                                    360f + mode.ordinal * 24f,
+                                    durationMs = 120,
+                                    gain = 0.06f,
+                                    partials = 2
+                                )
+                            },
+                            onSkipToDay = {
+                                glView?.queueEvent { simulation.skipToDay() }
+                                statusHint = "SKIPPED TO DAY"
+                                statusHintLockedUntil = SystemClock.elapsedRealtime() + 1_500L
+                                synth.playTone(523.25f, durationMs = 180, gain = 0.07f, partials = 2)
+                            },
+                            onSkipToNight = {
+                                glView?.queueEvent { simulation.skipToNight() }
+                                statusHint = "SKIPPED TO NIGHT"
+                                statusHintLockedUntil = SystemClock.elapsedRealtime() + 1_500L
+                                synth.playTone(196f, durationMs = 220, gain = 0.07f, partials = 2)
+                            },
                             onCyclePerfPreset = {
                                 val next = perfPreset.next()
                                 perfPreset = next
@@ -534,20 +557,7 @@ class MainActivity : ComponentActivity() {
                                 synth.playTone(293.66f, durationMs = 420, gain = 0.12f, partials = 3)
                             },
                             onCycleSpeed = {
-                                speedIndex = (speedIndex + 1) % 3
-                                when (speedIndex) {
-                                    SPEED_PAUSE -> {
-                                        simulation.isPaused = true
-                                    }
-                                    SPEED_2X -> {
-                                        simulation.isPaused = false
-                                        simulation.simSpeed = 2f
-                                    }
-                                    else -> {
-                                        simulation.isPaused = false
-                                        simulation.simSpeed = 1f
-                                    }
-                                }
+                                applySpeedMode(speedMode.next())
                                 synth.playTone(392.0f, durationMs = 180, gain = 0.08f, partials = 2)
                             },
                             onCycleWaterQuality = {
@@ -588,6 +598,20 @@ class MainActivity : ComponentActivity() {
         }
 
         Log.i(TAG, "enterMode: GLSurfaceView + HUD installed (freeMode=$freeMode)")
+    }
+
+    private fun applySpeedMode(mode: SimSpeed) {
+        speedMode = mode
+        simulation.isPaused = mode.paused
+        if (!mode.paused) simulation.simSpeed = mode.multiplier
+        if (mode.paused) {
+            statusHint = "PAUSED"
+        } else if (mode.multiplier > 1f) {
+            statusHint = "SPEED ${mode.label}"
+        } else {
+            statusHint = "SPEED 1×"
+        }
+        statusHintLockedUntil = SystemClock.elapsedRealtime() + 1_200L
     }
 
     private fun wireCallbacks() {
@@ -701,8 +725,5 @@ class MainActivity : ComponentActivity() {
 
     companion object {
         private const val TAG = "SimoriaAR"
-        private const val SPEED_PAUSE = 0
-        private const val SPEED_1X = 1
-        private const val SPEED_2X = 2
     }
 }

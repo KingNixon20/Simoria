@@ -34,7 +34,7 @@ class TreeAcornTest {
                 assertTrue("leaf should grow (style $style stage $stage)", leaf >= lastLeaf)
                 lastWood = wood; lastLeaf = leaf
             }
-            assertTrue("mature wood (style $style)", lastWood > 500)
+            assertTrue("mature wood (style $style)", lastWood > 300)
             assertTrue("mature leaves (style $style)", lastLeaf > 1500)
         }
     }

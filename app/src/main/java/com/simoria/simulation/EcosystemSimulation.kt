@@ -50,9 +50,11 @@ class EcosystemSimulation(
         private const val ACORN_GRAVITY = 78f
         private const val ACORN_REST_SECONDS = 12f
         /** Keep re-checking water for this long after its last move before settling. */
-        private const val WATER_SETTLE_GRACE_SECONDS = 30f
+        private const val WATER_SETTLE_GRACE_SECONDS = 45f
         /** Interval between full water re-checks while in the grace window. */
         private const val WATER_RECHECK_INTERVAL = 0.5f
+        /** How far a surface water cell looks downhill to hop across terraces. */
+        private const val WATER_SLOPE_LOOKAHEAD = 14
         /** Orthogonal neighbour offsets shared by water flow + wakeups. */
         private val WATER_DX = intArrayOf(1, -1, 0, 0)
         private val WATER_DZ = intArrayOf(0, 0, 1, -1)
@@ -383,13 +385,16 @@ class EcosystemSimulation(
                 val style = rng.nextInt(VoxelTerrainGenerator.TREE_STYLE_COUNT)
                 VoxelTerrainGenerator.placeSaplingStage(w, ix, iz, baseY, style, 0)
                 spreadGrass(w, ix, iz, 8f)
+                val headroom = w.sizeY - 1 - baseY - VoxelTerrainGenerator.TREE_HEADROOM
                 val node = ResourceNode(
                     id = nextResourceId++,
                     kind = ResourceKind.TREE,
                     x = ix.toFloat(),
                     y = baseY.toFloat(),
                     z = iz.toFloat(),
-                    amount = VoxelTerrainGenerator.treeTrunkHeight(style, 0).toFloat()
+                    amount = VoxelTerrainGenerator.treeTrunkHeight(
+                        style, 0, ix, iz, headroom
+                    ).toFloat()
                 )
                 resources += node
                 saplings += Sapling(ix, iz, baseY, style, node)
@@ -1046,8 +1051,9 @@ class EcosystemSimulation(
                 moveWater(w, x, y, z, x, y - 1, z)
                 continue
             }
-            // Spread sideways: over an edge it can fall off, or under
-            // pressure from water stacked above it.
+            // Spread sideways: over an edge it can fall off, under
+            // pressure from water stacked above it, or down a gentle
+            // staircase slope (see cascade rule below).
             val hasAbove = y + 1 < sy && w.getBlockId(x, y + 1, z) == BlockType.WATER.id
             val start = rng.nextInt(4)
             for (k in 0 until 4) {
@@ -1060,13 +1066,45 @@ class EcosystemSimulation(
                 // that cell's own upper water will fall into the gap. Without
                 // this, two columns with water above can ping-pong a hole
                 // sideways forever (never settling, endless mesh rebuilds).
-                if (hasAbove && y + 1 < sy &&
+                val neighborAboveWater = y + 1 < sy &&
                     w.getBlockId(nx, y + 1, nz) == BlockType.WATER.id
-                ) continue
+                if (hasAbove && neighborAboveWater) continue
                 val canFallOff = y > 0 && w.getBlockId(nx, y - 1, nz) == 0
-                if (!hasAbove && !canFallOff) continue
-                moveWater(w, x, y, z, nx, y, nz)
-                break
+                if (hasAbove || canFallOff) {
+                    moveWater(w, x, y, z, nx, y, nz)
+                    break
+                }
+                // Slope levelling: the neighbour column is exactly one
+                // block lower (supported water directly below the target
+                // cell). Allow the surface cell to hop across terraces when
+                // there is a column at least another block lower within a
+                // short look-ahead along the same direction. Without the
+                // look-ahead, bumps would ping-pong forever between equal
+                // terraces or never leave a closed basin; with it, mounds
+                // spread out and flatten instead of freezing in a cone.
+                if (y > 0 && !neighborAboveWater &&
+                    w.getBlockId(nx, y - 1, nz) == BlockType.WATER.id
+                ) {
+                    var lowerAhead = false
+                    var px = nx
+                    var pz = nz
+                    for (step in 2..WATER_SLOPE_LOOKAHEAD) {
+                        px += WATER_DX[d]
+                        pz += WATER_DZ[d]
+                        if (px < 1 || px >= sx - 1 || pz < 1 || pz >= sz - 1) break
+                        // Anything solid/water at this level blocks the path.
+                        if (w.getBlockId(px, y, pz) != 0) break
+                        // Column top at least two blocks below this cell.
+                        if (w.getBlockId(px, y - 1, pz) == 0) {
+                            lowerAhead = true
+                            break
+                        }
+                    }
+                    if (lowerAhead) {
+                        moveWater(w, x, y, z, nx, y, nz)
+                        break
+                    }
+                }
             }
         }
     }
@@ -1369,15 +1407,18 @@ class EcosystemSimulation(
                 val canopyR = VoxelTerrainGenerator.treeCanopyRadius(sp.style, sp.stage)
                 spreadGrass(w, sp.x, sp.z, canopyR * 1.15f)
                 val canopy = canopyR.toInt() + 4
-                val topY = sp.baseY + VoxelTerrainGenerator.treeTrunkHeight(sp.style, sp.stage)
+                val headroom = w.sizeY - 1 - sp.baseY - VoxelTerrainGenerator.TREE_HEADROOM
+                val trunkH = VoxelTerrainGenerator.treeTrunkHeight(
+                    sp.style, sp.stage, sp.x, sp.z, headroom
+                )
+                val topY = sp.baseY + trunkH
                 notifyRegion(
                     sp.x - canopy, sp.z - canopy,
                     sp.x + canopy, sp.z + canopy,
                     topY, BlockType.LEAVES_OAK
                 )
                 if (sp.node.alive) {
-                    sp.node.amount =
-                        VoxelTerrainGenerator.treeTrunkHeight(sp.style, sp.stage).toFloat()
+                    sp.node.amount = trunkH.toFloat()
                 }
                 if (sp.style == VoxelTerrainGenerator.TREE_OAK &&
                     sp.stage >= VoxelTerrainGenerator.SAPLING_MAX_STAGE
@@ -1439,8 +1480,11 @@ class EcosystemSimulation(
         val maxR = VoxelTerrainGenerator.treeCanopyRadius(
             VoxelTerrainGenerator.TREE_OAK, VoxelTerrainGenerator.SAPLING_MAX_STAGE
         )
+        val acornHeadroom = w.sizeY - 1 - sp.baseY - VoxelTerrainGenerator.TREE_HEADROOM
         val trunkH = VoxelTerrainGenerator.treeTrunkHeight(
-            VoxelTerrainGenerator.TREE_OAK, VoxelTerrainGenerator.SAPLING_MAX_STAGE
+            VoxelTerrainGenerator.TREE_OAK,
+            VoxelTerrainGenerator.SAPLING_MAX_STAGE,
+            sp.x, sp.z, acornHeadroom
         )
         repeat(count) {
             val ang = rng.nextFloat() * 6.2831855f
@@ -1532,13 +1576,16 @@ class EcosystemSimulation(
         val style = VoxelTerrainGenerator.TREE_OAK
         VoxelTerrainGenerator.placeSaplingStage(w, ix, iz, groundTop, style, 0)
         spreadGrass(w, ix, iz, 6f)
+        val headroom = w.sizeY - 1 - groundTop - VoxelTerrainGenerator.TREE_HEADROOM
         val node = ResourceNode(
             id = nextResourceId++,
             kind = ResourceKind.TREE,
             x = ix.toFloat(),
             y = groundTop.toFloat(),
             z = iz.toFloat(),
-            amount = VoxelTerrainGenerator.treeTrunkHeight(style, 0).toFloat()
+            amount = VoxelTerrainGenerator.treeTrunkHeight(
+                style, 0, ix, iz, headroom
+            ).toFloat()
         )
         resources += node
         saplings += Sapling(ix, iz, groundTop, style, node)
@@ -1568,8 +1615,8 @@ class EcosystemSimulation(
             }
             ResourceKind.TREE -> {
                 // Chop one block layer from the top of the trunk. The trunk
-                // can sway a couple blocks, so cover a slightly wider box.
-                val half = VoxelTerrainGenerator.TREE_TRUNK_HALF + 3
+                // can sway a couple blocks, so cover a wider chop box.
+                val half = VoxelTerrainGenerator.TREE_CHOP_HALF
                 val tx = node.x.toInt() - half
                 val tz = node.z.toInt() - half
                 val chopW = half * 2
@@ -1881,6 +1928,20 @@ class EcosystemSimulation(
     // ------------------------------------------------------------------
     // Day / night lighting
     // ------------------------------------------------------------------
+
+    /** Jump the day cycle to bright noon (HUD time menu). */
+    fun skipToDay() {
+        timeOfDay = 0.5f
+        updateDayTint(timeOfDay)
+        hudTimeOfDayValue = timeOfDay
+    }
+
+    /** Jump the day cycle to deep night (HUD time menu). */
+    fun skipToNight() {
+        timeOfDay = 0.0f
+        updateDayTint(timeOfDay)
+        hudTimeOfDayValue = timeOfDay
+    }
 
     private fun updateDayTint(phase: Float) {
         // phase 0=midnight 0.25=dawn 0.5=noon 0.75=dusk
