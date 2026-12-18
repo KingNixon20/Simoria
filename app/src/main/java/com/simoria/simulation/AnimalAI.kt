@@ -23,15 +23,12 @@ class AnimalAI(
             kind == AnimalKind.RABBIT || kind == AnimalKind.CAMEL
 
     var state: AnimalState = if (isHerbivore) AnimalState.GRAZE else AnimalState.WANDER
-        private set
 
     var hunger: Float = if (isHerbivore) 0.25f else 0.4f
     var health: Float = 1f
     var yaw: Float = rng.nextFloat() * 360f
     var moving: Boolean = false
-        private set
     var hopPhase: Float = rng.nextFloat() * 6.28f
-        private set
 
     private var targetX: Float = x
     private var targetZ: Float = z
@@ -219,7 +216,50 @@ class AnimalAI(
         targetZ += dz
     }
 
+    // --- Save/load -------------------------------------------------------
+    fun writeState(out: java.io.DataOutputStream) {
+        out.writeInt(id)
+        out.writeInt(kind.ordinal)
+        out.writeFloat(x); out.writeFloat(y); out.writeFloat(z)
+        out.writeFloat(yaw)
+        out.writeInt(state.ordinal)
+        out.writeFloat(hunger); out.writeFloat(health)
+        out.writeBoolean(moving)
+        out.writeFloat(hopPhase)
+        out.writeFloat(targetX); out.writeFloat(targetZ)
+        out.writeFloat(stateTimer)
+        out.writeFloat(packX); out.writeFloat(packZ)
+        out.writeLong(rng.exportState())
+    }
+
     companion object {
+        fun readState(inp: java.io.DataInputStream, seed: Long): AnimalAI {
+            val id = inp.readInt()
+            val kindOrd = inp.readInt()
+            val x = inp.readFloat(); val y = inp.readFloat(); val z = inp.readFloat()
+            val yaw = inp.readFloat()
+            val stateOrd = inp.readInt()
+            val hunger = inp.readFloat(); val health = inp.readFloat()
+            val moving = inp.readBoolean()
+            val hopPhase = inp.readFloat()
+            val targetX = inp.readFloat(); val targetZ = inp.readFloat()
+            val stateTimer = inp.readFloat()
+            val packX = inp.readFloat(); val packZ = inp.readFloat()
+            val rngState = inp.readLong()
+            val kind = AnimalKind.entries.getOrElse(kindOrd) { AnimalKind.DEER }
+            val rng = RngLite(seed + 9000L + id * 31L)
+            rng.importState(rngState)
+            val a = AnimalAI(id, kind, x, z, y, rng)
+            a.state = AnimalState.entries.getOrElse(stateOrd) { AnimalState.WANDER }
+            a.hunger = hunger; a.health = health
+            a.moving = moving; a.hopPhase = hopPhase
+            a.yaw = yaw
+            a.targetX = targetX; a.targetZ = targetZ
+            a.stateTimer = stateTimer
+            a.packX = packX; a.packZ = packZ
+            return a
+        }
+
         private fun dist(x0: Float, z0: Float, x1: Float, z1: Float): Float {
             val dx = x1 - x0
             val dz = z1 - z0

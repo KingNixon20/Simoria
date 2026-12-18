@@ -10,6 +10,10 @@ import java.nio.IntBuffer
 /**
  * Uploads [VoxelMeshBuilder.MeshData] into VBO/IBO and draws it.
  * Layout: pos(3) normal(3) color(4) — 10 floats per vertex.
+ *
+ * All uploads stage through a shared direct scratch buffer (resized only when
+ * a larger mesh appears), so per-frame/chunk rebuilds never allocate Java
+ * byte buffers. GL calls always run on the single GLSurfaceView thread.
  */
 class GLMesh(
     mesh: VoxelMeshBuilder.MeshData,
@@ -35,7 +39,7 @@ class GLMesh(
 
     /**
      * Replace geometry. When [dynamic], reuses existing GL buffers if large enough
-     * so per-frame entity animation does not thrash GPU allocations.
+     * so per-frame entity animation and chunk edits do not thrash GPU allocations.
      */
     fun update(mesh: VoxelMeshBuilder.MeshData) {
         if (mesh.vertexCount <= 0 || mesh.indices.isEmpty()) {
@@ -51,15 +55,8 @@ class GLMesh(
         GLES30.glBindVertexArray(vao)
         val vertFloats = mesh.vertices.size
         GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, vbo)
+        val vertexBuffer = UploadScratch.floatBuffer(vertFloats, mesh.vertices)
         if (vertFloats > vertexCapacityFloats) {
-            val vertexBuffer: FloatBuffer = ByteBuffer
-                .allocateDirect(vertFloats * 4)
-                .order(ByteOrder.nativeOrder())
-                .asFloatBuffer()
-                .apply {
-                    put(mesh.vertices)
-                    position(0)
-                }
             GLES30.glBufferData(
                 GLES30.GL_ARRAY_BUFFER,
                 vertFloats * 4,
@@ -68,51 +65,24 @@ class GLMesh(
             )
             vertexCapacityFloats = vertFloats
         } else {
-            val vertexBuffer: FloatBuffer = ByteBuffer
-                .allocateDirect(vertFloats * 4)
-                .order(ByteOrder.nativeOrder())
-                .asFloatBuffer()
-                .apply {
-                    put(mesh.vertices)
-                    position(0)
-                }
             GLES30.glBufferSubData(GLES30.GL_ARRAY_BUFFER, 0, vertFloats * 4, vertexBuffer)
         }
 
         GLES30.glBindBuffer(GLES30.GL_ELEMENT_ARRAY_BUFFER, ibo)
-        if (mesh.indices.size > indexCapacity) {
-            val indexBuffer: IntBuffer = ByteBuffer
-                .allocateDirect(mesh.indices.size * 4)
-                .order(ByteOrder.nativeOrder())
-                .asIntBuffer()
-                .apply {
-                    put(mesh.indices)
-                    position(0)
-                }
+        val idxCount = mesh.indices.size
+        val indexBuffer = UploadScratch.intBuffer(idxCount, mesh.indices)
+        if (idxCount > indexCapacity) {
             GLES30.glBufferData(
                 GLES30.GL_ELEMENT_ARRAY_BUFFER,
-                mesh.indices.size * 4,
+                idxCount * 4,
                 indexBuffer,
                 GLES30.GL_DYNAMIC_DRAW
             )
-            indexCapacity = mesh.indices.size
+            indexCapacity = idxCount
         } else {
-            val indexBuffer: IntBuffer = ByteBuffer
-                .allocateDirect(mesh.indices.size * 4)
-                .order(ByteOrder.nativeOrder())
-                .asIntBuffer()
-                .apply {
-                    put(mesh.indices)
-                    position(0)
-                }
-            GLES30.glBufferSubData(
-                GLES30.GL_ELEMENT_ARRAY_BUFFER,
-                0,
-                mesh.indices.size * 4,
-                indexBuffer
-            )
+            GLES30.glBufferSubData(GLES30.GL_ELEMENT_ARRAY_BUFFER, 0, idxCount * 4, indexBuffer)
         }
-        indexCount = mesh.indices.size
+        indexCount = idxCount
         GLES30.glBindVertexArray(0)
     }
 
@@ -130,15 +100,7 @@ class GLMesh(
 
         GLES30.glBindVertexArray(vao)
 
-        val vertexBuffer: FloatBuffer = ByteBuffer
-            .allocateDirect(mesh.vertices.size * 4)
-            .order(ByteOrder.nativeOrder())
-            .asFloatBuffer()
-            .apply {
-                put(mesh.vertices)
-                position(0)
-            }
-
+        val vertexBuffer = UploadScratch.floatBuffer(mesh.vertices.size, mesh.vertices)
         val usage = if (dynamic) GLES30.GL_DYNAMIC_DRAW else GLES30.GL_STATIC_DRAW
         GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, vbo)
         GLES30.glBufferData(
@@ -148,15 +110,7 @@ class GLMesh(
             usage
         )
 
-        val indexBuffer: IntBuffer = ByteBuffer
-            .allocateDirect(mesh.indices.size * 4)
-            .order(ByteOrder.nativeOrder())
-            .asIntBuffer()
-            .apply {
-                put(mesh.indices)
-                position(0)
-            }
-
+        val indexBuffer = UploadScratch.intBuffer(mesh.indices.size, mesh.indices)
         GLES30.glBindBuffer(GLES30.GL_ELEMENT_ARRAY_BUFFER, ibo)
         GLES30.glBufferData(
             GLES30.GL_ELEMENT_ARRAY_BUFFER,
@@ -189,6 +143,48 @@ class GLMesh(
         GLES30.glDeleteVertexArrays(1, intArrayOf(vao), 0)
         valid = false
         indexCount = 0
+    }
+
+    /**
+     * Shared direct staging buffers (GL thread only). Reused across meshes so
+     * uploads allocate nothing in steady state.
+     */
+    private object UploadScratch {
+        private var bytes: ByteBuffer? = null
+        private var floats: FloatBuffer? = null
+        private var ints: IntBuffer? = null
+
+        fun floatBuffer(count: Int, src: FloatArray): FloatBuffer {
+            val need = count * 4
+            var b = bytes
+            if (b == null || b.capacity() < need) {
+                b = ByteBuffer.allocateDirect(maxOf(need, 64 * 1024)).order(ByteOrder.nativeOrder())
+                bytes = b
+                floats = b.asFloatBuffer()
+                ints = b.asIntBuffer()
+            }
+            val fb = floats!!
+            fb.clear()
+            fb.put(src, 0, count)
+            fb.position(0)
+            return fb
+        }
+
+        fun intBuffer(count: Int, src: IntArray): IntBuffer {
+            val need = count * 4
+            var b = bytes
+            if (b == null || b.capacity() < need) {
+                b = ByteBuffer.allocateDirect(maxOf(need, 64 * 1024)).order(ByteOrder.nativeOrder())
+                bytes = b
+                floats = b.asFloatBuffer()
+                ints = b.asIntBuffer()
+            }
+            val ib = ints!!
+            ib.clear()
+            ib.put(src, 0, count)
+            ib.position(0)
+            return ib
+        }
     }
 
     companion object {

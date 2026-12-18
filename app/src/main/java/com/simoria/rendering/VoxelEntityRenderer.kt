@@ -45,13 +45,14 @@ class VoxelEntityRenderer {
         villagers: List<VillagerSnapshot>,
         animals: List<AnimalSnapshot>,
         particles: List<ParticleSnapshot>,
-        campfires: List<FloatArray>
+        campfires: List<com.simoria.math.Vec3>
     ): VoxelMeshBuilder.MeshData {
-        val batch = VoxelMeshBuilder.BoxBatch(256)
+        val batch = entityBatch
+        batch.reset()
 
         villagers.forEach { addVillager(batch, it) }
         animals.forEach { addAnimal(batch, it) }
-        campfires.forEach { addCampfireGlow(batch, it[0], it[1], it[2]) }
+        campfires.forEach { addCampfireGlow(batch, it.x, it.y, it.z) }
         particles.forEach { p ->
             if (p.a > 0.02f) addParticle(batch, p)
         }
@@ -60,10 +61,15 @@ class VoxelEntityRenderer {
 
     /** Soft low-poly cloud puffs, drawn after the world with alpha blending. */
     fun buildCloudMesh(clouds: List<CloudPuff>): VoxelMeshBuilder.MeshData {
-        val batch = VoxelMeshBuilder.BoxBatch(64)
+        val batch = cloudBatch
+        batch.reset()
         clouds.forEach { addCloud(batch, it) }
         return batch.toMesh()
     }
+
+    // Reused box batches — avoid a ~250 KB FloatArray allocation per rebuild.
+    private val entityBatch = VoxelMeshBuilder.BoxBatch(256)
+    private val cloudBatch = VoxelMeshBuilder.BoxBatch(64)
 
     /** Voxel-built pawn: 2 cubes wide × 5 cubes tall. */
     private fun addVillager(batch: VoxelMeshBuilder.BoxBatch, v: VillagerSnapshot) {

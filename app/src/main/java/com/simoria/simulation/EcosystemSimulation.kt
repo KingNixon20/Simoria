@@ -43,19 +43,29 @@ class EcosystemSimulation(
         private const val ELEMENT_GRAVITY = 110f
         private const val MAX_ELEMENT_PARTICLES = 700
         private const val MAX_WATER_CELLS = 16000
-        private const val WATER_FLOW_STEP = 0.08f
-        private const val WATER_FLOW_BUDGET = 1600
         private const val SAPLING_GROW_SECONDS = 1.8f
+        /** Orthogonal neighbour offsets shared by water flow + wakeups. */
+        private val WATER_DX = intArrayOf(1, -1, 0, 0)
+        private val WATER_DZ = intArrayOf(0, 0, 1, -1)
 
         /** World-unit range scale for interaction ranges (old grid × 3). */
         const val OBJECT_RANGE_SCALE =
             VoxelTerrainGenerator.RESOLUTION.toFloat() * VoxelTerrainGenerator.OBJECT_SCALE
     }
 
-    data class TerrainMutated(val x: Int, val y: Int, val z: Int, val block: BlockType)
+    data class TerrainMutated(
+        val x: Int,
+        val y: Int,
+        val z: Int,
+        val block: BlockType,
+        /** True when only the transparent water mesh is affected. */
+        val waterOnly: Boolean = false
+    )
 
     @Volatile var simSpeed: Float = 1f
     @Volatile var isPaused: Boolean = false
+    /** Water sim/render tier — also drives the A/B HUD toggle. */
+    @Volatile var waterQuality: WaterQuality = WaterQuality.MEDIUM
 
     private val generator = VoxelTerrainGenerator(seed)
     var seed: Long = seed
@@ -75,10 +85,12 @@ class EcosystemSimulation(
     private val fireflies = ArrayList<Firefly>()
     private val saplings = ArrayList<Sapling>()
     private val elementParticles = ArrayList<ElementParticle>()
-    private val waterCells = HashSet<Int>()
-    private val activeWaterCells = HashSet<Int>()
+    private val waterCells = IntHashSet(2048)
+    private val activeWaterCells = IntHashSet(2048)
+    private var waterSnapshot: IntArray = IntArray(1024)
 
     private val terrainListeners = ArrayList<(TerrainMutated) -> Unit>()
+    private val waterListeners = ArrayList<(Int, Int) -> Unit>()
 
     private var tick: Long = 0
     private var timeOfDay: Float = 0.28f // start mid-morning
@@ -92,7 +104,8 @@ class EcosystemSimulation(
     private var xpValue: Int = 0
     private var levelValue: Int = 1
     private var accumulator: Float = 0f
-    private var waterFlowAccum: Float = 0f
+    private var waterTickAccum: Float = 0f
+    private var waterFlowSteps: Int = 0
     private var ambienceSpawned: Boolean = false
     private var nextVillagerId: Int = 0
     private var nextAnimalId: Int = 0
@@ -179,7 +192,8 @@ class EcosystemSimulation(
         nextVillagerId = 0
         nextAnimalId = 0
         nextResourceId = 100
-        waterFlowAccum = 0f
+        waterTickAccum = 0f
+        waterFlowSteps = 0
         xpValue = 0
         levelValue = 1
         hudXpValue = 0
@@ -242,9 +256,20 @@ class EcosystemSimulation(
         terrainListeners += l
     }
 
+    /** Lightweight (x, z) callback fired only when a water voxel moves. */
+    fun addWaterListener(l: (Int, Int) -> Unit) {
+        waterListeners += l
+    }
+
     fun clearTerrainListeners() {
         terrainListeners.clear()
+        waterListeners.clear()
     }
+
+    /** Profiling/diagnostic counters (read on the GL thread). */
+    val waterCellCount: Int get() = waterCells.size
+    val activeWaterCount: Int get() = activeWaterCells.size
+    val waterFlowStepCount: Int get() = waterFlowSteps
 
     // ------------------------------------------------------------------
     // Create mode: elements, particles, objects
@@ -417,8 +442,8 @@ class EcosystemSimulation(
                 while (y < w.sizeY - 1 && w.getBlock(x, y, z) == BlockType.WATER) y++
                 var placed = 0
                 while (placed < height && y < w.sizeY - 1) {
-                    if (waterCells.size >= MAX_WATER_CELLS) {
-                        notifyRegion(minX, minZ, maxX, maxZ, maxY, BlockType.WATER)
+                    if (waterCells.size >= waterQuality.maxCells.coerceAtMost(MAX_WATER_CELLS)) {
+                        notifyRegion(minX, minZ, maxX, maxZ, maxY, BlockType.WATER, waterOnly = true)
                         return
                     }
                     when (w.getBlock(x, y, z)) {
@@ -437,7 +462,7 @@ class EcosystemSimulation(
                 }
             }
         }
-        notifyRegion(minX, minZ, maxX, maxZ, maxY, BlockType.WATER)
+        notifyRegion(minX, minZ, maxX, maxZ, maxY, BlockType.WATER, waterOnly = true)
     }
 
     /** Turn the topmost block in a disc into grass so plants/life reshape the land. */
@@ -551,6 +576,194 @@ class EcosystemSimulation(
     }
 
     // ------------------------------------------------------------------
+    // Terrain editing
+    // ------------------------------------------------------------------
+
+    /** Ground top of the topmost terrain block at a column (-1 when none). */
+    private fun terrainTop(w: TerrainWorld, x: Int, z: Int): Int {
+        var y = w.surfaceY(x, z)
+        while (y >= 0 && !w.getBlock(x, y, z).isTerrain) y--
+        return y
+    }
+
+    /** Fill and cap materials that match the existing terrain column. */
+    private fun terrainMaterials(w: TerrainWorld, x: Int, topY: Int, z: Int): Pair<BlockType, BlockType> {
+        val base = if (topY >= 0) w.getBlock(x, topY, z) else BlockType.DIRT
+        return when (base) {
+            BlockType.GRASS, BlockType.GRASS_LIGHT, BlockType.GRASS_FOREST ->
+                BlockType.DIRT to BlockType.GRASS
+            BlockType.SAND -> BlockType.SAND to BlockType.SAND
+            BlockType.SNOW -> BlockType.SNOW to BlockType.SNOW
+            BlockType.SANDSTONE -> BlockType.SANDSTONE to BlockType.SANDSTONE
+            BlockType.DIRT, BlockType.DIRT_DARK -> BlockType.DIRT to BlockType.DIRT
+            BlockType.STONE, BlockType.STONE_DARK, BlockType.PATH, BlockType.PLAZA ->
+                base to base
+            else -> BlockType.DIRT to BlockType.GRASS
+        }
+    }
+
+    /** Add one terrain layer onto a column, returning true if anything changed. */
+    private fun addTerrainBlock(
+        w: TerrainWorld,
+        x: Int,
+        y: Int,
+        z: Int,
+        type: BlockType
+    ): Boolean {
+        if (y < 1 || y >= w.sizeY - 1) return false
+        val cell = w.getBlock(x, y, z)
+        if (cell != BlockType.AIR && !cell.isLiquid) return false
+        setBlockTracked(w, x, y, z, type)
+        return true
+    }
+
+    /** Sculpt terrain with [tool] around world column (x, z). */
+    fun applyTerrainTool(tool: TerrainTool, worldX: Float, worldZ: Float, brush: Int) {
+        val w = gen.world
+        val cx = floor(worldX).toInt().coerceIn(1, w.sizeX - 2)
+        val cz = floor(worldZ).toInt().coerceIn(1, w.sizeZ - 2)
+        val b = brush.coerceIn(CreateElement.MIN_BRUSH, CreateElement.MAX_BRUSH)
+        val radius = 2.5f + b * 1.1f
+        val r2 = radius * radius
+        val lim = ceil(radius).toInt()
+        val minX = (cx - lim).coerceAtLeast(1)
+        val maxX = (cx + lim).coerceAtMost(w.sizeX - 2)
+        val minZ = (cz - lim).coerceAtLeast(1)
+        val maxZ = (cz + lim).coerceAtMost(w.sizeZ - 2)
+        var changed = false
+        var maxY = 0
+        val peak = 1 + b / 3
+
+        when (tool) {
+            TerrainTool.SMOOTH -> {
+                // Average ground height inside the brush, then blend toward it.
+                var sum = 0f
+                var count = 0
+                for (z in minZ..maxZ) {
+                    val dz = z - cz
+                    for (x in minX..maxX) {
+                        val dx = x - cx
+                        if ((dx * dx + dz * dz).toFloat() > r2) continue
+                        val top = terrainTop(w, x, z)
+                        if (top < 0) continue
+                        sum += top
+                        count++
+                    }
+                }
+                if (count == 0) return
+                val avg = sum / count
+                for (z in minZ..maxZ) {
+                    val dz = z - cz
+                    for (x in minX..maxX) {
+                        val dx = x - cx
+                        if ((dx * dx + dz * dz).toFloat() > r2) continue
+                        val top = terrainTop(w, x, z)
+                        if (top < 0) continue
+                        val target = kotlin.math.round(top + (avg - top) * 0.55f).toInt()
+                        if (target > top) {
+                            val (fill, cap) = terrainMaterials(w, x, top, z)
+                            for (y in (top + 1)..target) {
+                                if (addTerrainBlock(w, x, y, z, if (y == target) cap else fill)) {
+                                    changed = true
+                                    if (y > maxY) maxY = y
+                                }
+                            }
+                        } else if (target < top) {
+                            for (y in top downTo (target + 1)) {
+                                if (y < 1) break
+                                if (!w.getBlock(x, y, z).isTerrain) continue
+                                setBlockTracked(w, x, y, z, BlockType.AIR)
+                                changed = true
+                                if (y > maxY) maxY = y
+                            }
+                        }
+                    }
+                }
+            }
+            TerrainTool.RAISE -> {
+                for (z in minZ..maxZ) {
+                    val dz = z - cz
+                    for (x in minX..maxX) {
+                        val dx = x - cx
+                        val d2 = (dx * dx + dz * dz).toFloat()
+                        if (d2 > r2) continue
+                        val top = terrainTop(w, x, z)
+                        if (top < 0) continue
+                        val falloff = 1f - sqrt(d2) / radius
+                        val add = kotlin.math.round(falloff * peak).toInt().coerceAtLeast(1)
+                        val (fill, cap) = terrainMaterials(w, x, top, z)
+                        for (i in 1..add) {
+                            val y = top + i
+                            val type = if (i == add) cap else fill
+                            if (addTerrainBlock(w, x, y, z, type)) {
+                                changed = true
+                                if (y > maxY) maxY = y
+                            }
+                        }
+                    }
+                }
+            }
+            TerrainTool.LOWER -> {
+                for (z in minZ..maxZ) {
+                    val dz = z - cz
+                    for (x in minX..maxX) {
+                        val dx = x - cx
+                        val d2 = (dx * dx + dz * dz).toFloat()
+                        if (d2 > r2) continue
+                        val top = terrainTop(w, x, z)
+                        if (top < 1) continue
+                        val falloff = 1f - sqrt(d2) / radius
+                        val sub = kotlin.math.round(falloff * peak).toInt().coerceAtLeast(1)
+                        for (i in 0 until sub) {
+                            val y = top - i
+                            if (y < 1) break
+                            if (!w.getBlock(x, y, z).isTerrain) continue
+                            setBlockTracked(w, x, y, z, BlockType.AIR)
+                            changed = true
+                            if (y > maxY) maxY = y
+                        }
+                    }
+                }
+            }
+            TerrainTool.REMOVE -> {
+                // Carve a ball of blocks around the hit column (props included).
+                val hitTop = maxOf(terrainTop(w, cx, cz), 1)
+                val cy = (hitTop + 1).coerceAtMost(w.sizeY - 2)
+                val carveR = 2f + b * 0.75f
+                val cr2 = carveR * carveR
+                val clim = ceil(carveR).toInt()
+                val y0 = (cy - clim).coerceAtLeast(1)
+                val y1 = (cy + clim).coerceAtMost(w.sizeY - 1)
+                val x0 = (cx - clim).coerceAtLeast(1)
+                val x1 = (cx + clim).coerceAtMost(w.sizeX - 2)
+                val z0 = (cz - clim).coerceAtLeast(1)
+                val z1 = (cz + clim).coerceAtMost(w.sizeZ - 2)
+                for (y in y0..y1) {
+                    val dy = y - cy
+                    for (z in z0..z1) {
+                        val dz = z - cz
+                        for (x in x0..x1) {
+                            val dx = x - cx
+                            if ((dx * dx + dy * dy + dz * dz).toFloat() > cr2) continue
+                            if (w.getBlock(x, y, z) == BlockType.AIR) continue
+                            setBlockTracked(w, x, y, z, BlockType.AIR)
+                            changed = true
+                            if (y > maxY) maxY = y
+                        }
+                    }
+                }
+                if (changed) {
+                    notifyRegion(x0, z0, x1, z1, maxY.coerceAtLeast(cy), BlockType.AIR)
+                }
+                return
+            }
+        }
+        if (changed) {
+            notifyRegion(minX, minZ, maxX, maxZ, maxY, BlockType.DIRT)
+        }
+    }
+
+    // ------------------------------------------------------------------
     // Tick loop
     // ------------------------------------------------------------------
 
@@ -600,18 +813,22 @@ class EcosystemSimulation(
                 }
             }
         }
-        // Water flow only ticks while some water cell is unsettled
-        if (activeWaterCells.isNotEmpty()) {
-            waterFlowAccum += dt
-            var steps = 0
-            while (waterFlowAccum >= WATER_FLOW_STEP && steps < 2) {
-                waterFlowAccum -= WATER_FLOW_STEP
-                stepWaterFlow()
-                steps++
+        // Water flow runs on its own fixed, slower tick (15–30 Hz depending on
+        // quality), decoupled from the render frame rate. At most one flow tick
+        // executes per rendered frame so a slow frame never cascades into a
+        // multi-tick spike; the renderer's shader ripple animates the surface
+        // smoothly at display rate between ticks.
+        if (activeWaterCells.size > 0) {
+            val q = waterQuality
+            val period = 1f / q.tickHz
+            waterTickAccum += dt
+            if (waterTickAccum > period * 2f) waterTickAccum = period
+            if (waterTickAccum >= period) {
+                waterTickAccum -= period
+                stepWaterFlow(q.flowBudget)
             }
-            if (waterFlowAccum > WATER_FLOW_STEP * 2f) waterFlowAccum = 0f
         } else {
-            waterFlowAccum = 0f
+            waterTickAccum = 0f
         }
     }
 
@@ -668,23 +885,25 @@ class EcosystemSimulation(
      * that fail to move go to sleep; any move wakes its neighbourhood so
      * water keeps simulating exactly until it is sitting still.
      */
-    private fun stepWaterFlow() {
-        if (waterCells.isEmpty()) {
+    private fun stepWaterFlow(budget: Int) {
+        waterFlowSteps++
+        if (waterCells.size == 0) {
             activeWaterCells.clear()
             return
         }
-        if (activeWaterCells.isEmpty()) return
+        if (activeWaterCells.size == 0) return
         val w = gen.world
-        val snapshot = activeWaterCells.toIntArray()
+        if (waterSnapshot.size < MAX_WATER_CELLS) waterSnapshot = IntArray(MAX_WATER_CELLS)
+        val count = activeWaterCells.snapshotInto(waterSnapshot)
         activeWaterCells.clear()
         val sx = w.sizeX
         val sy = w.sizeY
         val sz = w.sizeZ
-        val dirs = intArrayOf(1, 0, -1, 0, 0, 1, 0, -1)
         var processed = 0
 
-        for (idx in snapshot) {
-            if (processed >= WATER_FLOW_BUDGET) {
+        for (i in 0 until count) {
+            val idx = waterSnapshot[i]
+            if (processed >= budget) {
                 activeWaterCells.add(idx)
                 continue
             }
@@ -693,26 +912,26 @@ class EcosystemSimulation(
             val rest = idx / sx
             val z = rest % sz
             val y = rest / sz
-            if (w.getBlock(x, y, z) != BlockType.WATER) {
+            if (w.getBlockId(x, y, z) != BlockType.WATER.id) {
                 waterCells.remove(idx)
                 continue
             }
             // Fall straight down when there is air below
-            if (y > 0 && w.getBlock(x, y - 1, z) == BlockType.AIR) {
+            if (y > 0 && w.getBlockId(x, y - 1, z) == 0) {
                 moveWater(w, x, y, z, x, y - 1, z)
                 continue
             }
             // Spread sideways: over an edge it can fall off, or under
             // pressure from water stacked above it.
-            val hasAbove = y + 1 < sy && w.getBlock(x, y + 1, z) == BlockType.WATER
+            val hasAbove = y + 1 < sy && w.getBlockId(x, y + 1, z) == BlockType.WATER.id
             val start = rng.nextInt(4)
             for (k in 0 until 4) {
                 val d = (start + k) and 3
-                val nx = x + dirs[d * 2]
-                val nz = z + dirs[d * 2 + 1]
+                val nx = x + WATER_DX[d]
+                val nz = z + WATER_DZ[d]
                 if (nx < 1 || nx >= sx - 1 || nz < 1 || nz >= sz - 1) continue
-                if (w.getBlock(nx, y, nz) != BlockType.AIR) continue
-                val canFallOff = y > 0 && w.getBlock(nx, y - 1, nz) == BlockType.AIR
+                if (w.getBlockId(nx, y, nz) != 0) continue
+                val canFallOff = y > 0 && w.getBlockId(nx, y - 1, nz) == 0
                 if (!hasAbove && !canFallOff) continue
                 moveWater(w, x, y, z, nx, y, nz)
                 break
@@ -722,12 +941,16 @@ class EcosystemSimulation(
 
     private fun wakeWaterAround(x: Int, y: Int, z: Int) {
         val w = gen.world
-        if (w.getBlock(x, y - 1, z) == BlockType.WATER) activeWaterCells.add(w.index(x, y - 1, z))
-        if (w.getBlock(x, y + 1, z) == BlockType.WATER) activeWaterCells.add(w.index(x, y + 1, z))
-        if (w.getBlock(x - 1, y, z) == BlockType.WATER) activeWaterCells.add(w.index(x - 1, y, z))
-        if (w.getBlock(x + 1, y, z) == BlockType.WATER) activeWaterCells.add(w.index(x + 1, y, z))
-        if (w.getBlock(x, y, z - 1) == BlockType.WATER) activeWaterCells.add(w.index(x, y, z - 1))
-        if (w.getBlock(x, y, z + 1) == BlockType.WATER) activeWaterCells.add(w.index(x, y, z + 1))
+        wakeWaterCell(w, x, y - 1, z)
+        wakeWaterCell(w, x, y + 1, z)
+        wakeWaterCell(w, x - 1, y, z)
+        wakeWaterCell(w, x + 1, y, z)
+        wakeWaterCell(w, x, y, z - 1)
+        wakeWaterCell(w, x, y, z + 1)
+    }
+
+    private fun wakeWaterCell(w: TerrainWorld, x: Int, y: Int, z: Int) {
+        if (w.getBlockId(x, y, z) == BlockType.WATER.id) activeWaterCells.add(w.index(x, y, z))
     }
 
     private fun moveWater(
@@ -742,17 +965,26 @@ class EcosystemSimulation(
         waterCells.add(w.index(nx, ny, nz))
         wakeWaterAround(x, y, z)
         wakeWaterAround(nx, ny, nz)
-        notifyTerrain(x, y, z, BlockType.AIR)
-        notifyTerrain(nx, ny, nz, BlockType.WATER)
+        // Opaque geometry is unaffected by water moving (a solid face is
+        // visible against both AIR and WATER), so notify the water mesh only.
+        notifyWaterCell(x, z)
+        notifyWaterCell(nx, nz)
     }
 
-    private fun notifyTerrain(x: Int, y: Int, z: Int, block: BlockType) {
-        val m = TerrainMutated(x, y, z, block)
+    private fun notifyWaterCell(x: Int, z: Int) {
+        for (i in waterListeners.indices) waterListeners[i](x, z)
+    }
+
+    private fun notifyTerrain(x: Int, y: Int, z: Int, block: BlockType, waterOnly: Boolean = false) {
+        val m = TerrainMutated(x, y, z, block, waterOnly)
         for (i in terrainListeners.indices) terrainListeners[i](m)
     }
 
     /** Emit mutations across a rectangular area so every touched chunk rebuilds. */
-    private fun notifyRegion(x0: Int, z0: Int, x1: Int, z1: Int, y: Int, block: BlockType) {
+    private fun notifyRegion(
+        x0: Int, z0: Int, x1: Int, z1: Int, y: Int, block: BlockType,
+        waterOnly: Boolean = false
+    ) {
         val w = gen.world
         val step = 3
         val xs = x0.coerceAtLeast(0)
@@ -763,7 +995,7 @@ class EcosystemSimulation(
         while (x <= xe) {
             var z = zs
             while (z <= ze) {
-                notifyTerrain(x, y, z, block)
+                notifyTerrain(x, y, z, block, waterOnly)
                 z += step
             }
             x += step
@@ -1266,6 +1498,231 @@ class EcosystemSimulation(
         val dx = x1 - x0
         val dz = z1 - z0
         return dx * dx + dz * dz
+    }
+
+    // ------------------------------------------------------------------
+    // Save / load (full world + ecosystem state)
+    // ------------------------------------------------------------------
+
+    /**
+     * Serialize the entire simulation (terrain chunks, water cells, time, XP,
+     * entities, resources, saplings, particles, clouds/fireflies) to [out].
+     * [savedPaused] records the pre-save pause state so it survives loading.
+     */
+    fun writeStateTo(out: java.io.DataOutputStream, savedPaused: Boolean = isPaused) {
+        out.writeInt(1) // payload version
+        out.writeLong(seed)
+        val w = gen.world
+        out.writeInt(w.sizeX)
+        out.writeInt(w.sizeY)
+        out.writeInt(w.sizeZ)
+        out.writeInt(w.waterLevel)
+        w.writeChunksTo(out)
+
+        out.writeFloat(timeOfDay)
+        out.writeLong(tick)
+        out.writeInt(xpValue)
+        out.writeInt(levelValue)
+        out.writeInt(nextVillagerId)
+        out.writeInt(nextAnimalId)
+        out.writeInt(nextResourceId)
+        out.writeFloat(simSpeed)
+        out.writeBoolean(savedPaused)
+        out.writeBoolean(ambienceSpawned)
+        out.writeLong(rng.exportState())
+
+        // Element particles
+        out.writeInt(elementParticles.size)
+        for (p in elementParticles) {
+            out.writeFloat(p.x); out.writeFloat(p.y); out.writeFloat(p.z)
+            out.writeFloat(p.vy)
+            out.writeInt(p.kind.ordinal)
+            out.writeInt(p.brush)
+        }
+        // Villagers
+        out.writeInt(villagers.size)
+        for (v in villagers) v.writeState(out)
+        // Animals
+        out.writeInt(animals.size)
+        for (a in animals) a.writeState(out)
+        // Resources
+        out.writeInt(resources.size)
+        for (r in resources) {
+            out.writeInt(r.id)
+            out.writeInt(r.kind.ordinal)
+            out.writeFloat(r.x); out.writeFloat(r.y); out.writeFloat(r.z)
+            out.writeFloat(r.amount)
+            out.writeBoolean(r.alive)
+        }
+        // Saplings (reference resource nodes by id)
+        out.writeInt(saplings.size)
+        for (s in saplings) {
+            out.writeInt(s.x); out.writeInt(s.z); out.writeInt(s.baseY)
+            out.writeInt(s.style); out.writeInt(s.stage)
+            out.writeFloat(s.age)
+            out.writeInt(s.node.id)
+        }
+        // Campfires
+        out.writeInt(campfires.size)
+        for (c in campfires) {
+            out.writeFloat(c.x); out.writeFloat(c.y); out.writeFloat(c.z)
+        }
+        // Clouds
+        out.writeInt(clouds.size)
+        for (c in clouds) {
+            out.writeFloat(c.x); out.writeFloat(c.z); out.writeFloat(c.y)
+            out.writeFloat(c.scale); out.writeFloat(c.speed); out.writeFloat(c.seed)
+        }
+        // Fireflies
+        out.writeInt(fireflies.size)
+        for (f in fireflies) {
+            out.writeFloat(f.x); out.writeFloat(f.y); out.writeFloat(f.z)
+            out.writeFloat(f.phase); out.writeFloat(f.speed)
+        }
+        // Water cell sets
+        val cellCount = waterCells.size
+        out.writeInt(cellCount)
+        if (cellCount > 0) {
+            val buf = IntArray(cellCount)
+            val n = waterCells.snapshotInto(buf)
+            // Set may hash-collide less than size? snapshotInto returns exact count.
+            out.writeInt(n)
+            for (i in 0 until n) out.writeInt(buf[i])
+        } else {
+            out.writeInt(0)
+        }
+        val activeCount = activeWaterCells.size
+        out.writeInt(activeCount)
+        if (activeCount > 0) {
+            val buf = IntArray(activeCount)
+            val n = activeWaterCells.snapshotInto(buf)
+            out.writeInt(n)
+            for (i in 0 until n) out.writeInt(buf[i])
+        } else {
+            out.writeInt(0)
+        }
+    }
+
+    /** Replace all current state with the save read from [inp]. */
+    fun readStateFrom(inp: java.io.DataInputStream) {
+        val version = inp.readInt()
+        if (version != 1) throw java.io.IOException("Unsupported save version $version")
+        val newSeed = inp.readLong()
+        val sx = inp.readInt()
+        val sy = inp.readInt()
+        val sz = inp.readInt()
+        val waterLevel = inp.readInt()
+        val w = TerrainWorld(sx, sy, sz)
+        w.waterLevel = waterLevel
+        w.readChunksFrom(inp)
+        seed = newSeed
+        gen = VoxelTerrainGenerator.GenerationResult(
+            w, waterLevel, w.walkSurfaceY(sx / 2, sz / 2)
+        )
+
+        timeOfDay = inp.readFloat()
+        tick = inp.readLong()
+        xpValue = inp.readInt()
+        levelValue = inp.readInt()
+        nextVillagerId = inp.readInt()
+        nextAnimalId = inp.readInt()
+        nextResourceId = inp.readInt()
+        simSpeed = inp.readFloat()
+        isPaused = inp.readBoolean()
+        ambienceSpawned = inp.readBoolean()
+        rng.importState(inp.readLong())
+
+        villagers.clear()
+        animals.clear()
+        resources.clear()
+        saplings.clear()
+        campfires.clear()
+        clouds.clear()
+        fireflies.clear()
+        elementParticles.clear()
+        waterCells.clear()
+        activeWaterCells.clear()
+        waterTickAccum = 0f
+        waterFlowSteps = 0
+        accumulator = 0f
+        alpha = 1f
+
+        // Element particles
+        val pCount = inp.readInt()
+        repeat(pCount) {
+            val x = inp.readFloat(); val y = inp.readFloat(); val z = inp.readFloat()
+            val vy = inp.readFloat()
+            val kindOrd = inp.readInt()
+            val brush = inp.readInt()
+            val kind = CreateElement.entries.getOrElse(kindOrd) { CreateElement.SAND }
+            elementParticles += ElementParticle(x, y, z, vy, kind, brush)
+        }
+        // Villagers
+        val vCount = inp.readInt()
+        repeat(vCount) { villagers += VillagerAI.readState(inp, seed) }
+        // Animals
+        val aCount = inp.readInt()
+        repeat(aCount) { animals += AnimalAI.readState(inp, seed) }
+        // Resources
+        val rCount = inp.readInt()
+        val byId = HashMap<Int, ResourceNode>(rCount * 2 + 1)
+        repeat(rCount) {
+            val id = inp.readInt()
+            val kindOrd = inp.readInt()
+            val x = inp.readFloat(); val y = inp.readFloat(); val z = inp.readFloat()
+            val amount = inp.readFloat()
+            val alive = inp.readBoolean()
+            val kind = ResourceKind.entries.getOrElse(kindOrd) { ResourceKind.TREE }
+            val node = ResourceNode(id, kind, x, z, y, amount, alive)
+            resources += node
+            byId[id] = node
+        }
+        // Saplings
+        val sCount = inp.readInt()
+        repeat(sCount) {
+            val x = inp.readInt(); val z = inp.readInt(); val baseY = inp.readInt()
+            val style = inp.readInt(); val stage = inp.readInt()
+            val age = inp.readFloat()
+            val nodeId = inp.readInt()
+            val node = byId[nodeId]
+            if (node != null) {
+                val sp = Sapling(x, z, baseY, style, node)
+                sp.stage = stage
+                sp.age = age
+                saplings += sp
+            }
+        }
+        // Campfires
+        val cCount = inp.readInt()
+        repeat(cCount) {
+            val x = inp.readFloat(); val y = inp.readFloat(); val z = inp.readFloat()
+            campfires += Vec3(x, y, z)
+        }
+        // Clouds
+        val clCount = inp.readInt()
+        repeat(clCount) {
+            val x = inp.readFloat(); val z = inp.readFloat(); val y = inp.readFloat()
+            val scale = inp.readFloat(); val speed = inp.readFloat(); val cseed = inp.readFloat()
+            clouds += Cloud(x, z, y, scale, speed, cseed)
+        }
+        // Fireflies
+        val fCount = inp.readInt()
+        repeat(fCount) {
+            val x = inp.readFloat(); val y = inp.readFloat(); val z = inp.readFloat()
+            val phase = inp.readFloat(); val speed = inp.readFloat()
+            fireflies += Firefly(x, y, z, phase, speed)
+        }
+        // Water cells
+        inp.readInt() // declared count
+        val wc = inp.readInt()
+        repeat(wc) { waterCells.add(inp.readInt()) }
+        inp.readInt() // declared active count
+        val ac = inp.readInt()
+        repeat(ac) { activeWaterCells.add(inp.readInt()) }
+
+        captureSnapshot()
+        prevVillagers = nextVillagers
+        prevAnimals = nextAnimals
     }
 
     /** Convenience for HUD. */

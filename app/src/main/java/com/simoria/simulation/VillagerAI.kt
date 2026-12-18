@@ -21,20 +21,14 @@ class VillagerAI(
     private val rng: RngLite
 ) {
     var state: VillagerState = VillagerState.WANDER
-        private set
 
     var hunger: Float = 0.35f
-        private set
     var energy: Float = 0.85f
-        private set
     var health: Float = 1f
-        private set
 
     var yaw: Float = rng.nextFloat() * 360f
     var moving: Boolean = false
-        private set
     var bobPhase: Float = rng.nextFloat() * 6.28f
-        private set
 
     var targetX: Float = x
     var targetZ: Float = z
@@ -276,11 +270,62 @@ class VillagerAI(
         targetX += dx
         targetZ += dz
     }
+
+    // --- Save/load -------------------------------------------------------
+    fun writeState(out: java.io.DataOutputStream) {
+        out.writeInt(id)
+        out.writeFloat(x); out.writeFloat(y); out.writeFloat(z)
+        out.writeFloat(yaw)
+        out.writeInt(state.ordinal)
+        out.writeFloat(hunger); out.writeFloat(energy); out.writeFloat(health)
+        out.writeBoolean(moving)
+        out.writeFloat(bobPhase)
+        out.writeFloat(targetX); out.writeFloat(targetZ)
+        out.writeFloat(stateTimer); out.writeFloat(gatherTimer)
+        out.writeFloat(homeX); out.writeFloat(homeZ)
+        out.writeFloat(preferredWood)
+        out.writeLong(rng.exportState())
+    }
+
+    companion object {
+        fun readState(inp: java.io.DataInputStream, seed: Long): VillagerAI {
+            val id = inp.readInt()
+            val x = inp.readFloat(); val y = inp.readFloat(); val z = inp.readFloat()
+            val yaw = inp.readFloat()
+            val stateOrd = inp.readInt()
+            val hunger = inp.readFloat(); val energy = inp.readFloat(); val health = inp.readFloat()
+            val moving = inp.readBoolean()
+            val bobPhase = inp.readFloat()
+            val targetX = inp.readFloat(); val targetZ = inp.readFloat()
+            val stateTimer = inp.readFloat(); val gatherTimer = inp.readFloat()
+            val homeX = inp.readFloat(); val homeZ = inp.readFloat()
+            val preferredWood = inp.readFloat()
+            val rngState = inp.readLong()
+            val rng = RngLite(seed + 5000L + id * 97L)
+            rng.importState(rngState)
+            val v = VillagerAI(id, x, z, y, rng)
+            v.state = VillagerState.entries.getOrElse(stateOrd) { VillagerState.WANDER }
+            v.hunger = hunger; v.energy = energy; v.health = health
+            v.moving = moving; v.bobPhase = bobPhase
+            v.yaw = yaw
+            v.targetX = targetX; v.targetZ = targetZ
+            v.stateTimer = stateTimer; v.gatherTimer = gatherTimer
+            v.homeX = homeX; v.homeZ = homeZ
+            v.preferredWood = preferredWood
+            return v
+        }
+    }
 }
 
 /** Tiny local RNG so AI does not depend on world package. */
 class RngLite(seed: Long) {
     private var state = if (seed == 0L) 0x9E3779B97F4A7C15UL.toLong() else seed
+
+    fun exportState(): Long = state
+
+    fun importState(v: Long) {
+        state = if (v == 0L) 0x9E3779B97F4A7C15UL.toLong() else v
+    }
 
     fun nextFloat(): Float {
         var x = state

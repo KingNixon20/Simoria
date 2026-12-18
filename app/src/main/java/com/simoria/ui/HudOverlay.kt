@@ -41,6 +41,7 @@ import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.simoria.simulation.CreateElement
+import com.simoria.simulation.TerrainTool
 
 // --- Retro 16-bit palette ------------------------------------------------
 private val RetroBlack = Color(0xFF05060A)
@@ -72,6 +73,8 @@ private val MoonPalette = mapOf('A' to Color(0xFFBFD8FF))
 private val StarPalette = mapOf('A' to Gold, 'B' to Cream)
 private val CrownPalette = mapOf('A' to Gold, 'B' to Color(0xFFC98A22))
 private val BoltPalette = mapOf('A' to Sage, 'B' to Cream)
+private val SpeedPalette = mapOf('A' to Amber, 'B' to Cream)
+private val TerrainPalette = mapOf('A' to Color(0xFFD9A56B), 'B' to Color(0xFF8C5F36))
 
 // --- 8×8 pixel-art sprites ----------------------------------------------
 private val SPR_SAND = listOf(
@@ -224,8 +227,58 @@ private val SPR_BOLT = listOf(
     ".AA.....",
     "........"
 )
+private val SPR_TERRAIN = listOf(
+    "........",
+    "...AA...",
+    "..AAAA..",
+    ".AAABAA.",
+    "AAABBBAA",
+    "AABBBBBA",
+    "BBBBBBBB",
+    "........"
+)
+private val SPR_SMOOTH = listOf(
+    "........",
+    "........",
+    ".AA..AA.",
+    "A..AA..A",
+    "........",
+    ".AA..AA.",
+    "A..AA..A",
+    "........"
+)
+private val SPR_RAISE = listOf(
+    "...AA...",
+    "..AAAA..",
+    ".AAAAAA.",
+    "...AA...",
+    "...AA...",
+    "...AA...",
+    ".BBBBBB.",
+    "........"
+)
+private val SPR_LOWER = listOf(
+    "...AA...",
+    "...AA...",
+    "...AA...",
+    ".AAAAAA.",
+    "..AAAA..",
+    "...AA...",
+    ".BBBBBB.",
+    "........"
+)
+private val SPR_REMOVE = listOf(
+    "........",
+    ".AA..AA.",
+    "..AAAA..",
+    "...AA...",
+    "...AA...",
+    "..AAAA..",
+    ".AA..AA.",
+    "........"
+)
 
-private enum class HudIcon { CREATE, PLAY, PAUSE, FAST, NEW, RESET }
+private enum class HudIcon { CREATE, TERRAIN, PLAY, PAUSE, FAST, NEW, RESET, WATER }
 
 /**
  * Retro 16-bit HUD:
@@ -247,16 +300,24 @@ fun HudOverlay(
     villagerCount: Int,
     animalCount: Int,
     treesAlive: Int,
+    waterQualityLabel: String,
+    fps: Float,
     statusHint: String,
+    onSaveWorld: () -> Unit,
     createMode: Boolean,
+    terrainMode: Boolean,
     selectedElement: CreateElement,
+    selectedTerrainTool: TerrainTool,
     brushSize: Int,
     onBrushSizeChange: (Int) -> Unit,
     onResetAnchor: () -> Unit,
     onRegenerate: () -> Unit,
     onCycleSpeed: () -> Unit,
+    onCycleWaterQuality: () -> Unit,
     onCreateToggle: () -> Unit,
+    onTerrainToggle: () -> Unit,
     onSelectElement: (CreateElement) -> Unit,
+    onSelectTerrainTool: (TerrainTool) -> Unit,
     modifier: Modifier = Modifier
 ) {
     Box(modifier = modifier.fillMaxSize()) {
@@ -269,13 +330,16 @@ fun HudOverlay(
                 .padding(horizontal = 6.dp, vertical = 6.dp),
             isPlaced = isPlaced,
             freeMode = freeMode,
+            simSpeedLabel = simSpeedLabel,
             dayPhase = dayPhase,
             xp = xp,
             level = level,
             tickSpeedLabel = tickSpeedLabel,
             villagerCount = villagerCount,
             animalCount = animalCount,
-            treesAlive = treesAlive
+            treesAlive = treesAlive,
+            fps = fps,
+            onSaveWorld = onSaveWorld
         )
 
         // --- Bottom stack: hint → create tray → control dock --------------
@@ -305,6 +369,7 @@ fun HudOverlay(
                         } else {
                             "TAP THE TERRAIN TO PLACE ${selectedElement.label}"
                         }
+                        terrainMode -> selectedTerrainTool.hint
                         freeMode -> "DRAG: ORBIT  ·  2-FINGER: PAN  ·  PINCH: ZOOM"
                         !isPlaced -> statusHint.uppercase()
                         else -> "PINCH: SCALE  ·  TWIST: ROTATE  ·  TAP: NUDGE"
@@ -324,14 +389,25 @@ fun HudOverlay(
                     onBrushSizeChange = onBrushSizeChange,
                     onSelectElement = onSelectElement
                 )
+            } else if (terrainMode) {
+                TerrainTrayPanel(
+                    selectedTool = selectedTerrainTool,
+                    brushSize = brushSize,
+                    onBrushSizeChange = onBrushSizeChange,
+                    onSelectTool = onSelectTerrainTool
+                )
             }
 
             BottomControlBar(
                 freeMode = freeMode,
                 createMode = createMode,
+                terrainMode = terrainMode,
                 simSpeedLabel = simSpeedLabel,
                 onCreateToggle = onCreateToggle,
+                onTerrainToggle = onTerrainToggle,
                 onCycleSpeed = onCycleSpeed,
+                waterQualityLabel = waterQualityLabel,
+                onCycleWaterQuality = onCycleWaterQuality,
                 onRegenerate = onRegenerate,
                 onResetAnchor = onResetAnchor
             )
@@ -344,14 +420,22 @@ private fun TopStatsBar(
     modifier: Modifier,
     isPlaced: Boolean,
     freeMode: Boolean,
+    simSpeedLabel: String,
     dayPhase: Float,
     xp: Int,
     level: Int,
     tickSpeedLabel: String,
     villagerCount: Int,
     animalCount: Int,
-    treesAlive: Int
+    treesAlive: Int,
+    fps: Float,
+    onSaveWorld: () -> Unit
 ) {
+    val speedSprite = when (simSpeedLabel) {
+        "PAUSE" -> SPR_PAUSE
+        "2×" -> SPR_FAST
+        else -> SPR_PLAY
+    }
     val safePhase = ((dayPhase % 1f) + 1f) % 1f
     val totalMinutes = (safePhase * 1440f).toInt()
     val hh = (totalMinutes / 60) % 24
@@ -404,6 +488,15 @@ private fun TopStatsBar(
                 CellDivider()
                 StatCell(
                     modifier = Modifier.weight(1f),
+                    sprite = speedSprite,
+                    palette = SpeedPalette,
+                    label = "SPEED",
+                    value = simSpeedLabel,
+                    accent = Amber
+                )
+                CellDivider()
+                StatCell(
+                    modifier = Modifier.weight(1f),
                     sprite = SPR_BOLT,
                     palette = BoltPalette,
                     label = "TICK",
@@ -421,27 +514,64 @@ private fun TopStatsBar(
             )
         }
         Spacer(Modifier.height(4.dp))
-        Box(
-            modifier = Modifier
-                .pixelPanel(
-                    bg = RetroPanelDark,
-                    hi = RetroHi.copy(alpha = 0.7f),
-                    shadow = RetroShadow,
-                    borderWidth = 2.dp
-                )
-                .padding(horizontal = 12.dp, vertical = 2.dp)
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            PixelText(
-                text = if (isPlaced || freeMode) {
-                    "V$villagerCount  A$animalCount  T$treesAlive"
-                } else {
-                    "SURFACE"
-                },
-                color = Cream.copy(alpha = 0.82f),
-                fontSize = 7.5.sp,
-                letterSpacing = 1.2.sp
-            )
+            Box(
+                modifier = Modifier
+                    .pixelPanel(
+                        bg = RetroPanelDark,
+                        hi = RetroHi.copy(alpha = 0.7f),
+                        shadow = RetroShadow,
+                        borderWidth = 2.dp
+                    )
+                    .padding(horizontal = 12.dp, vertical = 2.dp)
+            ) {
+                PixelText(
+                    text = if (isPlaced || freeMode) {
+                        val fpsLabel = if (fps > 0f) "  ${fps.toInt()}FPS" else ""
+                        "V$villagerCount  A$animalCount  T$treesAlive$fpsLabel"
+                    } else {
+                        "SURFACE"
+                    },
+                    color = Cream.copy(alpha = 0.82f),
+                    fontSize = 7.5.sp,
+                    letterSpacing = 1.2.sp
+                )
+            }
+            if (isPlaced || freeMode) {
+                SavePillButton(onClick = onSaveWorld)
+            }
         }
+    }
+}
+
+@Composable
+private fun SavePillButton(onClick: () -> Unit) {
+    val interaction = remember { MutableInteractionSource() }
+    Box(
+        modifier = Modifier
+            .pixelPanel(
+                bg = Color(0xFF1A2333),
+                hi = Gold,
+                shadow = RetroShadow,
+                borderWidth = 2.dp
+            )
+            .clickable(
+                interactionSource = interaction,
+                indication = null,
+                onClick = onClick
+            )
+            .padding(horizontal = 10.dp, vertical = 2.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        PixelText(
+            text = "SAVE",
+            color = Gold,
+            fontSize = 7.5.sp,
+            letterSpacing = 1.4.sp
+        )
     }
 }
 
@@ -518,9 +648,13 @@ private fun PixelProgressBar(
 private fun BottomControlBar(
     freeMode: Boolean,
     createMode: Boolean,
+    terrainMode: Boolean,
     simSpeedLabel: String,
+    waterQualityLabel: String,
     onCreateToggle: () -> Unit,
+    onTerrainToggle: () -> Unit,
     onCycleSpeed: () -> Unit,
+    onCycleWaterQuality: () -> Unit,
     onRegenerate: () -> Unit,
     onResetAnchor: () -> Unit
 ) {
@@ -548,11 +682,25 @@ private fun BottomControlBar(
                 onClick = onCreateToggle
             )
             SquareTileButton(
+                icon = HudIcon.TERRAIN,
+                label = if (terrainMode) "DONE" else "TERRAIN",
+                tint = Color(0xFFD9A56B),
+                active = terrainMode,
+                onClick = onTerrainToggle
+            )
+            SquareTileButton(
                 icon = speedIcon,
                 label = simSpeedLabel,
                 tint = Amber,
                 active = simSpeedLabel != "1×",
                 onClick = onCycleSpeed
+            )
+            SquareTileButton(
+                icon = HudIcon.WATER,
+                label = "W:$waterQualityLabel",
+                tint = Color(0xFF6BC4F5),
+                active = waterQualityLabel != "MED",
+                onClick = onCycleWaterQuality
             )
             SquareTileButton(
                 icon = HudIcon.NEW,
@@ -636,6 +784,114 @@ private fun CreateTrayPanel(
                 )
             }
         }
+    }
+}
+
+@Composable
+private fun TerrainTrayPanel(
+    selectedTool: TerrainTool,
+    brushSize: Int,
+    onBrushSizeChange: (Int) -> Unit,
+    onSelectTool: (TerrainTool) -> Unit
+) {
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .pixelPanel(bg = RetroPanelDark, hi = RetroHi, shadow = RetroShadow, borderWidth = 3.dp)
+            .padding(vertical = 8.dp)
+    ) {
+        Column(modifier = Modifier.fillMaxWidth()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(66.dp)
+                    .padding(horizontal = 8.dp),
+                horizontalArrangement = Arrangement.SpaceEvenly,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                TerrainTool.entries.forEach { tool ->
+                    TerrainSquareButton(
+                        tool = tool,
+                        selected = tool == selectedTool,
+                        onClick = { onSelectTool(tool) }
+                    )
+                }
+            }
+            Spacer(Modifier.height(6.dp))
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 10.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                PixelText(
+                    text = "BRUSH",
+                    color = Cream.copy(alpha = 0.75f),
+                    fontSize = 7.sp,
+                    letterSpacing = 1.2.sp
+                )
+                Spacer(Modifier.width(8.dp))
+                PixelBrushSlider(
+                    value = brushSize,
+                    min = CreateElement.MIN_BRUSH,
+                    max = CreateElement.MAX_BRUSH,
+                    onValueChange = onBrushSizeChange,
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(22.dp)
+                )
+                Spacer(Modifier.width(8.dp))
+                PixelText(
+                    text = brushSize.toString(),
+                    color = Gold,
+                    fontSize = 10.sp,
+                    letterSpacing = 0.5.sp,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.width(20.dp)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun TerrainSquareButton(
+    tool: TerrainTool,
+    selected: Boolean,
+    onClick: () -> Unit
+) {
+    val interaction = remember { MutableInteractionSource() }
+    val tint = terrainToolTint(tool)
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(2.dp)
+    ) {
+        Box(
+            modifier = Modifier
+                .size(48.dp)
+                .pixelPanel(
+                    bg = if (selected) tint.scale(0.30f) else RetroPanel,
+                    hi = if (selected) Gold else RetroHi,
+                    shadow = RetroShadow,
+                    borderWidth = 2.dp
+                )
+                .clickable(
+                    interactionSource = interaction,
+                    indication = null,
+                    onClick = onClick
+                ),
+            contentAlignment = Alignment.Center
+        ) {
+            Canvas(modifier = Modifier.size(26.dp)) {
+                drawSprite(terrainToolSprite(tool), mapOf('A' to tint, 'B' to tint.scale(0.62f)))
+            }
+        }
+        PixelText(
+            text = tool.label,
+            color = if (selected) Gold else Cream.copy(alpha = 0.78f),
+            fontSize = 5.5.sp,
+            letterSpacing = 0.5.sp
+        )
     }
 }
 
@@ -897,14 +1153,30 @@ private fun drawElementSprite(element: CreateElement, scope: DrawScope) = with(s
     }
 }
 
+private fun terrainToolSprite(tool: TerrainTool): List<String> = when (tool) {
+    TerrainTool.SMOOTH -> SPR_SMOOTH
+    TerrainTool.RAISE -> SPR_RAISE
+    TerrainTool.LOWER -> SPR_LOWER
+    TerrainTool.REMOVE -> SPR_REMOVE
+}
+
+private fun terrainToolTint(tool: TerrainTool): Color = when (tool) {
+    TerrainTool.SMOOTH -> Cyan
+    TerrainTool.RAISE -> Sage
+    TerrainTool.LOWER -> Amber
+    TerrainTool.REMOVE -> Color(0xFFE06C6C)
+}
+
 private fun DrawScope.drawHudIcon(icon: HudIcon, tint: Color) {
     val palette = mapOf('A' to tint, 'B' to tint.scale(0.62f))
     when (icon) {
         HudIcon.CREATE -> drawSprite(SPR_SAND, SandPalette)
+        HudIcon.TERRAIN -> drawSprite(SPR_TERRAIN, TerrainPalette)
         HudIcon.PLAY -> drawSprite(SPR_PLAY, palette)
         HudIcon.PAUSE -> drawSprite(SPR_PAUSE, palette)
         HudIcon.FAST -> drawSprite(SPR_FAST, palette)
         HudIcon.NEW -> drawSprite(SPR_STAR, StarPalette)
         HudIcon.RESET -> drawSprite(SPR_CROSSHAIR, palette)
+        HudIcon.WATER -> drawSprite(SPR_WATER, WaterPalette)
     }
 }

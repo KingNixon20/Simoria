@@ -178,6 +178,11 @@ object VoxelMeshBuilder {
         var idx = IntArray(6 * 1024)
         var idxSize = 0
 
+        fun reset() {
+            vertSize = 0
+            idxSize = 0
+        }
+
         fun ensureVerts(additional: Int) {
             if (vertSize + additional > verts.size) {
                 verts = verts.copyOf(maxOf(vertSize + additional, verts.size * 2))
@@ -238,6 +243,13 @@ object VoxelMeshBuilder {
     private var sigVals = FloatArray(7 * 128)
     private var sigHashes = LongArray(128)
     private var sigCount = 0
+    private var maskScratch = IntArray(0)
+    private val meshWriter = MeshWriter()
+
+    private fun maskBuffer(size: Int): IntArray {
+        if (maskScratch.size < size) maskScratch = IntArray(size)
+        return maskScratch
+    }
 
     private fun internUniformSig(attr: FloatArray): Int {
         var h = -3750763034362895579L
@@ -360,7 +372,8 @@ object VoxelMeshBuilder {
         minZ: Int,
         maxZ: Int
     ): MeshData {
-        val out = MeshWriter()
+        val out = meshWriter
+        out.reset()
         val rgba = FloatArray(4)
         val attr = FloatArray(28)
         val overlap = if (includeWater) 0f else FACE_OVERLAP
@@ -384,10 +397,10 @@ object VoxelMeshBuilder {
             val uLen = uHi - uLo
             val vLen = vHi - vLo
             if (uLen <= 0 || vLen <= 0) continue
-            val mask = IntArray(uLen * vLen)
+            val mask = maskBuffer(uLen * vLen)
 
             for (slice in sLo until sHi) {
-                java.util.Arrays.fill(mask, -1)
+                java.util.Arrays.fill(mask, 0, uLen * vLen, -1)
                 sigCount = 0
 
                 // --- Build the face mask; emit non-uniform faces directly ---
@@ -481,6 +494,49 @@ object VoxelMeshBuilder {
         return out.toMesh()
     }
 
+    /** Exact vertical bounds for a region (liquids included). */
+    private fun regionMaxY(
+        world: TerrainWorld,
+        minX: Int,
+        minZ: Int,
+        maxX: Int,
+        maxZ: Int
+    ): Int {
+        var maxY = world.waterLevel.coerceAtLeast(0)
+        for (z in minZ until maxZ) {
+            for (x in minX until maxX) {
+                val top = world.topAnyY(x, z)
+                if (top > maxY) maxY = top
+            }
+        }
+        return maxY.coerceIn(0, world.sizeY - 1)
+    }
+
+    /** Opaque terrain mesh only — water flow never triggers this pass. */
+    fun buildOpaqueRegion(
+        world: TerrainWorld,
+        minX: Int,
+        minZ: Int,
+        maxX: Int,
+        maxZ: Int
+    ): MeshData {
+        val maxY = regionMaxY(world, minX, minZ, maxX, maxZ)
+        return buildWorld(world, maxY, includeWater = false, minX, maxX, minZ, maxZ)
+    }
+
+    /** Transparent water mesh only (merged/greedy per chunk). */
+    fun buildWaterRegion(
+        world: TerrainWorld,
+        minX: Int,
+        minZ: Int,
+        maxX: Int,
+        maxZ: Int
+    ): MeshData {
+        if (world.waterBlocks == 0) return EMPTY_MESH
+        val maxY = regionMaxY(world, minX, minZ, maxX, maxZ)
+        return buildWorld(world, maxY, includeWater = true, minX, maxX, minZ, maxZ)
+    }
+
     /**
      * Build opaque + water meshes for the XZ region [minX, maxX) × [minZ, maxZ).
      * Neighbour lookups still see the full [world], so chunk seams stay closed.
@@ -492,16 +548,7 @@ object VoxelMeshBuilder {
         maxX: Int,
         maxZ: Int
     ): WorldMeshes {
-        // Exact vertical bounds for this region (liquids included) so every
-        // block in the chunk is meshed — nothing is clipped away.
-        var maxY = world.waterLevel.coerceAtLeast(0)
-        for (z in minZ until maxZ) {
-            for (x in minX until maxX) {
-                val top = world.topAnyY(x, z)
-                if (top > maxY) maxY = top
-            }
-        }
-        maxY = maxY.coerceIn(0, world.sizeY - 1)
+        val maxY = regionMaxY(world, minX, minZ, maxX, maxZ)
         val opaque = buildWorld(world, maxY, includeWater = false, minX, maxX, minZ, maxZ)
         val water = if (world.waterBlocks == 0) {
             EMPTY_MESH
@@ -594,6 +641,12 @@ object VoxelMeshBuilder {
         private var idxSize = 0
 
         fun isEmpty(): Boolean = vertSize == 0
+
+        /** Rewind for reuse so per-frame entity rebuilds allocate nothing. */
+        fun reset() {
+            vertSize = 0
+            idxSize = 0
+        }
 
         fun addBox(
             cx: Float, cy: Float, cz: Float,

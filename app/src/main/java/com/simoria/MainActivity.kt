@@ -34,8 +34,11 @@ import com.simoria.ar.ARWorldController
 import com.simoria.audio.HarmonicSynth
 import com.simoria.rendering.FreeCameraController
 import com.simoria.rendering.SceneRenderer
+import com.simoria.save.WorldStore
 import com.simoria.simulation.CreateElement
 import com.simoria.simulation.EcosystemSimulation
+import com.simoria.simulation.TerrainTool
+import com.simoria.simulation.WaterQuality
 import com.simoria.ui.HudOverlay
 import com.simoria.ui.ModeSelectScreen
 import kotlinx.coroutines.CoroutineScope
@@ -44,6 +47,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * Host activity with a startup mode choice: AR or NON-AR.
@@ -66,6 +70,9 @@ class MainActivity : ComponentActivity() {
     private lateinit var simulation: EcosystemSimulation
     private lateinit var synth: HarmonicSynth
     private lateinit var renderer: SceneRenderer
+    private lateinit var worldStore: WorldStore
+    private var saves by mutableStateOf<List<WorldStore.SaveInfo>>(emptyList())
+    private var loadedWorldName by mutableStateOf<String?>(null)
 
     private var glView: GLSurfaceView? = null
     private val uiScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
@@ -86,7 +93,11 @@ class MainActivity : ComponentActivity() {
     private var speedIndex by mutableIntStateOf(SPEED_1X)
     private var createMode by mutableStateOf(false)
     private var selectedElement by mutableStateOf(CreateElement.SAND)
+    private var terrainMode by mutableStateOf(false)
+    private var selectedTerrainTool by mutableStateOf(TerrainTool.SMOOTH)
     private var brushSize by mutableIntStateOf(CreateElement.DEFAULT_BRUSH)
+    private var waterQuality by mutableStateOf(WaterQuality.MEDIUM)
+    private var currentFps by mutableFloatStateOf(0f)
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -110,6 +121,7 @@ class MainActivity : ComponentActivity() {
 
         simulation = EcosystemSimulation()
         synth = HarmonicSynth()
+        worldStore = WorldStore(applicationContext)
 
         showModePicker()
         Log.i(TAG, "onCreate: mode picker shown")
@@ -129,12 +141,37 @@ class MainActivity : ComponentActivity() {
                 MaterialTheme(colorScheme = darkColorScheme()) {
                     ModeSelectScreen(
                         onPickAr = { enterMode(arMode = true) },
-                        onPickFree = { enterMode(arMode = false) }
+                        onPickFree = { enterMode(arMode = false) },
+                        saves = saves,
+                        loadedName = loadedWorldName,
+                        onRefreshSaves = { saves = worldStore.listSaves() },
+                        onLoadSave = { info -> loadSaveFromMenu(info) }
                     )
                 }
             }
         }
         setContentView(picker)
+    }
+
+    /** Load the picked save off the UI thread, then return to mode choice. */
+    private fun loadSaveFromMenu(info: WorldStore.SaveInfo) {
+        uiScope.launch {
+            val ok = withContext(Dispatchers.IO) {
+                runCatching { worldStore.load(info, simulation) }.isSuccess
+            }
+            if (ok) {
+                loadedWorldName = info.name
+                speedIndex = when {
+                    simulation.isPaused -> SPEED_PAUSE
+                    simulation.simSpeed >= 1.5f -> SPEED_2X
+                    else -> SPEED_1X
+                }
+                Log.i(TAG, "Loaded save '${info.name}' seed=${simulation.seed} ticks=${simulation.currentTick}")
+            } else {
+                Log.w(TAG, "Failed to load save '${info.name}'")
+            }
+            showModePicker()
+        }
     }
 
     // ------------------------------------------------------------------
@@ -159,7 +196,10 @@ class MainActivity : ComponentActivity() {
         }
 
         renderer.setCreateMode(createMode, selectedElement)
+        renderer.setTerrainMode(terrainMode, selectedTerrainTool)
         renderer.setBrushSize(brushSize)
+        renderer.setWaterQuality(waterQuality)
+        simulation.waterQuality = waterQuality
 
         val root = FrameLayout(this)
 
@@ -199,14 +239,15 @@ class MainActivity : ComponentActivity() {
                     Box(
                         Modifier
                             .fillMaxSize()
-                            .pointerInput(freeMode, isPlaced, createMode, selectedElement) {
-                                if (createMode && (isPlaced || freeMode)) {
+                            .pointerInput(freeMode, isPlaced, createMode, terrainMode, selectedElement) {
+                                if ((createMode || terrainMode) && (isPlaced || freeMode)) {
                                     awaitEachGesture {
                                         val down = awaitFirstDown(requireUnconsumed = true)
                                         val startX = down.position.x
                                         val startY = down.position.y
-                                        val pouring = selectedElement.isParticle
+                                        val pouring = createMode && selectedElement.isParticle
                                         if (pouring) renderer.beginCreateDrag(startX, startY)
+                                        var terrainDragStarted = false
                                         var moved = 0f
                                         var endX = startX
                                         var endY = startY
@@ -223,11 +264,27 @@ class MainActivity : ComponentActivity() {
                                             if (pouring) {
                                                 change.consume()
                                                 renderer.moveCreateDrag(endX, endY)
+                                            } else if (terrainMode) {
+                                                if (!terrainDragStarted &&
+                                                    moved > viewConfiguration.touchSlop
+                                                ) {
+                                                    terrainDragStarted = true
+                                                    renderer.beginTerrainDrag(startX, startY)
+                                                }
+                                                if (terrainDragStarted) {
+                                                    change.consume()
+                                                    renderer.moveTerrainDrag(endX, endY)
+                                                }
                                             }
                                         }
                                         if (pouring) renderer.endCreateDrag()
+                                        if (terrainDragStarted) renderer.endTerrainDrag()
                                         if (moved < viewConfiguration.touchSlop * 2f) {
-                                            renderer.enqueueCreateTap(endX, endY)
+                                            if (createMode) {
+                                                renderer.enqueueCreateTap(endX, endY)
+                                            } else if (terrainMode) {
+                                                renderer.enqueueTerrainTap(endX, endY)
+                                            }
                                         }
                                     }
                                 } else {
@@ -243,9 +300,9 @@ class MainActivity : ComponentActivity() {
                                     }
                                 }
                             }
-                            .pointerInput(freeMode, isPlaced, createMode) {
-                                if (createMode && (isPlaced || freeMode)) {
-                                    // Create-mode gestures are handled by the combined
+                            .pointerInput(freeMode, isPlaced, createMode, terrainMode) {
+                                if ((createMode || terrainMode) && (isPlaced || freeMode)) {
+                                    // Paint-mode gestures are handled by the combined
                                     // tap/drag pointerInput above.
                                 } else if (freeMode) {
                                     val cam = freeCamera
@@ -353,9 +410,40 @@ class MainActivity : ComponentActivity() {
                             villagerCount = villagerCount,
                             animalCount = animalCount,
                             treesAlive = treesAlive,
+                            waterQualityLabel = waterQuality.label,
+                            fps = currentFps,
                             statusHint = statusHint,
+                            onSaveWorld = {
+                                val saveName = WorldStore.defaultName(System.currentTimeMillis())
+                                glView?.queueEvent {
+                                    // Pause simulation ticking while capturing the
+                                    // full state so the file is a consistent snapshot.
+                                    val prevPaused = simulation.isPaused
+                                    simulation.isPaused = true
+                                    val info = runCatching {
+                                        worldStore.save(simulation, saveName, prevPaused)
+                                    }.getOrNull()
+                                    simulation.isPaused = prevPaused
+                                    uiScope.launch(Dispatchers.Main) {
+                                        if (info != null) {
+                                            saves = worldStore.listSaves()
+                                            statusHint = "SAVED · ${info.name}"
+                                            statusHintLockedUntil =
+                                                SystemClock.elapsedRealtime() + 2_500L
+                                            Log.i(TAG, "Saved '${info.name}' (${info.fileSizeBytes} bytes)")
+                                        } else {
+                                            statusHint = "SAVE FAILED"
+                                            statusHintLockedUntil =
+                                                SystemClock.elapsedRealtime() + 2_500L
+                                        }
+                                    }
+                                }
+                                synth.playTone(523.25f, durationMs = 180, gain = 0.08f, partials = 2)
+                            },
                             createMode = createMode,
+                            terrainMode = terrainMode,
                             selectedElement = selectedElement,
+                            selectedTerrainTool = selectedTerrainTool,
                             brushSize = brushSize,
                             onBrushSizeChange = { level ->
                                 if (level != brushSize) {
@@ -365,10 +453,25 @@ class MainActivity : ComponentActivity() {
                             },
                             onCreateToggle = {
                                 createMode = !createMode
+                                if (createMode) terrainMode = false
                                 renderer.setCreateMode(createMode, selectedElement)
-        renderer.setBrushSize(brushSize)
+                                renderer.setTerrainMode(terrainMode, selectedTerrainTool)
+                                renderer.setBrushSize(brushSize)
                                 synth.playTone(
                                     if (createMode) 440f else 294f,
+                                    durationMs = 180,
+                                    gain = 0.08f,
+                                    partials = 2
+                                )
+                            },
+                            onTerrainToggle = {
+                                terrainMode = !terrainMode
+                                if (terrainMode) createMode = false
+                                renderer.setTerrainMode(terrainMode, selectedTerrainTool)
+                                renderer.setCreateMode(createMode, selectedElement)
+                                renderer.setBrushSize(brushSize)
+                                synth.playTone(
+                                    if (terrainMode) 392f else 294f,
                                     durationMs = 180,
                                     gain = 0.08f,
                                     partials = 2
@@ -377,6 +480,11 @@ class MainActivity : ComponentActivity() {
                             onSelectElement = { element ->
                                 selectedElement = element
                                 renderer.setCreateElement(element)
+                                synth.playTone(330f, durationMs = 120, gain = 0.05f, partials = 2)
+                            },
+                            onSelectTerrainTool = { tool ->
+                                selectedTerrainTool = tool
+                                renderer.setTerrainTool(tool)
                                 synth.playTone(330f, durationMs = 120, gain = 0.05f, partials = 2)
                             },
                             onResetAnchor = {
@@ -409,6 +517,18 @@ class MainActivity : ComponentActivity() {
                                     }
                                 }
                                 synth.playTone(392.0f, durationMs = 180, gain = 0.08f, partials = 2)
+                            },
+                            onCycleWaterQuality = {
+                                val next = waterQuality.next()
+                                waterQuality = next
+                                simulation.waterQuality = next
+                                renderer.setWaterQuality(next)
+                                val msg = "Water ${next.label} · ${next.tickHz.toInt()}Hz tick · " +
+                                    "${next.meshRebuildIntervalFrames}f mesh cadence"
+                                statusHint = msg
+                                statusHintLockedUntil = SystemClock.elapsedRealtime() + 2_000L
+                                Log.i(TAG, "water quality -> $msg")
+                                synth.playTone(330.0f + next.ordinal * 55f, durationMs = 160, gain = 0.08f, partials = 2)
                             }
                         )
                     }
@@ -476,6 +596,7 @@ class MainActivity : ComponentActivity() {
                 treesAlive = simulation.hudTrees
                 xp = simulation.hudXp
                 level = simulation.hudLevel
+                currentFps = renderer.currentFps
                 if (!freeMode) {
                     val ar = arController
                     isPlaced = ar?.isPlaced == true

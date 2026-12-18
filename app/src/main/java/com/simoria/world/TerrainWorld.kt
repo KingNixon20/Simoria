@@ -39,6 +39,14 @@ class TerrainWorld(
     var waterBlocks: Int = 0
         private set
 
+    /**
+     * Bumped whenever a non-liquid terrain block changes. Precomputed
+     * downscaled masks (see WaterFieldCache) compare against this instead of
+     * scanning the grid every frame; water-only moves do NOT bump it.
+     */
+    var terrainVersion: Long = 0L
+        private set
+
     /** Highest non-air, non-liquid block per column (for placement / AI). */
     private val heightMap: ShortArray = ShortArray(sizeX * sizeZ) { -1 }
 
@@ -49,6 +57,9 @@ class TerrainWorld(
 
     /** Linear cell index used by external cell sets (e.g. water flow). */
     fun index(x: Int, y: Int, z: Int): Int = (y * sizeZ + z) * sizeX + x
+
+    /** Highest non-air, non-liquid block in column (x, z), -1 when empty. */
+    fun solidHeight(x: Int, z: Int): Int = heightMap[z * sizeX + x].toInt()
 
     fun inBounds(x: Int, y: Int, z: Int): Boolean =
         x in 0 until sizeX && y in 0 until sizeY && z in 0 until sizeZ
@@ -95,6 +106,9 @@ class TerrainWorld(
             if (oldLiquid != type.isLiquid) {
                 waterBlocks += if (type.isLiquid) 1 else -1
             }
+            val oldTerrain = oldId != 0 && !oldLiquid
+            val newTerrain = newId != 0 && !type.isLiquid
+            if (oldTerrain || newTerrain) terrainVersion++
         }
 
         val col = z * sizeX + x
@@ -161,7 +175,7 @@ class TerrainWorld(
             val yEnd = minOf(n - 1, yStart + CHUNK_Y - 1)
             for (cz in 0 until chunksZ) {
                 val zStart = cz shl CHUNK_Z_SHIFT
-                val zEnd = minOf(sizeZ, zStart + CHUNK_Z_SHIFT)
+                val zEnd = minOf(sizeZ, zStart + CHUNK_Z)
                 for (cx in 0 until chunksX) {
                     val ci = (cy * chunksZ + cz) * chunksX + cx
                     var chunk = chunks[ci]
@@ -172,7 +186,7 @@ class TerrainWorld(
                         java.util.Arrays.fill(chunk, 0.toByte())
                     }
                     val xStart = cx shl CHUNK_X_SHIFT
-                    val xEnd = minOf(sizeX, xStart + CHUNK_X_SHIFT)
+                    val xEnd = minOf(sizeX, xStart + CHUNK_X)
                     for (y in yStart..yEnd) {
                         val id = if (y == 0) baseId else fillId
                         val ly = y and (CHUNK_Y - 1)
@@ -213,6 +227,106 @@ class TerrainWorld(
                 topAnyMap[z * sizeX + x] = any.toShort()
             }
         }
+    }
+
+    /**
+     * Fast height-map rebuild from raw chunk bytes: a single linear pass over
+     * allocated chunks instead of per-column vertical scans.
+     */
+    private fun rebuildMapsFromChunks() {
+        java.util.Arrays.fill(heightMap, (-1).toShort())
+        java.util.Arrays.fill(topAnyMap, (-1).toShort())
+        var liquids = 0
+        for (ci in chunks.indices) {
+            val c = chunks[ci] ?: continue
+            val cx = ci % chunksX
+            val rem = ci / chunksX
+            val cz = rem % chunksZ
+            val cy = rem / chunksZ
+            val xBase = cx shl CHUNK_X_SHIFT
+            val yBase = cy shl CHUNK_Y_SHIFT
+            val zBase = cz shl CHUNK_Z_SHIFT
+            for (ly in 0 until CHUNK_Y) {
+                val y = yBase + ly
+                if (y >= sizeY) continue
+                val yRow = ly shl (CHUNK_X_SHIFT + CHUNK_Z_SHIFT)
+                for (lz in 0 until CHUNK_Z) {
+                    val z = zBase + lz
+                    if (z >= sizeZ) continue
+                    val row = yRow or (lz shl CHUNK_X_SHIFT)
+                    val colRow = z * sizeX
+                    for (lx in 0 until CHUNK_X) {
+                        val x = xBase + lx
+                        if (x >= sizeX) break
+                        val id = c[row or lx].toInt() and 0xFF
+                        if (id == 0) continue
+                        val col = colRow + x
+                        if (y > topAnyMap[col].toInt()) topAnyMap[col] = y.toShort()
+                        if (BlockType.fromId(id).isLiquid) {
+                            liquids++
+                        } else if (y > heightMap[col].toInt()) {
+                            heightMap[col] = y.toShort()
+                        }
+                    }
+                }
+            }
+        }
+        waterBlocks = liquids
+    }
+
+    /**
+     * Write allocated chunks as [chunkIndex, runCount, (byte value, u16 len-1)*]
+     * terminated by -1. Tiny zero-heavy runs keep saves to a few hundred KB.
+     */
+    fun writeChunksTo(out: java.io.DataOutputStream) {
+        val runVals = ByteArray(CHUNK_VOLUME)
+        val runLens = ShortArray(CHUNK_VOLUME)
+        for (ci in chunks.indices) {
+            val c = chunks[ci] ?: continue
+            var runs = 0
+            var hasData = false
+            var i = 0
+            while (i < CHUNK_VOLUME) {
+                val v = c[i]
+                if (v.toInt() != 0) hasData = true
+                var j = i + 1
+                while (j < CHUNK_VOLUME && c[j] == v) j++
+                runVals[runs] = v
+                runLens[runs] = (j - i - 1).toShort()
+                runs++
+                i = j
+            }
+            if (!hasData) continue
+            out.writeInt(ci)
+            out.writeInt(runs)
+            for (r in 0 until runs) {
+                out.writeByte(runVals[r].toInt())
+                out.writeShort(runLens[r].toInt())
+            }
+        }
+        out.writeInt(-1)
+    }
+
+    fun readChunksFrom(inp: java.io.DataInputStream) {
+        java.util.Arrays.fill(chunks, null)
+        while (true) {
+            val ci = inp.readInt()
+            if (ci < 0) break
+            if (ci >= chunks.size) throw java.io.IOException("Bad chunk index $ci")
+            val runs = inp.readInt()
+            val c = ByteArray(CHUNK_VOLUME)
+            var pos = 0
+            for (r in 0 until runs) {
+                val v = inp.readByte()
+                val len = (inp.readShort().toInt() and 0xFFFF) + 1
+                val end = (pos + len).coerceAtMost(CHUNK_VOLUME)
+                java.util.Arrays.fill(c, pos, end, v)
+                pos = end
+            }
+            chunks[ci] = c
+        }
+        rebuildMapsFromChunks()
+        terrainVersion++
     }
 
     /** Surface height (top solid y) at column, or -1 if empty. */

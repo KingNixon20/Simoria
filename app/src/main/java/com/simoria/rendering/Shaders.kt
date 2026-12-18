@@ -50,7 +50,6 @@ uniform vec3 uEmissive;
 uniform float uEmissiveBoost;
 uniform float uAlpha;
 uniform float uTime;
-uniform float uWaterPass;
 uniform float uVoxelTerrain;
 
 uniform sampler2D uShadowMap;
@@ -135,18 +134,100 @@ void main() {
     float breathe = 0.82 + 0.18 * sin(uTime * 2.1);
     vec3 emissive = uEmissive * (uEmissiveBoost * breathe);
 
-    // Deep saturated water with sun shimmer + glint
-    if (uWaterPass > 0.5) {
-        float shimmer = sin(vWorldPos.x * 7.0 + uTime * 1.8) * cos(vWorldPos.z * 6.5 - uTime * 1.3);
-        lit += vec3(0.05, 0.13, 0.18) * shimmer * shadow;
-        float glint = pow(max(shimmer, 0.0), 8.0);
-        lit += uLightColor * glint * 0.32 * shadow;
-        lit = mix(lit, lit * vec3(0.90, 1.0, 1.08), 0.45);
-    }
-
     vec3 color = lit + emissive;
     float alpha = clamp(vColor.a * uAlpha, 0.0, 1.0);
     fragColor = vec4(color, alpha);
+}
+""".trimIndent()
+
+    /**
+     * Dedicated mobile-friendly water pass:
+     *  - no shadow-map PCF loop, no voxel-detail hash, no discard/branching
+     *  - mediump fragment math (world-space coords are small and stable)
+     *  - one texture lookup into the precomputed downscaled terrain field
+     *    (R = basin depth, G = shore proximity) for bright shallow shoreline
+     *    and deeper blue basins — precomputed once per seed, not per frame
+     *  - animated ripple at render rate so a slower 15–30 Hz sim tick still
+     *    reads as continuously flowing water
+     * Vertex stays highp: local voxel positions reach ~2000 units.
+     */
+    val WATER_VERTEX = """
+#version 300 es
+precision highp float;
+layout(location = 0) in vec3 aPos;
+layout(location = 1) in vec3 aNormal;
+layout(location = 2) in vec4 aColor;
+
+uniform mat4 uMvp;
+uniform mat4 uModel;
+uniform vec2 uInvWorldSize;
+
+out vec3 vWorldPos;
+out vec3 vNormal;
+out vec4 vColor;
+out vec2 vFieldUv;
+
+void main() {
+    vec4 world = uModel * vec4(aPos, 1.0);
+    vWorldPos = world.xyz;
+    vNormal = normalize(mat3(uModel) * aNormal);
+    vColor = aColor;
+    vFieldUv = aPos.xz * uInvWorldSize;
+    gl_Position = uMvp * vec4(aPos, 1.0);
+}
+""".trimIndent()
+
+    val WATER_FRAGMENT = """
+#version 300 es
+precision mediump float;
+
+in vec3 vWorldPos;
+in vec3 vNormal;
+in vec4 vColor;
+in vec2 vFieldUv;
+
+uniform vec3 uLightDir;
+uniform vec3 uLightColor;
+uniform float uAmbient;
+uniform vec3 uSkyTint;
+uniform float uTime;
+uniform float uAlpha;
+uniform float uFieldOn;
+uniform sampler2D uWaterField;
+
+out vec4 fragColor;
+
+void main() {
+    vec3 n = normalize(vNormal);
+    vec3 l = normalize(uLightDir);
+    float ndl = max(dot(n, l), 0.0);
+    float wrap = ndl * 0.68 + 0.32;
+
+    // Precomputed downscaled field: R = basin depth, G = shore proximity.
+    vec3 field = texture(uWaterField, vFieldUv).rgb * uFieldOn;
+    float depth = field.r;
+    float shore = field.g;
+
+    // Bright sunlit tabletop water: turquoise near shores, rich blue deeper.
+    vec3 deepColor = vColor.rgb;
+    vec3 shallowColor = vec3(0.30, 0.72, 0.94);
+    vec3 albedo = mix(deepColor, shallowColor, shore * 0.62);
+    albedo *= mix(1.0, 0.86, depth);
+
+    vec3 skyFill = uSkyTint * 0.56 + vec3(0.12, 0.13, 0.15);
+    vec3 ambientLight = skyFill * uAmbient;
+    vec3 sunLight = uLightColor * (0.32 + 0.68 * wrap);
+    vec3 lit = albedo * (ambientLight + sunLight);
+
+    // Shader-driven flow ripple (visual interpolation between slow sim ticks)
+    float w1 = sin(vWorldPos.x * 21.0 + vWorldPos.z * 17.0 + uTime * 2.1);
+    float w2 = cos(vWorldPos.z * 24.0 - vWorldPos.x * 19.0 - uTime * 1.7);
+    float shimmer = (w1 + w2) * 0.5;
+    lit += vec3(0.05, 0.13, 0.18) * shimmer;
+    lit += uLightColor * (pow(max(shimmer, 0.0), 8.0) * 0.28);
+    lit += vec3(0.02, 0.08, 0.10) * 0.25;
+
+    fragColor = vec4(lit, clamp(vColor.a * uAlpha, 0.0, 1.0));
 }
 """.trimIndent()
 
