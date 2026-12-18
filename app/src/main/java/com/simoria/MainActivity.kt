@@ -306,7 +306,8 @@ class MainActivity : ComponentActivity() {
                                 synth.playTone(220f, durationMs = 320, gain = 0.10f, partials = 2)
                             },
                             onRegenerate = {
-                                simulation.regenerate()
+                                // Simulation state is owned by the GL thread
+                                glView?.queueEvent { simulation.regenerate() }
                                 synth.playTone(293.66f, durationMs = 420, gain = 0.12f, partials = 3)
                             },
                             onCycleSpeed = {
@@ -371,11 +372,12 @@ class MainActivity : ComponentActivity() {
     private fun startHudPolling() {
         uiScope.launch {
             while (true) {
-                val snap = simulation.snapshot()
-                dayPhase = snap.timeOfDay
-                villagerCount = snap.villagers.size
-                animalCount = snap.animals.size
-                treesAlive = snap.treesAlive
+                // Read published scalar stats only — never touch the live
+                // simulation lists from the UI thread.
+                dayPhase = simulation.hudTimeOfDay
+                villagerCount = simulation.hudVillagers
+                animalCount = simulation.hudAnimals
+                treesAlive = simulation.hudTrees
                 if (!freeMode) {
                     val ar = arController
                     isPlaced = ar?.isPlaced == true

@@ -80,6 +80,11 @@ class EcosystemSimulation(
 
     private var tick: Long = 0
     private var timeOfDay: Float = 0.28f // start mid-morning
+    // Thread-safe HUD stats published from the GL thread (captureSnapshot)
+    @Volatile private var hudTimeOfDayValue: Float = 0.28f
+    @Volatile private var hudVillagersValue: Int = 0
+    @Volatile private var hudAnimalsValue: Int = 0
+    @Volatile private var hudTreesValue: Int = 0
     private var accumulator: Float = 0f
     private var waterFlowAccum: Float = 0f
     private var ambienceSpawned: Boolean = false
@@ -769,6 +774,10 @@ class EcosystemSimulation(
     private fun captureSnapshot() {
         prevVillagers = nextVillagers
         prevAnimals = nextAnimals
+        hudTimeOfDayValue = timeOfDay
+        hudVillagersValue = villagers.count { it.isAlive }
+        hudAnimalsValue = animals.count { it.isAlive }
+        hudTreesValue = resources.count { it.kind == ResourceKind.TREE && it.alive }
 
         nextVillagers = villagers.map {
             VillagerSnapshot(
@@ -971,4 +980,10 @@ class EcosystemSimulation(
     val currentTick: Long get() = tick
     val villagerCount: Int get() = villagers.count { it.isAlive }
     val animalCount: Int get() = animals.count { it.isAlive }
+
+    /** Thread-safe HUD reads (safe from the UI thread while the GL thread ticks). */
+    val hudTimeOfDay: Float get() = hudTimeOfDayValue
+    val hudVillagers: Int get() = hudVillagersValue
+    val hudAnimals: Int get() = hudAnimalsValue
+    val hudTrees: Int get() = hudTreesValue
 }

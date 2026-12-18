@@ -45,6 +45,7 @@ class HarmonicSynth(
         ensureTrack()
     }
 
+    @Synchronized
     private fun ensureTrack(): AudioTrack? {
         if (released) return null
         if (track != null) return track
@@ -115,6 +116,7 @@ class HarmonicSynth(
      * Render a single tone (additive sine partials + ADSR-ish envelope)
      * and push it to the AudioTrack.
      */
+    @Synchronized
     fun playTone(
         freq: Float,
         durationMs: Long = 600,
@@ -150,6 +152,7 @@ class HarmonicSynth(
         return buf
     }
 
+    @Synchronized
     private fun writeBuffer(mono: FloatArray) {
         if (released || mono.isEmpty()) return
         val t = ensureTrack() ?: return
@@ -171,6 +174,7 @@ class HarmonicSynth(
         }
     }
 
+    @Synchronized
     fun release() {
         released = true
         mainHandler.post {
