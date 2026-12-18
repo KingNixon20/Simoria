@@ -70,6 +70,7 @@ object NativeSim {
     const val H_DIRTY_PENDING = 144
     const val H_ACTIVE_ENTITIES = 148
     const val H_UPLOAD_MS = 152
+    const val H_TERRAIN_REVISION = 156
 
     @JvmStatic external fun nativeCreate(
         seed: Long, sizeX: Int, sizeY: Int, sizeZ: Int, startWorker: Boolean
@@ -80,6 +81,7 @@ object NativeSim {
         handle: Long, seed: Long, sizeX: Int, sizeY: Int, sizeZ: Int, waterLevel: Int
     )
 
+    @JvmStatic external fun nativeSetActivityActive(handle: Long, active: Boolean)
     @JvmStatic external fun nativeSetPaused(handle: Long, paused: Boolean)
     @JvmStatic external fun nativeSetSimSpeed(handle: Long, speed: Float)
     @JvmStatic external fun nativeSetTickHz(handle: Long, hz: Float)
@@ -113,6 +115,17 @@ object NativeSim {
     @JvmStatic external fun nativeInteract(handle: Long, worldX: Float, worldZ: Float)
     @JvmStatic external fun nativeSkipDay(handle: Long)
     @JvmStatic external fun nativeSkipNight(handle: Long)
+
+    @JvmStatic external fun nativeGenerateTerrain(handle: Long)
+    @JvmStatic external fun nativeTerrainRevision(handle: Long): Int
+    @JvmStatic external fun nativeTerrainChunkCount(handle: Long): Int
+    @JvmStatic external fun nativeDownloadTerrainChunks(
+        handle: Long, directBuffer: java.nio.ByteBuffer, startOrdinal: Int, maxChunks: Int
+    ): Int
+    @JvmStatic external fun nativeDownloadColumnMaps(
+        handle: Long, heightBuffer: java.nio.ByteBuffer, topBuffer: java.nio.ByteBuffer,
+        startCol: Int, count: Int
+    )
 
     @JvmStatic external fun nativeUploadChunks(
         handle: Long, directBuffer: java.nio.ByteBuffer, count: Int

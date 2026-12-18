@@ -35,6 +35,12 @@ Java_com_simoria_nativebridge_NativeSim_nativeReset(
 }
 
 JNIEXPORT void JNICALL
+Java_com_simoria_nativebridge_NativeSim_nativeSetActivityActive(
+    JNIEnv*, jclass, jlong handle, jboolean active) {
+    if (auto* s = simFrom(handle)) s->setActivityActive(active == JNI_TRUE);
+}
+
+JNIEXPORT void JNICALL
 Java_com_simoria_nativebridge_NativeSim_nativeSetPaused(
     JNIEnv*, jclass, jlong handle, jboolean paused) {
     if (auto* s = simFrom(handle)) s->setPaused(paused == JNI_TRUE);
@@ -130,6 +136,49 @@ Java_com_simoria_nativebridge_NativeSim_nativeSkipDay(JNIEnv*, jclass, jlong han
 JNIEXPORT void JNICALL
 Java_com_simoria_nativebridge_NativeSim_nativeSkipNight(JNIEnv*, jclass, jlong handle) {
     if (auto* s = simFrom(handle)) s->enqueueSkip(false);
+}
+
+JNIEXPORT void JNICALL
+Java_com_simoria_nativebridge_NativeSim_nativeGenerateTerrain(JNIEnv*, jclass, jlong handle) {
+    if (auto* s = simFrom(handle)) s->enqueueGenerateTerrain();
+}
+
+JNIEXPORT jint JNICALL
+Java_com_simoria_nativebridge_NativeSim_nativeTerrainRevision(JNIEnv*, jclass, jlong handle) {
+    auto* s = simFrom(handle);
+    return s ? s->terrainRevision() : 0;
+}
+
+JNIEXPORT jint JNICALL
+Java_com_simoria_nativebridge_NativeSim_nativeTerrainChunkCount(JNIEnv*, jclass, jlong handle) {
+    auto* s = simFrom(handle);
+    return s ? s->terrainChunkCount() : 0;
+}
+
+JNIEXPORT jint JNICALL
+Java_com_simoria_nativebridge_NativeSim_nativeDownloadTerrainChunks(
+    JNIEnv* env, jclass, jlong handle, jobject directBuffer, jint startOrdinal, jint maxChunks) {
+    auto* s = simFrom(handle);
+    if (!s || !directBuffer || maxChunks <= 0) return 0;
+    auto* ptr = static_cast<uint8_t*>(env->GetDirectBufferAddress(directBuffer));
+    jlong cap = env->GetDirectBufferCapacity(directBuffer);
+    if (!ptr || cap < static_cast<jlong>(maxChunks) * sim::kDirtyEntryBytes) return 0;
+    return s->downloadTerrainChunks(ptr, startOrdinal, maxChunks);
+}
+
+JNIEXPORT void JNICALL
+Java_com_simoria_nativebridge_NativeSim_nativeDownloadColumnMaps(
+    JNIEnv* env, jclass, jlong handle, jobject heightBuffer, jobject topBuffer,
+    jint startCol, jint count) {
+    auto* s = simFrom(handle);
+    if (!s || !heightBuffer || !topBuffer || count <= 0) return;
+    auto* hPtr = static_cast<int16_t*>(env->GetDirectBufferAddress(heightBuffer));
+    auto* tPtr = static_cast<int16_t*>(env->GetDirectBufferAddress(topBuffer));
+    jlong hCap = env->GetDirectBufferCapacity(heightBuffer);
+    jlong tCap = env->GetDirectBufferCapacity(topBuffer);
+    if (!hPtr || !tPtr || hCap < static_cast<jlong>(count) * 2 ||
+        tCap < static_cast<jlong>(count) * 2) return;
+    s->downloadColumnMaps(hPtr, tPtr, startCol, count);
 }
 
 JNIEXPORT void JNICALL

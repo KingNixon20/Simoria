@@ -185,6 +185,7 @@ class MainActivity : ComponentActivity() {
 
     private fun enterMode(arMode: Boolean) {
         freeMode = !arMode
+        simulation.setActivityActive(true)
         Log.i(TAG, "enterMode: freeMode=$freeMode")
 
         if (arMode) {
@@ -542,6 +543,12 @@ class MainActivity : ComponentActivity() {
                                 renderer.setTerrainTool(tool)
                                 synth.playTone(330f, durationMs = 120, gain = 0.05f, partials = 2)
                             },
+                            onGenerateTerrain = {
+                                glView?.queueEvent { simulation.generateTerrain() }
+                                statusHint = "GENERATING TERRAIN"
+                                statusHintLockedUntil = SystemClock.elapsedRealtime() + 3_000L
+                                synth.playTone(440f, durationMs = 260, gain = 0.09f, partials = 3)
+                            },
                             onResetAnchor = {
                                 if (freeMode) {
                                     freeCamera?.reset()
@@ -693,6 +700,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        if (glView != null) simulation.setActivityActive(true)
         if (!freeMode) {
             val ar = arController
             if (ar != null) {
@@ -708,6 +716,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onPause() {
+        simulation.setActivityActive(false)
         glView?.onPause()
         if (!freeMode) {
             arController?.pause()

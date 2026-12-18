@@ -268,4 +268,88 @@ void VoxelWorld::uploadChunks(const uint8_t* packed, int count) {
     rebuildMapsFromChunks();
 }
 
+
+void VoxelWorld::clearAllDirty() {
+    std::fill(dirtyFlags_.get(), dirtyFlags_.get() + totalChunks_, uint8_t(0));
+    dirtyCount_ = 0;
+}
+
+void VoxelWorld::buildTerrain(const int16_t* heights, const uint8_t* topIds) {
+    clearAllChunks();
+    int maxCy = chunksY_ - 1;
+    for (int cz = 0; cz < chunksZ_; ++cz) {
+        int zStart = cz << kChunkZShift;
+        int zEnd = std::min(sz_, zStart + kChunkZ);
+        for (int cx = 0; cx < chunksX_; ++cx) {
+            int xStart = cx << kChunkXShift;
+            int xEnd = std::min(sx_, xStart + kChunkX);
+            int maxH = 0;
+            for (int z = zStart; z < zEnd; ++z) {
+                size_t row = static_cast<size_t>(z) * sx_;
+                for (int x = xStart; x < xEnd; ++x) {
+                    int h = heights[row + x];
+                    if (h > maxH) maxH = h;
+                }
+            }
+            if (maxH < 1) continue;
+            int topCy = std::min(maxCy, maxH >> kChunkYShift);
+            for (int cy = 0; cy <= topCy; ++cy) {
+                int ci = (cy * chunksZ_ + cz) * chunksX_ + cx;
+                int slot = allocChunk();
+                if (slot < 0) return;
+                chunkMap_[ci] = slot;
+                uint8_t* c = chunkBytesBySlot(slot);
+                int yBase = cy << kChunkYShift;
+                int yEnd = std::min(sy_ - 1, yBase + kChunkY - 1);
+                for (int lz = 0; lz < kChunkZ; ++lz) {
+                    int z = zStart + lz;
+                    if (z >= sz_) break;
+                    int rowBase = lz << kChunkXShift;
+                    size_t colRow = static_cast<size_t>(z) * sx_;
+                    for (int lx = 0; lx < kChunkX; ++lx) {
+                        int x = xStart + lx;
+                        if (x >= sx_) break;
+                        int h = heights[colRow + x];
+                        uint8_t top = topIds[colRow + x];
+                        if (h < yBase) continue;
+                        int hi = std::min(h, yEnd);
+                        for (int y = yBase; y <= hi; ++y) {
+                            uint8_t id;
+                            if (y == 0) id = kStoneDark;
+                            else if (y == h) id = top;
+                            else if (y == 1) id = kStone;
+                            else if (y > h - 4) {
+                                if (top == kSand || top == kSandstone) id = kSandstone;
+                                else if (top == kStone || top == kStoneDark || top == kSnow)
+                                    id = (y > h - 2) ? kStoneDark : kStone;
+                                else id = kDirt;
+                            } else {
+                                id = kStone;
+                            }
+                            int ly = y & (kChunkY - 1);
+                            c[(ly << (kChunkXShift + kChunkZShift)) | rowBase | lx] = id;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    size_t cols = static_cast<size_t>(sx_) * sz_;
+    for (size_t i = 0; i < cols; ++i) {
+        heightMap_[i] = heights[i];
+        topAnyMap_[i] = heights[i];
+    }
+    waterBlocks_ = 0;
+    ++terrainVersion_;
+}
+
+void VoxelWorld::copyColumnMaps(int startCol, int count, int16_t* heights, int16_t* tops) const {
+    size_t total = static_cast<size_t>(sx_) * sz_;
+    if (startCol < 0) startCol = 0;
+    if (startCol >= static_cast<int>(total) || count <= 0) return;
+    int n = static_cast<int>(std::min<size_t>(count, total - static_cast<size_t>(startCol)));
+    std::memcpy(heights, heightMap_.get() + startCol, sizeof(int16_t) * n);
+    std::memcpy(tops, topAnyMap_.get() + startCol, sizeof(int16_t) * n);
+}
+
 } // namespace sim

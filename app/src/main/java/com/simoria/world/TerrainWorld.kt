@@ -37,7 +37,6 @@ class TerrainWorld(
      * simulation can be kept authoritative for create/terrain commands.
      */
     var onLocalEdit: ((x: Int, y: Int, z: Int, id: Int) -> Unit)? = null
-    private var applyingRemote = false
 
     /** Water surface height in world units (blocks); 0 when there is no sea. */
     var waterLevel: Int = 0
@@ -145,12 +144,17 @@ class TerrainWorld(
             topAnyMap[col] = ny.toShort()
         }
 
-        if (oldId != newId && !applyingRemote) {
+        if (oldId != newId) {
             onLocalEdit?.invoke(x, y, z, newId)
         }
     }
 
-    /** Apply a chunk snapshot pushed from the native simulation (render mirror). */
+    /**
+     * Apply a chunk snapshot pushed from the native simulation (render mirror).
+     * Only cells that actually changed are written; column height maps are
+     * updated incrementally so water flow stays O(changed cells) instead of
+     * rescanning every 96-block column.
+     */
     fun applyRawChunk(chunkIndex: Int, data: ByteArray, terrainChanged: Boolean) {
         if (chunkIndex < 0 || chunkIndex >= chunks.size) return
         val cx = chunkIndex % chunksX
@@ -158,42 +162,104 @@ class TerrainWorld(
         val cz = rem % chunksZ
         val cy = rem / chunksZ
         var chunk = chunks[chunkIndex]
-        if (chunk == null) chunk = ByteArray(CHUNK_VOLUME)
-        var oldWater = 0
-        var newWater = 0
-        if (chunks[chunkIndex] != null) {
-            for (b in chunk) if ((b.toInt() and 0xFF) == 10) oldWater++
+        if (chunk == null) {
+            chunk = ByteArray(CHUNK_VOLUME)
+            chunks[chunkIndex] = chunk
         }
-        for (b in data) if ((b.toInt() and 0xFF) == 10) newWater++
-        waterBlocks += newWater - oldWater
-        System.arraycopy(data, 0, chunk, 0, CHUNK_VOLUME)
-        chunks[chunkIndex] = chunk
-
-        applyingRemote = true
         val xStart = cx shl CHUNK_X_SHIFT
         val xEnd = minOf(sizeX, xStart + CHUNK_X)
         val zStart = cz shl CHUNK_Z_SHIFT
         val zEnd = minOf(sizeZ, zStart + CHUNK_Z)
-        for (z in zStart until zEnd) {
-            for (x in xStart until xEnd) {
-                var h = -1
-                var any = -1
-                for (y in sizeY - 1 downTo 0) {
-                    val id = getBlockId(x, y, z)
-                    if (id == 0) continue
-                    if (any < 0) any = y
-                    if (id != 10) {
-                        h = y
+        val yBase = cy shl CHUNK_Y_SHIFT
+        val yEnd = minOf(sizeY - 1, yBase + CHUNK_Y - 1)
+        val lyShift = CHUNK_X_SHIFT + CHUNK_Z_SHIFT
+
+        for (lz in 0 until CHUNK_Z) {
+            val z = zStart + lz
+            if (z >= sizeZ) break
+            val rowBase = lz shl CHUNK_X_SHIFT
+            for (lx in 0 until CHUNK_X) {
+                val x = xStart + lx
+                if (x >= sizeX) break
+                val cellBase = rowBase or lx
+                var changed = false
+                for (ly in 0 until CHUNK_Y) {
+                    val idx = (ly shl lyShift) or cellBase
+                    if (chunk[idx] != data[idx]) {
+                        changed = true
                         break
                     }
                 }
+                if (!changed) continue
+
+                var newSolid = -1
+                var newAny = -1
+                for (ly in 0 until CHUNK_Y) {
+                    val idx = (ly shl lyShift) or cellBase
+                    val o = chunk[idx].toInt() and 0xFF
+                    val n = data[idx].toInt() and 0xFF
+                    if (o != n) {
+                        if (o == 10 && n != 10) waterBlocks--
+                        else if (o != 10 && n == 10) waterBlocks++
+                        chunk[idx] = data[idx]
+                    }
+                    val y = yBase + ly
+                    if (y > yEnd) continue
+                    if (n != 0) {
+                        newAny = y
+                        if (n != 10) newSolid = y
+                    }
+                }
+
                 val col = z * sizeX + x
-                heightMap[col] = h.toShort()
-                topAnyMap[col] = any.toShort()
+                val curH = heightMap[col].toInt()
+                if (newSolid > curH) {
+                    heightMap[col] = newSolid.toShort()
+                } else if (curH in yBase..yEnd && newSolid != curH) {
+                    var ny = curH - 1
+                    while (ny >= 0) {
+                        val id = getBlockId(x, ny, z)
+                        if (id != 0 && id != 10) break
+                        ny--
+                    }
+                    heightMap[col] = ny.toShort()
+                }
+                val curTop = topAnyMap[col].toInt()
+                if (newAny > curTop) {
+                    topAnyMap[col] = newAny.toShort()
+                } else if (curTop in yBase..yEnd && newAny != curTop) {
+                    var ny = curTop - 1
+                    while (ny >= 0) {
+                        if (getBlockId(x, ny, z) != 0) break
+                        ny--
+                    }
+                    topAnyMap[col] = ny.toShort()
+                }
             }
         }
-        applyingRemote = false
         if (terrainChanged) terrainVersion++
+    }
+
+    /** Directly install a chunk snapshot during a full native terrain resync. */
+    fun acceptSyncChunk(chunkIndex: Int, bytes: ByteArray) {
+        if (chunkIndex < 0 || chunkIndex >= chunks.size) return
+        val c = chunks[chunkIndex] ?: ByteArray(CHUNK_VOLUME).also { chunks[chunkIndex] = it }
+        System.arraycopy(bytes, 0, c, 0, CHUNK_VOLUME)
+    }
+
+    /** Apply a slice of the native column height maps during a full resync. */
+    fun applySyncColumnMaps(startCol: Int, heights: ShortArray, tops: ShortArray, count: Int) {
+        if (count <= 0) return
+        System.arraycopy(heights, 0, heightMap, startCol, count)
+        System.arraycopy(tops, 0, topAnyMap, startCol, count)
+    }
+
+    fun adoptWaterBlockCount(count: Int) {
+        waterBlocks = count
+    }
+
+    fun markTerrainVersionForSync() {
+        terrainVersion++
     }
 
     /** Iterate all allocated chunk buffers (save/load upload). */

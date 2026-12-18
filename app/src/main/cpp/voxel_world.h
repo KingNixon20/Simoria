@@ -104,6 +104,12 @@ public:
     // Replace all chunks from packed records: [int32 chunkIndex][8192 bytes] * count.
     void uploadChunks(const uint8_t* packed, int count);
 
+    // Bulk terrain rebuild from precomputed per-column heights/top ids.
+    // Allocates only the chunks actually touched by the heightfield.
+    void buildTerrain(const int16_t* heights, const uint8_t* topIds);
+    void clearAllDirty();
+    void copyColumnMaps(int startCol, int count, int16_t* heights, int16_t* tops) const;
+
     // Collect allocated chunks for save: fills caller-provided vectors via callback.
     template <typename Fn>
     void forEachAllocatedChunk(Fn&& fn) const {

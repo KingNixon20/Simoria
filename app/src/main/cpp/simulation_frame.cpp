@@ -308,10 +308,11 @@ void Simulation::publishFrame() {
     putF32(buf, 128, static_cast<float>(profTickNsMax_ / 1e6));
     putF32(buf, 132, aiAvg);
     putF32(buf, 136, waterAvg);
-    putI32(buf, 140, hudDirtyMeshed_);
+    putI32(buf, 140, hudDirtyMeshed_.load(std::memory_order_relaxed));
     putI32(buf, 144, world_.dirtyChunkCount() + dirtyPending_.load(std::memory_order_relaxed));
     putI32(buf, 148, activeEntityCount_);
-    putF32(buf, 152, hudUploadMs_);
+    putF32(buf, 152, hudUploadMs_.load(std::memory_order_relaxed));
+    putI32(buf, 156, terrainRevision_.load(std::memory_order_relaxed));
 
     std::lock_guard<std::mutex> lk(frameMutex_);
     frameActive_ = write;
@@ -370,9 +371,8 @@ int Simulation::pollDirty(uint8_t* dst, int maxEntries) {
 }
 
 void Simulation::reportMeshStats(int dirtyMeshed, float uploadMs) {
-    std::lock_guard<std::mutex> lk(stateMutex_);
-    hudDirtyMeshed_ = dirtyMeshed;
-    hudUploadMs_ = uploadMs;
+    hudDirtyMeshed_.store(dirtyMeshed, std::memory_order_relaxed);
+    hudUploadMs_.store(uploadMs, std::memory_order_relaxed);
 }
 
 void Simulation::drainCommands() {

@@ -329,6 +329,7 @@ fun HudOverlay(
     onSelectElement: (CreateElement) -> Unit,
     onSelectAnimalKind: (AnimalKind) -> Unit,
     onSelectTerrainTool: (TerrainTool) -> Unit,
+    onGenerateTerrain: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     SideEffect { PerfCounters.onHudRecompose() }
@@ -403,7 +404,8 @@ fun HudOverlay(
                     brushSize = brushSize,
                     onBrushSizeChange = onBrushSizeChange,
                     onSelectElement = onSelectElement,
-                    onSelectAnimalKind = onSelectAnimalKind
+                    onSelectAnimalKind = onSelectAnimalKind,
+                    onGenerateTerrain = onGenerateTerrain
                 )
             } else if (terrainMode) {
                 TerrainTrayPanel(
@@ -831,7 +833,8 @@ private fun CreateTrayPanel(
     brushSize: Int,
     onBrushSizeChange: (Int) -> Unit,
     onSelectElement: (CreateElement) -> Unit,
-    onSelectAnimalKind: (AnimalKind) -> Unit
+    onSelectAnimalKind: (AnimalKind) -> Unit,
+    onGenerateTerrain: () -> Unit
 ) {
     Box(
         modifier = Modifier
@@ -856,6 +859,13 @@ private fun CreateTrayPanel(
                     )
                 }
             }
+            Spacer(Modifier.height(6.dp))
+            GenerateTerrainRowButton(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 8.dp),
+                onClick = onGenerateTerrain
+            )
             // Secondary stack: species picker shown when ANIMALS is active.
             if (selectedElement == CreateElement.ANIMAL) {
                 Spacer(Modifier.height(4.dp))
@@ -1079,6 +1089,37 @@ private fun SquareTileButton(
             color = if (active) Gold else Cream.copy(alpha = 0.82f),
             fontSize = 7.sp,
             letterSpacing = 0.9.sp
+        )
+    }
+}
+
+@Composable
+private fun GenerateTerrainRowButton(modifier: Modifier = Modifier, onClick: () -> Unit) {
+    val interaction = remember { MutableInteractionSource() }
+    val tint = Color(0xFF9BD46A)
+    Box(
+        modifier = modifier
+            .pixelPanel(
+                bg = Color(0xFF1C3324),
+                hi = tint,
+                shadow = RetroShadow,
+                borderWidth = 2.dp
+            )
+            .clickable(
+                interactionSource = interaction,
+                indication = null,
+                onClick = onClick
+            )
+            .padding(horizontal = 8.dp, vertical = 6.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        PixelText(
+            text = "AUTO-GENERATE ENTIRE TERRAIN",
+            color = tint,
+            fontSize = 7.sp,
+            letterSpacing = 1.0.sp,
+            textAlign = TextAlign.Center,
+            modifier = Modifier.fillMaxWidth()
         )
     }
 }

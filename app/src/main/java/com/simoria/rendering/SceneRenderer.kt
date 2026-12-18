@@ -159,6 +159,8 @@ class SceneRenderer(
     private var profDirtyMeshedMax = 0
     private var profJniPollNsSum = 0L
     private var profJniPollNsMax = 0L
+    private var profMirrorNsSum = 0L
+    private var profMirrorNsMax = 0L
     private var profUiRecompsLast = 0
     private var profLodBuilds = 0
     private var profMegaCombines = 0
@@ -769,6 +771,9 @@ class SceneRenderer(
         val jniNs = (sim.lastJniPollMs * 1_000_000f).toLong()
         profJniPollNsSum += jniNs
         if (jniNs > profJniPollNsMax) profJniPollNsMax = jniNs
+        val mirrorNs = (sim.lastMirrorApplyMs * 1_000_000f).toLong()
+        profMirrorNsSum += mirrorNs
+        if (mirrorNs > profMirrorNsMax) profMirrorNsMax = mirrorNs
         profDirtyMeshedSum += dirtyChunksMeshedThisFrame
         if (dirtyChunksMeshedThisFrame > profDirtyMeshedMax) {
             profDirtyMeshedMax = dirtyChunksMeshedThisFrame
@@ -795,6 +800,8 @@ class SceneRenderer(
         val dirtyMeshedAvg = profDirtyMeshedSum.toFloat() / n
         val jniPollAvgMs = profJniPollNsSum / 1e6f / n
         val jniPollMaxMs = profJniPollNsMax / 1e6f
+        val mirrorAvgMs = profMirrorNsSum / 1e6f / n
+        val mirrorMaxMs = profMirrorNsMax / 1e6f
         sim.reportMeshStats(dirtyChunksMeshedThisFrame, sim.lastJniPollMs)
         sim.resetProfileCounters()
 
@@ -807,7 +814,7 @@ class SceneRenderer(
                     "shadow=%.2f/%.2f draw=%.2f/%.2f ms (avg/max) | " +
                     "drawCalls=%.1f/%d simTicks=%d tickAvg=%.2f tickMax=%.2f " +
                     "aiAvg=%.2f waterAvg=%.2f activeEntities=%d " +
-                    "dirtyMeshed=%.2f/%d jniPoll=%.2f/%.2fms | " +
+                    "dirtyMeshed=%.2f/%d jniPoll=%.2f/%.2fms mirror=%.2f/%.2fms | " +
                     "uiRecomp=%d uiRecompMaxGap=%.0fms | " +
                     "shadowRes=%d shadowPasses=%d lodBuilds=%d megaCombines=%d " +
                     "waterCells=%d activeMax=%d flowSteps=%d waterGrace=%.1f " +
@@ -841,6 +848,8 @@ class SceneRenderer(
                 profDirtyMeshedMax,
                 jniPollAvgMs,
                 jniPollMaxMs,
+                mirrorAvgMs,
+                mirrorMaxMs,
                 uiDelta,
                 uiGapMaxMs,
                 preset.shadowMapSize,
@@ -883,6 +892,8 @@ class SceneRenderer(
         profDirtyMeshedMax = 0
         profJniPollNsSum = 0L
         profJniPollNsMax = 0L
+        profMirrorNsSum = 0L
+        profMirrorNsMax = 0L
         profLodBuilds = 0
         profMegaCombines = 0
     }

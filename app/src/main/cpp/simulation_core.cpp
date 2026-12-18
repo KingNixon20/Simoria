@@ -8,6 +8,52 @@ namespace sim {
 namespace {
 constexpr int kWaterDx[4] = {1, -1, 0, 0};
 constexpr int kWaterDz[4] = {0, 0, 1, -1};
+
+inline uint32_t hashBits(uint32_t x) {
+    x ^= x >> 16;
+    x *= 0x7feb352du;
+    x ^= x >> 15;
+    x *= 0x846ca68bu;
+    x ^= x >> 16;
+    return x;
+}
+
+inline float hash01(int x, int z, uint64_t seed) {
+    uint64_t h = seed;
+    h ^= static_cast<uint64_t>(static_cast<uint32_t>(x)) * 0x9E3779B97F4A7C15ULL;
+    h ^= static_cast<uint64_t>(static_cast<uint32_t>(z)) * 0xC2B2AE3D27D4EB4FULL;
+    h = hashBits(static_cast<uint32_t>(h ^ (h >> 32))) |
+        (static_cast<uint64_t>(hashBits(static_cast<uint32_t>(h >> 29))) << 32);
+    return static_cast<float>((h >> 40) & 0xFFFFFFULL) / 16777216.f;
+}
+
+inline float valueNoise2(float x, float z, uint64_t seed) {
+    int ix = static_cast<int>(std::floor(x));
+    int iz = static_cast<int>(std::floor(z));
+    float fx = x - ix;
+    float fz = z - iz;
+    float ux = fx * fx * (3.f - 2.f * fx);
+    float uz = fz * fz * (3.f - 2.f * fz);
+    float a = hash01(ix, iz, seed);
+    float b = hash01(ix + 1, iz, seed);
+    float c = hash01(ix, iz + 1, seed);
+    float d = hash01(ix + 1, iz + 1, seed);
+    return lerp(lerp(a, b, ux), lerp(c, d, ux), uz);
+}
+
+float fbm2(float x, float z, uint64_t seed, int octaves) {
+    float amp = 0.5f;
+    float freq = 1.f;
+    float sum = 0.f;
+    float norm = 0.f;
+    for (int i = 0; i < octaves; ++i) {
+        sum += amp * valueNoise2(x * freq, z * freq, seed + static_cast<uint64_t>(i) * 0x9E3779B9ULL);
+        norm += amp;
+        amp *= 0.5f;
+        freq *= 2.03f;
+    }
+    return norm > 0.f ? sum / norm : 0.f;
+}
 } // namespace
 
 Simulation::Simulation(uint64_t seed, int sizeX, int sizeY, int sizeZ, bool startWorker)
@@ -36,6 +82,12 @@ void Simulation::workerLoop() {
     const auto step = std::chrono::microseconds(16667);
     auto next = Clock::now();
     while (!stopWorker_.load(std::memory_order_relaxed)) {
+        if (!activityActive_.load(std::memory_order_relaxed)) {
+            auto now = Clock::now();
+            next = now + step;
+            std::this_thread::sleep_until(next);
+            continue;
+        }
         next += step;
         advance(1.f / 60.f);
         auto now = Clock::now();
@@ -47,10 +99,100 @@ void Simulation::workerLoop() {
     }
 }
 
+void Simulation::ensureGenBuffers(int sx, int sz) {
+    int cols = sx * sz;
+    if (genCols_ == cols && genHeights_ && genTop_) return;
+    genHeights_.reset(new int16_t[cols]);
+    genTop_.reset(new uint8_t[cols]);
+    genCols_ = cols;
+}
+
+void Simulation::generateTerrainInternal() {
+    int sx = world_.sizeX(), sy = world_.sizeY(), sz = world_.sizeZ();
+    ensureGenBuffers(sx, sz);
+
+    ++terrainGenCounter_;
+    uint64_t genSeed = seed_ ^ (0x9E3779B97F4A7C15ULL * terrainGenCounter_);
+    genSeed ^= rng_.exportState() * 0xBF58476D1CE4E5B9ULL;
+
+    const float worldScaleX = 2112.f / static_cast<float>(std::max(1, sx));
+    const float worldScaleZ = 2112.f / static_cast<float>(std::max(1, sz));
+    for (int z = 0; z < sz; ++z) {
+        float fz = static_cast<float>(z) * worldScaleZ;
+        size_t row = static_cast<size_t>(z) * sx;
+        for (int x = 0; x < sx; ++x) {
+            float fx = static_cast<float>(x) * worldScaleX;
+            float broad = fbm2(fx / 310.f, fz / 310.f, genSeed, 4);
+            float detail = fbm2(fx / 92.f + 17.3f, fz / 92.f - 9.1f, genSeed ^ 0xA1B2ULL, 3);
+            float hf = broad * 0.72f + detail * 0.28f;
+            float hill = smoothstep(clampf((hf - 0.38f) / 0.46f, 0.f, 1.f));
+            float ridge = fbm2(fx / 140.f - 31.f, fz / 140.f + 23.f, genSeed ^ 0x51C3ULL, 3);
+            float hv = hill * (0.72f + 0.28f * ridge);
+            int h = 3 + static_cast<int>(hv * 11.f + 0.5f);
+            if (h < 2) h = 2;
+            if (h > std::min(14, sy - 2)) h = std::min(14, sy - 2);
+
+            float temp = fbm2(fx / 520.f + 11.f, fz / 520.f - 7.f, genSeed ^ 0x1234ULL, 3);
+            float moist = fbm2(fx / 430.f - 19.f, fz / 430.f + 23.f, genSeed ^ 0x77AAULL, 3);
+            uint8_t top;
+            if (h >= 12) {
+                top = temp < 0.48f ? kSnow : kStone;
+            } else if (h >= 9) {
+                top = moist > 0.56f ? kGrassForest : kStone;
+            } else if (h <= 3 && (temp > 0.56f || moist < 0.38f)) {
+                top = kSand;
+            } else if (temp > 0.63f && moist < 0.45f) {
+                top = kSand;
+            } else if (moist > 0.54f) {
+                top = kGrassForest;
+            } else if (moist < 0.36f) {
+                top = kGrassLight;
+            } else {
+                top = kGrass;
+            }
+            genHeights_[row + x] = static_cast<int16_t>(h);
+            genTop_[row + x] = top;
+        }
+    }
+
+    world_.buildTerrain(genHeights_.get(), genTop_.get());
+    world_.clearAllDirty();
+    {
+        std::lock_guard<std::mutex> dlk(dirtyMutex_);
+        dirtyHead_ = dirtyTail_ = dirtyRingCount_ = 0;
+        dirtyPending_.store(0, std::memory_order_relaxed);
+    }
+
+    water_.reset();
+    waterTickAccum_ = 0.f;
+    waterFlowSteps_ = 0;
+    waterGraceTimer_ = 0.f;
+    waterRecheckAccum_ = 0.f;
+    waterMovedThisStep_ = false;
+    anCount_ = 0;
+    viCount_ = 0;
+    ptCount_ = 0;
+    acCount_ = 0;
+    reCount_ = 0;
+    spCount_ = 0;
+    cfCount_ = 0;
+    prevVisV_.count = nextVisV_.count = 0;
+    prevVisA_.count = nextVisA_.count = 0;
+    nextVillagerId_ = 0;
+    nextAnimalId_ = 0;
+    nextResourceId_ = 100;
+
+    spawnAmbience();
+    ambienceSpawned_ = true;
+    captureSnapshot();
+    terrainRevision_.fetch_add(1, std::memory_order_relaxed);
+}
+
 void Simulation::resetLocked(uint64_t seed, int sx, int sy, int sz, int waterLevel) {
     (void)waterLevel;
     world_.resetDimensions(sx, sy, sz);
     world_.resetFlat(kInitialRockLayers, kStoneDark, kStone);
+    ensureGenBuffers(sx, sz);
     water_.reset();
     seed_ = seed;
     rng_.importState(seed ^ 0xA5A5A5A5ULL);
@@ -75,8 +217,8 @@ void Simulation::resetLocked(uint64_t seed, int sx, int sy, int sz, int waterLev
     hudTrees_ = 0;
     hudFood_ = 0.f;
     activeEntityCount_ = 0;
-    hudDirtyMeshed_ = 0;
-    hudUploadMs_ = 0.f;
+    hudDirtyMeshed_.store(0, std::memory_order_relaxed);
+    hudUploadMs_.store(0.f, std::memory_order_relaxed);
 
     anCount_ = 0;
     viCount_ = 0;
@@ -91,7 +233,10 @@ void Simulation::resetLocked(uint64_t seed, int sx, int sy, int sz, int waterLev
     nextVisV_.count = 0;
     prevVisA_.count = 0;
     nextVisA_.count = 0;
-    cmdHead_ = cmdTail_ = 0;
+    {
+        std::lock_guard<std::mutex> clk(cmdMutex_);
+        cmdHead_ = cmdTail_ = 0;
+    }
 
     predatorGrid_.configure(sx, sz);
     herbivoreGrid_.configure(sx, sz);
@@ -136,6 +281,10 @@ void Simulation::setWaterQuality(int q) {
     waterQuality_.store(q, std::memory_order_relaxed);
 }
 
+void Simulation::setActivityActive(bool active) {
+    activityActive_.store(active, std::memory_order_relaxed);
+}
+
 void Simulation::resetProfile() {
     std::lock_guard<std::mutex> lk(stateMutex_);
     profTickCount_ = 0;
@@ -153,7 +302,7 @@ void Simulation::setBlockImmediate(int x, int y, int z, int id) {
 
 void Simulation::enqueueSpawnElement(int element, float x, float z, float groundY,
                                      float spread, int brush) {
-    std::lock_guard<std::mutex> lk(stateMutex_);
+    std::lock_guard<std::mutex> lk(cmdMutex_);
     int next = (cmdTail_ + 1) % 512;
     if (next == cmdHead_) return;
     Command& c = cmds_[cmdTail_];
@@ -165,7 +314,7 @@ void Simulation::enqueueSpawnElement(int element, float x, float z, float ground
 
 void Simulation::enqueuePlaceObject(int element, float x, float z, float groundY,
                                     int animalKindOrd) {
-    std::lock_guard<std::mutex> lk(stateMutex_);
+    std::lock_guard<std::mutex> lk(cmdMutex_);
     int next = (cmdTail_ + 1) % 512;
     if (next == cmdHead_) return;
     Command& c = cmds_[cmdTail_];
@@ -176,7 +325,7 @@ void Simulation::enqueuePlaceObject(int element, float x, float z, float groundY
 }
 
 void Simulation::enqueueTerrainTool(int tool, float worldX, float worldZ, int brush) {
-    std::lock_guard<std::mutex> lk(stateMutex_);
+    std::lock_guard<std::mutex> lk(cmdMutex_);
     int next = (cmdTail_ + 1) % 512;
     if (next == cmdHead_) return;
     Command& c = cmds_[cmdTail_];
@@ -187,7 +336,7 @@ void Simulation::enqueueTerrainTool(int tool, float worldX, float worldZ, int br
 }
 
 void Simulation::enqueueInteract(float worldX, float worldZ) {
-    std::lock_guard<std::mutex> lk(stateMutex_);
+    std::lock_guard<std::mutex> lk(cmdMutex_);
     int next = (cmdTail_ + 1) % 512;
     if (next == cmdHead_) return;
     Command& c = cmds_[cmdTail_];
@@ -198,7 +347,7 @@ void Simulation::enqueueInteract(float worldX, float worldZ) {
 }
 
 void Simulation::enqueueSkip(bool day) {
-    std::lock_guard<std::mutex> lk(stateMutex_);
+    std::lock_guard<std::mutex> lk(cmdMutex_);
     int next = (cmdTail_ + 1) % 512;
     if (next == cmdHead_) return;
     Command& c = cmds_[cmdTail_];
@@ -208,10 +357,26 @@ void Simulation::enqueueSkip(bool day) {
     cmdTail_ = next;
 }
 
+void Simulation::enqueueGenerateTerrain() {
+    std::lock_guard<std::mutex> lk(cmdMutex_);
+    int next = (cmdTail_ + 1) % 512;
+    if (next == cmdHead_) return;
+    Command& c = cmds_[cmdTail_];
+    c.type = CMD_GENERATE_TERRAIN;
+    c.a = c.b = c.c = c.d = 0.f;
+    c.i0 = c.i1 = c.i2 = 0;
+    cmdTail_ = next;
+}
+
 void Simulation::processCommands() {
-    while (cmdHead_ != cmdTail_) {
-        Command c = cmds_[cmdHead_];
-        cmdHead_ = (cmdHead_ + 1) % 512;
+    while (true) {
+        Command c;
+        {
+            std::lock_guard<std::mutex> clk(cmdMutex_);
+            if (cmdHead_ == cmdTail_) break;
+            c = cmds_[cmdHead_];
+            cmdHead_ = (cmdHead_ + 1) % 512;
+        }
         switch (c.type) {
             case CMD_SPAWN_ELEMENT: {
                 int element = c.i0;
@@ -352,6 +517,9 @@ void Simulation::processCommands() {
                 timeOfDay_ = 0.f;
                 updateDayTint(timeOfDay_);
                 break;
+            case CMD_GENERATE_TERRAIN:
+                generateTerrainInternal();
+                break;
             default:
                 break;
         }
@@ -481,9 +649,11 @@ void Simulation::depositElement(int kind, int ix, int iz, int top, int brush) {
     int b = std::max(1, std::min(10, brush));
     awardXp(1 + b / 4);
     if (kind == SAND) {
-        stampMound(ix, iz, 4.f + b * 0.85f, 1.f, kSand);
+        // Broad, thin splat instead of a tall dune: wide radius, 1-2 layers.
+        stampMound(ix, iz, 6.0f + b * 1.15f, 0.10f, kSand);
     } else if (kind == DIRT) {
-        stampMound(ix, iz, 5.f + b * 1.0f, 0.55f, kDirt);
+        // Flat earth pad that spreads over the surrounding terrain.
+        stampMound(ix, iz, 6.5f + b * 1.25f, 0.08f, kDirt);
     } else if (kind == WATER_ELEM) {
         float radius = 2.5f + b * 0.45f;
         int height = std::max(2, static_cast<int>(2 + b * 0.8f));
@@ -506,7 +676,10 @@ void Simulation::stampMound(int cx, int cz, float radius, float slope, uint8_t t
             int dx = x - cx;
             float d2 = static_cast<float>(dx * dx + dz * dz);
             if (d2 > r2) continue;
-            int h = static_cast<int>((r - std::sqrt(d2)) * slope);
+            float edge = r - std::sqrt(d2);
+            if (edge < 0.f) continue;
+            int h = 1 + static_cast<int>(edge * slope);
+            if (h > 3) h = 3;
             if (h <= 0) continue;
             int y = std::max(1, world_.surfaceY(x, z) + 1);
             for (int dy = 0; dy < h; ++dy) {
@@ -932,6 +1105,43 @@ void Simulation::applyTerrainTool(int tool, float worldX, float worldZ, int brus
             }
         }
     }
+}
+
+
+int Simulation::terrainChunkCount() {
+    std::lock_guard<std::mutex> lk(stateMutex_);
+    return world_.allocatedChunks();
+}
+
+int Simulation::downloadTerrainChunks(uint8_t* dst, int startOrdinal, int maxChunks) {
+    if (!dst || maxChunks <= 0) return 0;
+    std::lock_guard<std::mutex> lk(stateMutex_);
+    int total = world_.totalChunks();
+    int ordinal = 0;
+    int written = 0;
+    for (int ci = 0; ci < total; ++ci) {
+        if (world_.chunkSlot(ci) < 0) continue;
+        if (ordinal >= startOrdinal) {
+            if (written >= maxChunks) break;
+            uint8_t* out = dst + static_cast<size_t>(written) * kDirtyEntryBytes;
+            int32_t index = ci;
+            uint32_t flags = 0;
+            std::memcpy(out, &index, sizeof(int32_t));
+            std::memcpy(out + 4, &flags, sizeof(uint32_t));
+            const uint8_t* bytes = world_.chunkBytes(ci);
+            if (bytes) std::memcpy(out + 8, bytes, kChunkVolume);
+            else std::memset(out + 8, 0, kChunkVolume);
+            ++written;
+        }
+        ++ordinal;
+    }
+    return written;
+}
+
+void Simulation::downloadColumnMaps(int16_t* heights, int16_t* tops, int startCol, int count) {
+    if (!heights || !tops || count <= 0) return;
+    std::lock_guard<std::mutex> lk(stateMutex_);
+    world_.copyColumnMaps(startCol, count, heights, tops);
 }
 
 void Simulation::awardXp(int amount) {

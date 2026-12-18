@@ -43,6 +43,7 @@ class EcosystemSimulation(
         const val DAY_LENGTH_SECONDS = 120f
         const val OBJECT_RANGE_SCALE =
             VoxelTerrainGenerator.RESOLUTION.toFloat() * VoxelTerrainGenerator.OBJECT_SCALE
+        private const val MAX_DIRTY_BATCHES_PER_FRAME = 2
     }
 
     data class TerrainMutated(
@@ -134,6 +135,7 @@ class EcosystemSimulation(
     @Volatile private var profWaterAvgMsValue = 0f
     @Volatile private var jniUploadMsValue = 0f
     @Volatile private var lastJniPollMsValue = 0f
+    @Volatile var lastMirrorApplyMs: Float = 0f; private set
 
     // Rolling profiling bridge for SceneRenderer's existing log line.
     @Volatile var profTickCount: Int = 0; private set
@@ -160,6 +162,7 @@ class EcosystemSimulation(
     private val renderSnapshot = SimSnapshot(dayTint = cachedDayTint)
     private var campfireList: List<Vec3> = emptyList()
     private val cloudCache = Array(16) { Cloud(0f, 0f, 0f, 0f, 0f, 0f) }
+    private var lastTerrainRevision = 0
 
     init {
         wireWorld(world)
@@ -188,6 +191,7 @@ class EcosystemSimulation(
             NativeSim.nativeReset(
                 handle, newSeed, world.sizeX, world.sizeY, world.sizeZ, 0
             )
+            lastTerrainRevision = NativeSim.nativeTerrainRevision(handle)
         }
         campfireList = emptyList()
         tickValue = 0L
@@ -230,9 +234,17 @@ class EcosystemSimulation(
         if (!async) {
             NativeSim.nativeAdvance(handle, dtSeconds)
         }
-        pollDirtyAndDispatch()
+        val tMirror = System.nanoTime()
+        pollDirtyAndDispatch(MAX_DIRTY_BATCHES_PER_FRAME)
+        val tPoll = System.nanoTime()
         pollFrame()
-        lastJniPollMsValue = (System.nanoTime() - t0) / 1_000_000f
+        val tEnd = System.nanoTime()
+        lastMirrorApplyMs = (tPoll - tMirror) / 1_000_000f
+        lastJniPollMsValue = (tEnd - t0) / 1_000_000f
+    }
+
+    fun setActivityActive(active: Boolean) {
+        if (!destroyed) NativeSim.nativeSetActivityActive(handle, active)
     }
 
     private fun drainSyncAndPoll() {
@@ -242,9 +254,9 @@ class EcosystemSimulation(
         pollFrame()
     }
 
-    private fun pollDirtyAndDispatch() {
+    private fun pollDirtyAndDispatch(maxBatches: Int = MAX_DIRTY_BATCHES_PER_FRAME) {
         var guard = 0
-        while (guard < 16) {
+        while (guard < maxBatches) {
             val count = NativeSim.nativePollDirty(
                 handle, dirtyBuffer, NativeSim.DIRTY_MAX_ENTRIES
             )
@@ -312,6 +324,13 @@ class EcosystemSimulation(
         dirtyChunksMeshedValue = frameBuffer.getInt(NativeSim.H_DIRTY_MESHED)
         dirtyChunksPendingValue = frameBuffer.getInt(NativeSim.H_DIRTY_PENDING)
         jniUploadMsValue = frameBuffer.getFloat(NativeSim.H_UPLOAD_MS)
+        val terrainRev = frameBuffer.getInt(NativeSim.H_TERRAIN_REVISION)
+        if (lastTerrainRevision == 0) {
+            lastTerrainRevision = terrainRev
+        } else if (terrainRev != lastTerrainRevision) {
+            lastTerrainRevision = terrainRev
+            resyncTerrainFromNative()
+        }
 
         val tickCount = frameBuffer.getInt(NativeSim.H_PROF_TICKS)
         val tickAvg = frameBuffer.getFloat(NativeSim.H_PROF_TICK_AVG_MS)
@@ -329,6 +348,59 @@ class EcosystemSimulation(
         profTickNsSum = (tickAvg * n * 1_000_000f).toLong()
         profAiNsSum = (aiAvg * n * 1_000_000f).toLong()
         profWaterNsSum = (waterAvg * n * 1_000_000f).toLong()
+    }
+
+    private fun resyncTerrainFromNative() {
+        if (destroyed) return
+        val sx = world.sizeX
+        val sy = world.sizeY
+        val sz = world.sizeZ
+        val total = NativeSim.nativeTerrainChunkCount(handle)
+        val newWorld = TerrainWorld(sx, sy, sz)
+        val batch = 256
+        val recordBytes = 8 + 8192
+        val chunkBuf = ByteBuffer
+            .allocateDirect(batch * recordBytes)
+            .order(ByteOrder.nativeOrder())
+        var ordinal = 0
+        while (ordinal < total) {
+            val n = NativeSim.nativeDownloadTerrainChunks(handle, chunkBuf, ordinal, batch)
+            if (n <= 0) break
+            for (i in 0 until n) {
+                val base = i * recordBytes
+                val idx = chunkBuf.getInt(base)
+                chunkBuf.position(base + 8)
+                chunkBuf.get(chunkScratch, 0, 8192)
+                newWorld.acceptSyncChunk(idx, chunkScratch)
+            }
+            ordinal += n
+        }
+        val cols = sx * sz
+        val colBatch = 65536
+        val hBuf = ByteBuffer.allocateDirect(colBatch * 2).order(ByteOrder.nativeOrder())
+        val tBuf = ByteBuffer.allocateDirect(colBatch * 2).order(ByteOrder.nativeOrder())
+        val hArr = ShortArray(colBatch)
+        val tArr = ShortArray(colBatch)
+        var start = 0
+        while (start < cols) {
+            val n = minOf(colBatch, cols - start)
+            NativeSim.nativeDownloadColumnMaps(handle, hBuf, tBuf, start, n)
+            hBuf.position(0)
+            tBuf.position(0)
+            hBuf.asShortBuffer().get(hArr, 0, n)
+            tBuf.asShortBuffer().get(tArr, 0, n)
+            newWorld.applySyncColumnMaps(start, hArr, tArr, n)
+            start += n
+        }
+        newWorld.adoptWaterBlockCount(0)
+        newWorld.markTerrainVersionForSync()
+        val oldWorld = gen.world
+        oldWorld.onLocalEdit = null
+        gen = VoxelTerrainGenerator.GenerationResult(
+            newWorld, 0, newWorld.walkSurfaceY(sx / 2, sz / 2)
+        )
+        wireWorld(newWorld)
+        campfireList = emptyList()
     }
 
     fun resetProfileCounters() {
@@ -399,6 +471,12 @@ class EcosystemSimulation(
     fun skipToNight() {
         if (destroyed) return
         NativeSim.nativeSkipNight(handle)
+        drainSyncAndPoll()
+    }
+
+    fun generateTerrain() {
+        if (destroyed) return
+        NativeSim.nativeGenerateTerrain(handle)
         drainSyncAndPoll()
     }
 
@@ -562,7 +640,7 @@ class EcosystemSimulation(
 
     fun writeStateTo(out: DataOutputStream, savedPaused: Boolean = isPaused) {
         // Make sure every staged native dirty chunk is reflected in the mirror.
-        if (!destroyed && !async) pollDirtyAndDispatch()
+        if (!destroyed) pollDirtyAndDispatch(64)
         out.writeInt(4) // payload version 4 = native ecosystem blob
         out.writeLong(seed)
         val w = world
@@ -617,6 +695,7 @@ class EcosystemSimulation(
                 NativeSim.nativeUploadChunks(handle, pack, count)
             }
             NativeSim.nativeImportState(handle, blob)
+            lastTerrainRevision = NativeSim.nativeTerrainRevision(handle)
             simSpeedValue = savedSpeed
             NativeSim.nativeSetSimSpeed(handle, savedSpeed)
             pausedState = savedPaused

@@ -45,6 +45,7 @@ enum CommandType : int {
     CMD_INTERACT = 3,
     CMD_SKIP_DAY = 4,
     CMD_SKIP_NIGHT = 5,
+    CMD_GENERATE_TERRAIN = 6,
 };
 
 struct Command {
@@ -96,6 +97,7 @@ public:
     float simSpeed() const { return simSpeed_.load(std::memory_order_relaxed); }
     void setTickHz(float hz);
     void setWaterQuality(int q);
+    void setActivityActive(bool active);
     int waterQuality() const { return waterQuality_.load(std::memory_order_relaxed); }
 
     // --- Driving ------------------------------------------------------------
@@ -109,6 +111,7 @@ public:
     void enqueueTerrainTool(int tool, float worldX, float worldZ, int brush);
     void enqueueInteract(float worldX, float worldZ);
     void enqueueSkip(bool day);
+    void enqueueGenerateTerrain();
     void setBlockTrackedCmd(int x, int y, int z, int id) { setBlockImmediate(x, y, z, id); }
 
     // --- Render-thread handoff ---------------------------------------------
@@ -123,6 +126,12 @@ public:
     void importState(const uint8_t* data, size_t len);
     void uploadChunks(const uint8_t* packed, int count);
 
+    // --- Terrain generator / full-world resync ------------------------------
+    int terrainRevision() const { return terrainRevision_.load(std::memory_order_relaxed); }
+    int terrainChunkCount();
+    int downloadTerrainChunks(uint8_t* dst, int startOrdinal, int maxChunks);
+    void downloadColumnMaps(int16_t* heights, int16_t* tops, int startCol, int count);
+
     // --- Diagnostics --------------------------------------------------------
     uint64_t currentTick() const { return tick_; }
     int waterCellCount() const { return water_.cellCount(); }
@@ -130,6 +139,8 @@ public:
 
 private:
     void resetLocked(uint64_t seed, int sx, int sy, int sz, int waterLevel);
+    void ensureGenBuffers(int sx, int sz);
+    void generateTerrainInternal();
     void startWorker();
     void workerLoop();
     void processCommands();
@@ -209,11 +220,14 @@ private:
 
     // --- Config / threading -------------------------------------------------
     std::mutex stateMutex_;
+    std::mutex cmdMutex_;
     std::atomic<bool> paused_{false};
     std::atomic<float> simSpeed_{1.f};
     std::atomic<float> tickHz_{10.f};
     std::atomic<int> waterQuality_{1};
+    std::atomic<int> terrainRevision_{1};
     std::atomic<bool> stopWorker_{false};
+    std::atomic<bool> activityActive_{true};
     std::thread worker_;
     bool async_ = false;
 
@@ -250,8 +264,13 @@ private:
     int hudVillagers_ = 0, hudAnimals_ = 0, hudTrees_ = 0;
     float hudFood_ = 0.f;
     int activeEntityCount_ = 0;
-    int hudDirtyMeshed_ = 0;
-    float hudUploadMs_ = 0.f;
+    std::unique_ptr<int16_t[]> genHeights_;
+    std::unique_ptr<uint8_t[]> genTop_;
+    int genCols_ = 0;
+    uint32_t terrainGenCounter_ = 0;
+
+    std::atomic<int> hudDirtyMeshed_{0};
+    std::atomic<float> hudUploadMs_{0.f};
 
     // Command queue
     Command cmds_[512];

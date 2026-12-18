@@ -125,6 +125,65 @@ int main() {
         check(af.get<int64_t>(8) >= 0, "async worker tick");
     }
 
+
+    // 5) Sand splat is broad and flat (not a tall mound).
+    {
+        Simulation splat(31ULL, 512, 96, 512, false);
+        splat.enqueueSpawnElement(SAND, 200.f, 200.f, 2.f, 0.f, 4);
+        splat.drainCommands();
+        for (int i = 0; i < 200; ++i) splat.advance(0.05f);
+        FrameView sf;
+        sf.reload(splat);
+        std::vector<int16_t> hs(512 * 512), ts(512 * 512);
+        splat.downloadColumnMaps(hs.data(), ts.data(), 0, 512 * 512);
+        int hCenter = hs[200 * 512 + 200];
+        int hEdge = hs[200 * 512 + 208];
+        int hOutside = hs[200 * 512 + 220];
+        std::printf("splat: center=%d edge8=%d outside20=%d\n", hCenter, hEdge, hOutside);
+        check(hEdge >= 2, "splat spreads broadly (dist 8 raised)");
+        check(hCenter <= 4, "splat stays mostly flat (center <= +2 layers)");
+        check(hOutside == 1, "splat does not touch far terrain");
+    }
+
+    // 6) Auto terrain generator builds a full varied island and reports a revision.
+    {
+        Simulation gen(55ULL, 512, 96, 512, false);
+        FrameView gf;
+        gf.reload(gen);
+        int revBefore = gf.get<int32_t>(156);
+        gen.enqueueGenerateTerrain();
+        gen.drainCommands();
+        for (int i = 0; i < 2; ++i) gen.advance(0.05f);
+        gf.reload(gen);
+        int revAfter = gf.get<int32_t>(156);
+        check(revAfter != revBefore, "terrain revision bumps after generation");
+        std::vector<int16_t> hs(512 * 512), ts(512 * 512);
+        gen.downloadColumnMaps(hs.data(), ts.data(), 0, 512 * 512);
+        int hmin = 999, hmax = 0;
+        int grass = 0, varied = 0;
+        for (int z = 0; z < 512; z += 4) {
+            for (int x = 0; x < 512; x += 4) {
+                int h = hs[z * 512 + x];
+                if (h < hmin) hmin = h;
+                if (h > hmax) hmax = h;
+                if (ts[z * 512 + x] == kGrass || ts[z * 512 + x] == kGrassForest ||
+                    ts[z * 512 + x] == kGrassLight) grass++;
+                if (h > 4) varied++;
+            }
+        }
+        std::printf("generated terrain: hmin=%d hmax=%d grassSamples=%d hills=%d chunks=%d\n",
+                    hmin, hmax, grass, varied, gen.terrainChunkCount());
+        check(hmax > hmin + 4, "generated terrain has varied elevation");
+        check(varied > 0, "generated terrain has hills");
+        check(grass > 0, "generated terrain has grass biomes");
+
+        // Round-trip chunk download works (used by Kotlin mirror resync).
+        int total = gen.terrainChunkCount();
+        check(total > 0, "generated terrain allocated chunks");
+        int first = gen.downloadTerrainChunks(reinterpret_cast<uint8_t*>(dirty.data()), 0, 1);
+        check(first == 1, "chunk download returns a record");
+    }
+
     if (failures == 0) {
         std::printf("ALL HOST TESTS PASSED\n");
         return 0;
