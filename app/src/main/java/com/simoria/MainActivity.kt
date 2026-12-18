@@ -12,7 +12,8 @@ import android.view.WindowManager
 import android.widget.FrameLayout
 import androidx.activity.ComponentActivity
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.Box
@@ -194,11 +195,39 @@ class MainActivity : ComponentActivity() {
                     Box(
                         Modifier
                             .fillMaxSize()
-                            .pointerInput(freeMode, isPlaced, createMode) {
-                                detectTapGestures { offset ->
-                                    if (createMode && (isPlaced || freeMode)) {
-                                        renderer.enqueueCreateTap(offset.x, offset.y)
-                                    } else {
+                            .pointerInput(freeMode, isPlaced, createMode, selectedElement) {
+                                if (createMode && (isPlaced || freeMode)) {
+                                    awaitEachGesture {
+                                        val down = awaitFirstDown(requireUnconsumed = false)
+                                        val startX = down.position.x
+                                        val startY = down.position.y
+                                        val pouring = selectedElement.isParticle
+                                        if (pouring) renderer.beginCreateDrag(startX, startY)
+                                        var moved = 0f
+                                        var endX = startX
+                                        var endY = startY
+                                        while (true) {
+                                            val event = awaitPointerEvent()
+                                            val change = event.changes
+                                                .firstOrNull { it.id == down.id } ?: break
+                                            endX = change.position.x
+                                            endY = change.position.y
+                                            if (!change.pressed) break
+                                            val ddx = change.position.x - change.previousPosition.x
+                                            val ddy = change.position.y - change.previousPosition.y
+                                            moved += kotlin.math.sqrt(ddx * ddx + ddy * ddy)
+                                            if (pouring) {
+                                                change.consume()
+                                                renderer.moveCreateDrag(endX, endY)
+                                            }
+                                        }
+                                        if (pouring) renderer.endCreateDrag()
+                                        if (moved < viewConfiguration.touchSlop * 2f) {
+                                            renderer.enqueueCreateTap(endX, endY)
+                                        }
+                                    }
+                                } else {
+                                    detectTapGestures { offset ->
                                         when {
                                             freeMode -> freeCamera?.onTap?.invoke(offset.x, offset.y)
                                             !isPlaced -> {
@@ -212,20 +241,8 @@ class MainActivity : ComponentActivity() {
                             }
                             .pointerInput(freeMode, isPlaced, createMode) {
                                 if (createMode && (isPlaced || freeMode)) {
-                                    detectDragGestures(
-                                        onDragStart = { offset ->
-                                            renderer.beginCreateDrag(offset.x, offset.y)
-                                        },
-                                        onDragEnd = { renderer.endCreateDrag() },
-                                        onDragCancel = { renderer.endCreateDrag() },
-                                        onDrag = { change, _ ->
-                                            change.consume()
-                                            renderer.moveCreateDrag(
-                                                change.position.x,
-                                                change.position.y
-                                            )
-                                        }
-                                    )
+                                    // Create-mode gestures are handled by the combined
+                                    // tap/drag pointerInput above.
                                 } else if (freeMode) {
                                     detectTransformGestures { _, pan, zoom, _ ->
                                         freeCamera?.orbitBy(pan.x, pan.y)

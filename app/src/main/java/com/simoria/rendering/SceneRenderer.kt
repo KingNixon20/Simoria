@@ -1200,9 +1200,11 @@ class SceneRenderer(
         val dy = createDir[1]
         val dz = createDir[2]
 
-        // Slab test against the world AABB
+        // Slab test against the world AABB. Local distance from the camera to
+        // the island can be thousands of micro-voxels when zoomed out, so the
+        // upper bound must be effectively unbounded.
         var tMin = 0f
-        var tMax = 1400f
+        var tMax = 1e9f
         val origins = floatArrayOf(ox, oy, oz)
         val dirs = floatArrayOf(dx, dy, dz)
         val maxs = floatArrayOf(
@@ -1229,9 +1231,11 @@ class SceneRenderer(
             }
         }
 
-        // March until the ray dips under the column surface
+        // March until the ray dips under the column surface (bounded so a
+        // grazing ray can never stall a frame)
         var t = tMin
-        while (t <= tMax) {
+        var steps = 0
+        while (t <= tMax && steps < 8000) {
             val px = ox + dx * t
             val py = oy + dy * t
             val pz = oz + dz * t
@@ -1244,6 +1248,7 @@ class SceneRenderer(
                 }
             }
             t += 1.0f
+            steps++
         }
 
         // Fallback: project onto the flat rock plane when the ray points down
