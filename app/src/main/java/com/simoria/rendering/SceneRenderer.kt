@@ -217,7 +217,7 @@ class SceneRenderer(
         createSpawnAccum = 0f
     }
 
-    /** Create-mode brush size 1..10: particles dispensed at once + spread. */
+    /** Create-mode brush size 1..10: deposit footprint, pour rate and spread. */
     fun setBrushSize(level: Int) {
         brushLevel = level.coerceIn(CreateElement.MIN_BRUSH, CreateElement.MAX_BRUSH)
     }
@@ -563,6 +563,7 @@ class SceneRenderer(
         prog.setFloat("uWaterPass", 0f)
         prog.setVec3("uEmissive", 0f, 0f, 0f)
         prog.setFloat("uEmissiveBoost", 0f)
+        prog.setFloat("uVoxelTerrain", 1f)
 
         // Shadow lookup state shared by every lit pass below
         prog.setInt("uShadowMap", 0)
@@ -577,7 +578,8 @@ class SceneRenderer(
 
         for (i in opaqueChunks.indices) opaqueChunks[i]?.draw()
 
-        // Entities with slight emissive lift at night
+        // Entities with slight emissive lift at night (no terrain voxel grid)
+        prog.setFloat("uVoxelTerrain", 0f)
         val nf = 1f - amb.coerceIn(0f, 1f)
         prog.setVec3("uEmissive", 0.15f * nf, 0.08f * nf, 0.02f * nf)
         prog.setFloat("uEmissiveBoost", nf * 0.4f)
@@ -772,6 +774,7 @@ class SceneRenderer(
         prog.setFloat("uEmissiveBoost", 0.55f)
         prog.setFloat("uHasShadow", 0f)
         prog.setFloat("uShadowStrength", 0f)
+        prog.setFloat("uVoxelTerrain", 0f)
         mesh.draw()
     }
 
@@ -1100,9 +1103,9 @@ class SceneRenderer(
         }
         val elem = createElement
         val brush = brushLevel
-        val burst = 4 + brush * 2
-        val spawnRate = 20f + brush * 12f
-        val spread = 1.5f + brush * 2.5f
+        val burst = 2 + brush
+        val spawnRate = 5f + brush * 1.1f
+        val spread = 2f + brush * 1.5f
 
         val tx = createTapX
         val ty = createTapY
@@ -1113,7 +1116,7 @@ class SceneRenderer(
             if (hit != null) {
                 if (elem.isParticle) {
                     repeat(burst) {
-                        sim.spawnElementParticle(elem, hit[0], hit[2], hit[1], spread)
+                        sim.spawnElementParticle(elem, hit[0], hit[2], hit[1], spread, brush)
                     }
                 } else {
                     sim.placeCreateObject(elem, hit[0], hit[2], hit[1])
@@ -1136,7 +1139,7 @@ class SceneRenderer(
                 if (count > 0) {
                     createSpawnAccum -= count
                     repeat(count) {
-                        sim.spawnElementParticle(elem, hit[0], hit[2], hit[1], spread)
+                        sim.spawnElementParticle(elem, hit[0], hit[2], hit[1], spread, brush)
                     }
                 }
             }

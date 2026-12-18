@@ -1,21 +1,21 @@
 package com.simoria.world
 
-import kotlin.math.abs
 import kotlin.math.max
-import kotlin.math.sqrt
 
 /**
- * Builds a single, heavily culled terrain mesh from a [TerrainWorld].
+ * Builds a heavily culled terrain mesh from a [TerrainWorld].
  *
- * The world is meshed at micro-voxel resolution (1056² columns). Smooth
- * terrain shading is kept: top terrain faces take their normal from the
- * surrounding height field and their colour from neighbouring surface
- * blocks, so adjacent micro-cells read as one continuous sunlit landscape.
+ * The world is meshed at true micro-voxel resolution (1056² columns). Every
+ * emitted face carries its exact cube normal and per-corner ambient occlusion,
+ * so the terrain reads as stacked micro-voxel cubes with crisp stepped edges
+ * (no smooth height-field shading or beveled ramps).
  *
- * To keep the mesh small despite the huge cell count, flat uniform faces are
- * greedy-merged into rectangles (a flat rock slab collapses to a handful of
- * quads per chunk), while sloped / colour-transition faces keep their exact
- * per-corner attributes.
+ * To keep the mesh small despite the huge cell count, faces with identical
+ * attributes are greedy-merged into rectangles. Per-micro-voxel colour
+ * variation and seams are added in the fragment shader from the local voxel
+ * position, so merged slabs still read as individual micro-voxels up close.
+ * Emitted quads are expanded by a tiny overlap so T-junctions and chunk seams
+ * can never show cracks / gaps.
  *
  * Vertex layout (10 floats):
  *   position.xyz | normal.xyz | color.rgba
@@ -24,11 +24,8 @@ object VoxelMeshBuilder {
 
     const val FLOATS_PER_VERTEX = 10
 
-    /** How strongly the height field tilts the smoothed terrain normals. */
-    private const val SLOPE_STRENGTH = 0.85f
-
-    /** Max height step that still reads as a gentle slope (beveled side faces). */
-    private const val BEVEL_STEP = 2.5f
+    /** Tiny in-plane overlap (blocks) that seals T-junction cracks. */
+    private const val FACE_OVERLAP = 0.02f
 
     data class MeshData(
         val vertices: FloatArray,
@@ -111,142 +108,23 @@ object VoxelMeshBuilder {
         intArrayOf(1, 0, 0, 1)  // -Z
     )
 
-    /**
-     * Per-column terrain lookup used for smooth-shading. The terrain surface
-     * is the highest [BlockType.isTerrain] block, so trees, huts and other
-     * props never bend the ground normals.
-     */
-    private class SurfaceFields(
-        val minX: Int,
-        val minZ: Int,
-        val width: Int,
-        val height: Int,
-        val topY: FloatArray,
-        val colR: FloatArray,
-        val colG: FloatArray,
-        val colB: FloatArray,
-        /** Highest non-empty block row in the region (bounds the face pass). */
-        val maxY: Int
-    ) {
-        fun indexOrNeg(x: Int, z: Int): Int {
-            if (x < minX || x >= minX + width) return -1
-            if (z < minZ || z >= minZ + height) return -1
-            return (z - minZ) * width + (x - minX)
-        }
-    }
-
-    private fun buildSurfaceFields(
-        world: TerrainWorld,
-        minX: Int,
-        maxX: Int,
-        minZ: Int,
-        maxZ: Int
-    ): SurfaceFields {
-        val margin = 2
-        val x0 = minX - margin
-        val z0 = minZ - margin
-        val w = (maxX + margin) - x0
-        val h = (maxZ + margin) - z0
-        val topY = FloatArray(w * h) { Float.NaN }
-        val colR = FloatArray(w * h)
-        val colG = FloatArray(w * h)
-        val colB = FloatArray(w * h)
-        val rgba = FloatArray(4)
-        var maxColumnTop = 0
-
-        for (z in z0 until z0 + h) {
-            for (x in x0 until x0 + w) {
-                val hint = world.topAnyY(x, z)
-                if (hint < 0) continue
-                if (hint > maxColumnTop) maxColumnTop = hint
-                val startY = hint.coerceAtMost(world.sizeY - 1)
-                for (y in startY downTo 0) {
-                    val t = world.getBlock(x, y, z)
-                    if (!t.isTerrain) continue
-                    val i = (z - z0) * w + (x - x0)
-                    topY[i] = (y + 1).toFloat()
-                    BlockType.unpackRgba(t.rgba, rgba)
-                    colR[i] = rgba[0]
-                    colG[i] = rgba[1]
-                    colB[i] = rgba[2]
-                    break
-                }
-            }
-        }
-        val maxY = maxOf(maxColumnTop, world.waterLevel).coerceIn(0, world.sizeY - 1)
-        return SurfaceFields(x0, z0, w, h, topY, colR, colG, colB, maxY)
-    }
-
-    /**
-     * Smoothed normal + averaged surface colour at the grid corner (gx, gz).
-     * Returns false when no terrain column touches that corner.
-     */
-    private fun cornerShade(
-        fields: SurfaceFields,
-        gx: Int,
-        gz: Int,
-        outNormal: FloatArray,
-        outColor: FloatArray
-    ): Boolean {
-        var hlSum = 0f; var hlN = 0
-        var hrSum = 0f; var hrN = 0
-        var hbSum = 0f; var hbN = 0
-        var hfSum = 0f; var hfN = 0
-        var crSum = 0f; var cgSum = 0f; var cbSum = 0f; var cN = 0
-
-        for (k in 0 until 4) {
-            val cx = if (k == 0 || k == 2) gx - 1 else gx
-            val cz = if (k < 2) gz - 1 else gz
-            val i = fields.indexOrNeg(cx, cz)
-            if (i < 0) continue
-            val top = fields.topY[i]
-            if (top.isNaN()) continue
-            val left = (k == 0 || k == 2)
-            val back = (k < 2)
-            if (left) { hlSum += top; hlN++ } else { hrSum += top; hrN++ }
-            if (back) { hbSum += top; hbN++ } else { hfSum += top; hfN++ }
-            crSum += fields.colR[i]
-            cgSum += fields.colG[i]
-            cbSum += fields.colB[i]
-            cN++
-        }
-        if (cN == 0) return false
-
-        val hl = if (hlN > 0) hlSum / hlN else if (hrN > 0) hrSum / hrN else 0f
-        val hr = if (hrN > 0) hrSum / hrN else hl
-        val hb = if (hbN > 0) hbSum / hbN else if (hfN > 0) hfSum / hfN else 0f
-        val hf = if (hfN > 0) hfSum / hfN else hb
-
-        val dx = (hl - hr) * SLOPE_STRENGTH
-        val dz = (hb - hf) * SLOPE_STRENGTH
-        val len = sqrt(dx * dx + 1f + dz * dz).coerceAtLeast(1e-4f)
-        outNormal[0] = dx / len
-        outNormal[1] = 1f / len
-        outNormal[2] = dz / len
-        outColor[0] = crSum / cN
-        outColor[1] = cgSum / cN
-        outColor[2] = cbSum / cN
-        return true
-    }
-
     // ------------------------------------------------------------------
-    // Per-face attribute evaluation
+    // Per-face attribute evaluation (crisp micro-voxel cubes)
     // ------------------------------------------------------------------
 
     /**
      * Fills [out] with 4 corners × (normal xyz, colour rgb, alpha).
-     * Uses the same smooth terrain shading / bevel / AO rules as before.
+     * Normal is the flat cube face normal; colour is the block colour with
+     * per-corner ambient occlusion. No height-field smoothing or beveling —
+     * every face stays a crisp micro-voxel step.
      */
     private fun computeFaceAttrs(
         world: TerrainWorld,
-        fields: SurfaceFields,
         type: BlockType,
         x: Int, y: Int, z: Int,
         face: Int,
         rgba: FloatArray,
-        out: FloatArray,
-        scratchN: FloatArray,
-        scratchC: FloatArray
+        out: FloatArray
     ) {
         val corners = FACE_CORNERS[face]
         val n = FACE_NORMALS[face]
@@ -254,68 +132,28 @@ object VoxelMeshBuilder {
         BlockType.unpackRgba(type.rgba, rgba)
 
         val alpha = if (type.isLiquid) 1f else rgba[3]
-        val isTop = face == 2
-        val terrain = type.isTerrain
-
-        var bevelBlend = 0f
-        if (terrain && !isTop && face != 3) {
-            val ownTop = fields.indexOrNeg(x, z).let { if (it >= 0) fields.topY[it] else Float.NaN }
-            val nbTop = fields.indexOrNeg(x + n[0], z + n[2]).let {
-                if (it >= 0) fields.topY[it] else Float.NaN
-            }
-            if (!ownTop.isNaN() && !nbTop.isNaN() && abs(ownTop - nbTop) <= BEVEL_STEP) {
-                bevelBlend = 0.6f
-            }
-        }
-
         val nxF = n[0].toFloat()
         val nyF = n[1].toFloat()
         val nzF = n[2].toFloat()
+        val aoBase = when (face) {
+            2 -> 0.86f   // top
+            3 -> 0.55f   // bottom
+            else -> 0.72f
+        }
+        val aoSpan = 1f - aoBase
 
         for (ci in 0 until 4) {
             val c = corners[ci]
-            var nx = nxF
-            var ny = nyF
-            var nz = nzF
-            var cr = rgba[0]
-            var cg = rgba[1]
-            var cb = rgba[2]
-
-            if (terrain && (isTop || bevelBlend > 0f)) {
-                val hasShade = cornerShade(
-                    fields,
-                    x + c[0],
-                    z + c[2],
-                    scratchN,
-                    scratchC
-                )
-                if (hasShade) {
-                    if (isTop) {
-                        nx = scratchN[0]
-                        ny = scratchN[1]
-                        nz = scratchN[2]
-                        cr = rgba[0] * 0.42f + scratchC[0] * 0.58f
-                        cg = rgba[1] * 0.42f + scratchC[1] * 0.58f
-                        cb = rgba[2] * 0.42f + scratchC[2] * 0.58f
-                    } else {
-                        nx = nxF * (1f - bevelBlend) + scratchN[0] * bevelBlend
-                        ny = nyF * (1f - bevelBlend) + scratchN[1] * bevelBlend
-                        nz = nzF * (1f - bevelBlend) + scratchN[2] * bevelBlend
-                    }
-                }
-            }
-
             val ao = vertexAo(world, x, y, z, c, n)
-            val aoMul = if (isTop) 0.82f + 0.18f * ao else 0.72f + 0.28f * ao
-            val nLen = sqrt(nx * nx + ny * ny + nz * nz).coerceAtLeast(1e-4f)
+            val aoMul = aoBase + aoSpan * ao
 
             val o = ci * 7
-            out[o] = nx / nLen
-            out[o + 1] = ny / nLen
-            out[o + 2] = nz / nLen
-            out[o + 3] = (cr * aoMul).coerceIn(0f, 1f)
-            out[o + 4] = (cg * aoMul).coerceIn(0f, 1f)
-            out[o + 5] = (cb * aoMul).coerceIn(0f, 1f)
+            out[o] = nxF
+            out[o + 1] = nyF
+            out[o + 2] = nzF
+            out[o + 3] = (rgba[0] * aoMul).coerceIn(0f, 1f)
+            out[o + 4] = (rgba[1] * aoMul).coerceIn(0f, 1f)
+            out[o + 5] = (rgba[2] * aoMul).coerceIn(0f, 1f)
             out[o + 6] = alpha
         }
     }
@@ -436,15 +274,26 @@ object VoxelMeshBuilder {
         out: MeshWriter,
         face: Int,
         bx: Int, by: Int, bz: Int,
-        attr: FloatArray
+        attr: FloatArray,
+        overlap: Float
     ) {
         val corners = FACE_CORNERS[face]
+        val n = FACE_NORMALS[face]
         val base = out.beginQuad()
         for (ci in 0 until 4) {
             val c = corners[ci]
             val o = ci * 7
+            var px = (bx + c[0]).toFloat()
+            var py = (by + c[1]).toFloat()
+            var pz = (bz + c[2]).toFloat()
+            // Nudge tangential edges out slightly so neighbouring faces overlap
+            if (overlap != 0f) {
+                if (n[0] == 0) px += if (c[0] == 1) overlap else -overlap
+                if (n[1] == 0) py += if (c[1] == 1) overlap else -overlap
+                if (n[2] == 0) pz += if (c[2] == 1) overlap else -overlap
+            }
             out.vertex(
-                (bx + c[0]).toFloat(), (by + c[1]).toFloat(), (bz + c[2]).toFloat(),
+                px, py, pz,
                 attr[o], attr[o + 1], attr[o + 2],
                 attr[o + 3], attr[o + 4], attr[o + 5], attr[o + 6]
             )
@@ -458,7 +307,8 @@ object VoxelMeshBuilder {
         planeCoord: Int,
         u0: Int, u1: Int,
         v0: Int, v1: Int,
-        sigId: Int
+        sigId: Int,
+        overlap: Float
     ) {
         val nAxis = F_N_AXIS[face]
         val uAxis = F_U_AXIS[face]
@@ -476,8 +326,8 @@ object VoxelMeshBuilder {
 
         val base = out.beginQuad()
         for (ci in 0 until 4) {
-            val uu = if (du[ci] == 1) u1 else u0
-            val vv = if (dv[ci] == 1) v1 else v0
+            val uu = if (du[ci] == 1) u1 + overlap else u0 - overlap
+            val vv = if (dv[ci] == 1) v1 + overlap else v0 - overlap
             var px = 0f
             var py = 0f
             var pz = 0f
@@ -503,7 +353,7 @@ object VoxelMeshBuilder {
 
     private fun buildWorld(
         world: TerrainWorld,
-        fields: SurfaceFields,
+        maxY: Int,
         includeWater: Boolean,
         minX: Int,
         maxX: Int,
@@ -513,8 +363,7 @@ object VoxelMeshBuilder {
         val out = MeshWriter()
         val rgba = FloatArray(4)
         val attr = FloatArray(28)
-        val scratchN = FloatArray(3)
-        val scratchC = FloatArray(3)
+        val overlap = if (includeWater) 0f else FACE_OVERLAP
 
         for (face in 0..5) {
             val nAxis = F_N_AXIS[face]
@@ -527,11 +376,11 @@ object VoxelMeshBuilder {
             val nrmZ = nrm[2]
 
             val sLo = when (nAxis) { 0 -> minX; 1 -> 0; else -> minZ }
-            val sHi = when (nAxis) { 0 -> maxX; 1 -> fields.maxY + 1; else -> maxZ }
+            val sHi = when (nAxis) { 0 -> maxX; 1 -> maxY + 1; else -> maxZ }
             val uLo = when (uAxis) { 0 -> minX; 1 -> 0; else -> minZ }
-            val uHi = when (uAxis) { 0 -> maxX; 1 -> fields.maxY + 1; else -> maxZ }
+            val uHi = when (uAxis) { 0 -> maxX; 1 -> maxY + 1; else -> maxZ }
             val vLo = when (vAxis) { 0 -> minX; 1 -> 0; else -> minZ }
-            val vHi = when (vAxis) { 0 -> maxX; 1 -> fields.maxY + 1; else -> maxZ }
+            val vHi = when (vAxis) { 0 -> maxX; 1 -> maxY + 1; else -> maxZ }
             val uLen = uHi - uLo
             val vLen = vHi - vLo
             if (uLen <= 0 || vLen <= 0) continue
@@ -569,8 +418,6 @@ object VoxelMeshBuilder {
                         val type = world.getBlock(bx, by, bz)
                         if (type == BlockType.AIR) continue
                         if (type.isLiquid != includeWater) continue
-                        // World-floor bottom faces are hidden under the slab
-                        if (face == 3 && by == 0) continue
 
                         val other = world.getBlock(bx + nrmX, by + nrmY, bz + nrmZ)
                         val visible = other == BlockType.AIR ||
@@ -580,14 +427,14 @@ object VoxelMeshBuilder {
                         if (type.isLiquid && other.isSolid) continue
 
                         computeFaceAttrs(
-                            world, fields, type, bx, by, bz, face,
-                            rgba, attr, scratchN, scratchC
+                            world, type, bx, by, bz, face,
+                            rgba, attr
                         )
                         if (isUniformAttr(attr)) {
                             val id = internUniformSig(attr)
                             mask[maskRow + ui] = id
                         } else {
-                            emitSingleFace(out, face, bx, by, bz, attr)
+                            emitSingleFace(out, face, bx, by, bz, attr, overlap)
                         }
                     }
                 }
@@ -620,7 +467,7 @@ object VoxelMeshBuilder {
                             out, face, planeCoord,
                             uLo + ui, uLo + ui + w,
                             vLo + vi, vLo + vi + h,
-                            id
+                            id, overlap
                         )
                         for (hh in 0 until h) {
                             val base = (vi + hh) * uLen + ui
@@ -645,12 +492,21 @@ object VoxelMeshBuilder {
         maxX: Int,
         maxZ: Int
     ): WorldMeshes {
-        val fields = buildSurfaceFields(world, minX, maxX, minZ, maxZ)
-        val opaque = buildWorld(world, fields, includeWater = false, minX, maxX, minZ, maxZ)
+        // Exact vertical bounds for this region (liquids included) so every
+        // block in the chunk is meshed — nothing is clipped away.
+        var maxY = world.waterLevel.coerceAtLeast(0)
+        for (z in minZ until maxZ) {
+            for (x in minX until maxX) {
+                val top = world.topAnyY(x, z)
+                if (top > maxY) maxY = top
+            }
+        }
+        maxY = maxY.coerceIn(0, world.sizeY - 1)
+        val opaque = buildWorld(world, maxY, includeWater = false, minX, maxX, minZ, maxZ)
         val water = if (world.waterBlocks == 0) {
             EMPTY_MESH
         } else {
-            buildWorld(world, fields, includeWater = true, minX, maxX, minZ, maxZ)
+            buildWorld(world, maxY, includeWater = true, minX, maxX, minZ, maxZ)
         }
         return WorldMeshes(opaque = opaque, water = water)
     }

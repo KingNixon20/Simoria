@@ -6,13 +6,13 @@ import kotlin.math.ceil
 /**
  * World generator + shared prop builders for the tabletop sandbox.
  *
- * The starting world is a flat, thin layer of rock — nothing else exists yet.
+ * The starting world is a flat rock slab exactly [INITIAL_ROCK_LAYERS] micro
+ * voxels deep, covering every column with no gaps — nothing else exists yet.
  * Everything on top of it (sand, dirt, water, saplings, animals, people) is
  * added by the player in create mode.
  *
- * The grid is 528×48×528 fine blocks (3× the previous footprint), so terrain
- * blocks are three times smaller relative to the diorama. Props and entities
- * are scaled by [OBJECT_SCALE] to keep their physical size readable.
+ * The grid is 1056×96×1056 micro-voxels. Props and entities are scaled by
+ * [OBJECT_SCALE] to keep their physical size readable.
  */
 class VoxelTerrainGenerator(
     val seed: Long = System.nanoTime()
@@ -41,7 +41,7 @@ class VoxelTerrainGenerator(
         /** Fine-voxel multiplier per axis over the coarse grid. */
         const val RESOLUTION = 2
 
-        /** Coarse grid per axis — 264 × 2 = 528 fine blocks (3× wider). */
+        /** Coarse grid per axis — 528 × 2 = 1056 micro-voxels. */
         const val COARSE_SIZE = 528
         const val COARSE_HEIGHT = 48
 
@@ -51,8 +51,8 @@ class VoxelTerrainGenerator(
         /** Props / entities are 3× larger in blocks to match the finer grid. */
         const val OBJECT_SCALE = 6
 
-        /** Thickness of the starting flat rock layer. */
-        const val INITIAL_ROCK_LAYERS = 4
+        /** Starting flat rock slab: exactly 2 micro-voxel layers deep. */
+        const val INITIAL_ROCK_LAYERS = 2
         const val INITIAL_SURFACE_Y = INITIAL_ROCK_LAYERS.toFloat()
 
         /** Footprint half-width (incl. roof overhang) and height of a hut. */
@@ -60,8 +60,8 @@ class VoxelTerrainGenerator(
         const val HUT_HEIGHT = 36
 
         /** Sapling growth stages: trunk height and canopy radius in blocks. */
-        private val SAPLING_TRUNK = intArrayOf(12, 24, 36)
-        private val SAPLING_CANOPY = floatArrayOf(7.2f, 13.2f, 19.2f)
+        private val SAPLING_TRUNK = intArrayOf(16, 32, 48)
+        private val SAPLING_CANOPY = floatArrayOf(9.0f, 17.0f, 25.0f)
         const val SAPLING_MAX_STAGE = 2
 
         fun saplingTrunkHeight(stage: Int): Int =

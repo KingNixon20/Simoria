@@ -11,6 +11,7 @@ import com.simoria.simulation.SimTypes.VillagerSnapshot
 import com.simoria.world.BlockType
 import com.simoria.world.TerrainWorld
 import com.simoria.world.VoxelTerrainGenerator
+import kotlin.math.ceil
 import kotlin.math.cos
 import kotlin.math.floor
 import kotlin.math.sin
@@ -39,12 +40,12 @@ class EcosystemSimulation(
         const val DAY_LENGTH_SECONDS = 120f
 
         /** Element particle physics (blocks / s²). */
-        private const val ELEMENT_GRAVITY = 84f
+        private const val ELEMENT_GRAVITY = 110f
         private const val MAX_ELEMENT_PARTICLES = 700
-        private const val MAX_WATER_CELLS = 4000
-        private const val WATER_FLOW_STEP = 0.11f
-        private const val WATER_FLOW_BUDGET = 900
-        private const val SAPLING_GROW_SECONDS = 2.6f
+        private const val MAX_WATER_CELLS = 16000
+        private const val WATER_FLOW_STEP = 0.08f
+        private const val WATER_FLOW_BUDGET = 1600
+        private const val SAPLING_GROW_SECONDS = 1.8f
 
         /** World-unit range scale for interaction ranges (old grid × 3). */
         const val OBJECT_RANGE_SCALE =
@@ -127,7 +128,8 @@ class EcosystemSimulation(
         var y: Float,
         var z: Float,
         var vy: Float,
-        val kind: CreateElement
+        val kind: CreateElement,
+        val brush: Int
     )
 
     private class Sapling(
@@ -247,7 +249,8 @@ class EcosystemSimulation(
         x: Float,
         z: Float,
         groundY: Float,
-        spread: Float = 11.5f
+        spread: Float = 11.5f,
+        brush: Int = CreateElement.DEFAULT_BRUSH
     ) {
         if (!element.isParticle) return
         if (elementParticles.size >= MAX_ELEMENT_PARTICLES) return
@@ -256,7 +259,8 @@ class EcosystemSimulation(
         val pz = (z + (rng.nextFloat() - 0.5f) * 2f * spread).coerceIn(1f, w.sizeZ - 2f)
         val spawnY = (maxOf(groundY + 8f, (w.sizeY - 7).toFloat()) + rng.nextFloat() * 2f)
             .coerceAtMost(w.sizeY - 1f)
-        elementParticles += ElementParticle(px, spawnY, pz, 0f, element)
+        val b = brush.coerceIn(CreateElement.MIN_BRUSH, CreateElement.MAX_BRUSH)
+        elementParticles += ElementParticle(px, spawnY, pz, 0f, element, b)
     }
 
     /** Place a discrete object (sapling / animal / human) on the tapped terrain. */
@@ -269,10 +273,11 @@ class EcosystemSimulation(
         when (element) {
             CreateElement.SAPLING -> {
                 var baseY = (w.surfaceY(ix, iz) + 1).coerceAtLeast(1)
-                while (baseY < w.sizeY - 20 && !w.isAir(ix, baseY, iz)) baseY++
-                if (baseY >= w.sizeY - 20) return
+                while (baseY < w.sizeY - 40 && !w.isAir(ix, baseY, iz)) baseY++
+                if (baseY >= w.sizeY - 40) return
                 val style = rng.nextInt(3)
                 VoxelTerrainGenerator.placeSaplingStage(w, ix, iz, baseY, style, 0)
+                spreadGrass(w, ix, iz, 10f)
                 val node = ResourceNode(
                     id = nextResourceId++,
                     kind = ResourceKind.TREE,
@@ -283,7 +288,7 @@ class EcosystemSimulation(
                 )
                 resources += node
                 saplings += Sapling(ix, iz, baseY, style, node)
-                notifyRegion(ix - 10, iz - 10, ix + 10, iz + 10, baseY, BlockType.WOOD)
+                notifyRegion(ix - 14, iz - 14, ix + 14, iz + 14, baseY, BlockType.WOOD)
                 ensureAmbience()
                 captureSnapshot()
             }
@@ -293,6 +298,9 @@ class EcosystemSimulation(
                 val id = nextAnimalId++
                 var by = (w.surfaceY(ix, iz) + 1).coerceAtLeast(1)
                 while (by < w.sizeY - 12 && !w.isAir(ix, by, iz)) by++
+                // Animals seed a grazed meadow around where they are placed
+                spreadGrass(w, ix, iz, 15f)
+                scatterMeadowTufts(w, ix, iz, by, 15f)
                 animals += AnimalAI(
                     id, kind, ix + 0.5f, iz + 0.5f, by.toFloat(),
                     RngLite(seed + 9000L + id * 31L)
@@ -303,6 +311,8 @@ class EcosystemSimulation(
                 val id = nextVillagerId++
                 var by = (w.surfaceY(ix, iz) + 1).coerceAtLeast(1)
                 while (by < w.sizeY - 12 && !w.isAir(ix, by, iz)) by++
+                // People terraform a flat camp lawn with a campfire beside them
+                placeHumanCamp(w, ix, iz, by)
                 villagers += VillagerAI(
                     id, ix + 0.5f, iz + 0.5f, by.toFloat(),
                     RngLite(seed + 5000L + id * 97L)
@@ -310,6 +320,216 @@ class EcosystemSimulation(
                 captureSnapshot()
             }
             else -> {}
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Element terrain shaping
+    // ------------------------------------------------------------------
+
+    /**
+     * Stamp a rough mound/dune centred on a landing column. Radius and peak
+     * height scale with the brush so a single grain visibly reshapes terrain.
+     */
+    private fun stampMound(
+        w: TerrainWorld,
+        cx: Int,
+        cz: Int,
+        radius: Float,
+        slope: Float,
+        type: BlockType
+    ) {
+        val r = radius.coerceAtLeast(1f)
+        val r2 = r * r
+        val lim = ceil(r).toInt()
+        val minX = (cx - lim).coerceAtLeast(1)
+        val maxX = (cx + lim).coerceAtMost(w.sizeX - 2)
+        val minZ = (cz - lim).coerceAtLeast(1)
+        val maxZ = (cz + lim).coerceAtMost(w.sizeZ - 2)
+        var maxY = 0
+        for (z in minZ..maxZ) {
+            val dz = z - cz
+            for (x in minX..maxX) {
+                val dx = x - cx
+                val d2 = (dx * dx + dz * dz).toFloat()
+                if (d2 > r2) continue
+                val h = ((r - sqrt(d2)) * slope).toInt()
+                if (h <= 0) continue
+                var y = (w.surfaceY(x, z) + 1).coerceAtLeast(1)
+                for (dy in 0 until h) {
+                    if (y >= w.sizeY - 1) break
+                    val cell = w.getBlock(x, y, z)
+                    if (cell == BlockType.AIR || cell.isLiquid) {
+                        if (cell.isLiquid) waterCells.remove(w.index(x, y, z))
+                        w.setBlock(x, y, z, type)
+                        if (y > maxY) maxY = y
+                        y++
+                    } else {
+                        break
+                    }
+                }
+            }
+        }
+        if (maxY > 0) notifyRegion(minX, minZ, maxX, maxZ, maxY, type)
+    }
+
+    /** Drop a pooling water plug (disc × height) at the landing column. */
+    private fun stampWater(
+        w: TerrainWorld,
+        cx: Int,
+        cz: Int,
+        topY: Int,
+        radius: Float,
+        height: Int
+    ) {
+        val r = radius.coerceAtLeast(1f)
+        val r2 = r * r
+        val lim = ceil(r).toInt()
+        val minX = (cx - lim).coerceAtLeast(1)
+        val maxX = (cx + lim).coerceAtMost(w.sizeX - 2)
+        val minZ = (cz - lim).coerceAtLeast(1)
+        val maxZ = (cz + lim).coerceAtMost(w.sizeZ - 2)
+        var maxY = topY
+        for (z in minZ..maxZ) {
+            val dz = z - cz
+            for (x in minX..maxX) {
+                val dx = x - cx
+                if ((dx * dx + dz * dz).toFloat() > r2) continue
+                val surf = (w.surfaceY(x, z) + 1).coerceAtLeast(1)
+                var y = maxOf(surf, topY)
+                while (y < w.sizeY - 1 && w.getBlock(x, y, z) == BlockType.WATER) y++
+                var placed = 0
+                while (placed < height && y < w.sizeY - 1) {
+                    if (waterCells.size >= MAX_WATER_CELLS) {
+                        notifyRegion(minX, minZ, maxX, maxZ, maxY, BlockType.WATER)
+                        return
+                    }
+                    when (w.getBlock(x, y, z)) {
+                        BlockType.AIR -> {
+                            w.setBlock(x, y, z, BlockType.WATER)
+                            waterCells.add(w.index(x, y, z))
+                            if (y > maxY) maxY = y
+                            placed++
+                            y++
+                        }
+                        BlockType.WATER -> y++
+                        else -> break
+                    }
+                }
+            }
+        }
+        notifyRegion(minX, minZ, maxX, maxZ, maxY, BlockType.WATER)
+    }
+
+    /** Turn the topmost block in a disc into grass so plants/life reshape the land. */
+    private fun spreadGrass(w: TerrainWorld, cx: Int, cz: Int, radius: Float) {
+        val r = radius.coerceAtLeast(1f)
+        val r2 = r * r
+        val lim = ceil(r).toInt()
+        val minX = (cx - lim).coerceAtLeast(1)
+        val maxX = (cx + lim).coerceAtMost(w.sizeX - 2)
+        val minZ = (cz - lim).coerceAtLeast(1)
+        val maxZ = (cz + lim).coerceAtMost(w.sizeZ - 2)
+        var maxY = 0
+        for (z in minZ..maxZ) {
+            val dz = z - cz
+            for (x in minX..maxX) {
+                val dx = x - cx
+                if ((dx * dx + dz * dz).toFloat() > r2) continue
+                val top = w.surfaceY(x, z)
+                if (top < 1 || top >= w.sizeY - 1) continue
+                val type = when (w.getBlock(x, top, z)) {
+                    BlockType.DIRT, BlockType.DIRT_DARK, BlockType.SAND,
+                    BlockType.STONE, BlockType.STONE_DARK -> BlockType.GRASS
+                    else -> null
+                }
+                if (type != null) {
+                    w.setBlock(x, top, z, type)
+                    if (top > maxY) maxY = top
+                }
+            }
+        }
+        if (maxY > 0) notifyRegion(minX, minZ, maxX, maxZ, maxY, BlockType.GRASS)
+    }
+
+    /** Scatter a few grass/flower tufts across a fresh meadow. */
+    private fun scatterMeadowTufts(w: TerrainWorld, cx: Int, cz: Int, baseY: Int, radius: Float) {
+        repeat(10) {
+            val ang = rng.nextFloat() * 6.2831855f
+            val dist = rng.nextFloat() * radius
+            val x = (cx + cos(ang) * dist).toInt()
+            val z = (cz + sin(ang) * dist).toInt()
+            if (x < 1 || x >= w.sizeX - 1 || z < 1 || z >= w.sizeZ - 1) return@repeat
+            val y = (w.surfaceY(x, z) + 1).coerceAtLeast(1)
+            if (y >= w.sizeY - 1 || !w.isAir(x, y, z)) return@repeat
+            if (w.getBlock(x, y - 1, z) != BlockType.GRASS) return@repeat
+            w.setBlock(
+                x, y, z,
+                if (rng.nextFloat() < 0.3f) BlockType.FLOWER else BlockType.TALL_GRASS
+            )
+        }
+        notifyRegion(cx - radius.toInt(), cz - radius.toInt(), cx + radius.toInt(), cz + radius.toInt(), baseY + 1, BlockType.TALL_GRASS)
+    }
+
+    /**
+     * Human placement terraforms a flat grass camp pad and builds a campfire
+     * beside the villager so people visibly reshape the landscape.
+     */
+    private fun placeHumanCamp(w: TerrainWorld, cx: Int, cz: Int, baseY: Int) {
+        val r = 8
+        val padTop = baseY - 1
+        val innerR2 = (r - 3) * (r - 3)
+        var changed = false
+        for (dz in -r..r) {
+            val z = cz + dz
+            if (z < 1 || z >= w.sizeZ - 1) continue
+            for (dx in -r..r) {
+                val x = cx + dx
+                if (x < 1 || x >= w.sizeX - 1) continue
+                val d2 = dx * dx + dz * dz
+                if (d2 > r * r) continue
+                val surf = w.surfaceY(x, z)
+                if (surf > padTop) {
+                    for (y in padTop + 1..surf) {
+                        if (w.inBounds(x, y, z)) w.setBlock(x, y, z, BlockType.AIR)
+                    }
+                } else if (surf < padTop) {
+                    for (y in (surf + 1)..padTop) {
+                        if (w.inBounds(x, y, z)) w.setBlock(x, y, z, BlockType.DIRT)
+                    }
+                }
+                if (w.inBounds(x, padTop, z)) {
+                    w.setBlock(
+                        x, padTop, z,
+                        if (d2 <= innerR2) BlockType.GRASS else BlockType.DIRT
+                    )
+                }
+                changed = true
+            }
+        }
+
+        // Campfire + stone ring beside the villager (within the pad)
+        val fx = (cx + 5).coerceIn(cx - r + 2, cx + r - 2)
+        val fz = cz
+        if (w.inBounds(fx, baseY, fz) && w.inBounds(fx, baseY + 1, fz)) {
+            w.setBlock(fx, baseY, fz, BlockType.CAMPFIRE)
+            w.setBlock(fx, baseY + 1, fz, BlockType.EMBER)
+            for (dx in -2..2) {
+                for (dz in -2..2) {
+                    val d = dx * dx + dz * dz
+                    if (d in 4..5) {
+                        val x = fx + dx
+                        val z = fz + dz
+                        if (w.inBounds(x, baseY, z) && w.isAir(x, baseY, z)) {
+                            w.setBlock(x, baseY, z, BlockType.STONE_DARK)
+                        }
+                    }
+                }
+            }
+            campfires += Vec3(fx.toFloat(), baseY.toFloat(), fz.toFloat())
+        }
+        if (changed) {
+            notifyRegion(cx - r, cz - r, cx + r, cz + r, baseY + 1, BlockType.CAMPFIRE)
         }
     }
 
@@ -358,7 +578,7 @@ class EcosystemSimulation(
                 val top = w.surfaceY(ix, iz)
                 val groundTop = (top + 1).toFloat()
                 if (p.y <= groundTop + 0.5f) {
-                    depositElement(w, p.kind, ix, iz, top)
+                    depositElement(w, p.kind, ix, iz, top, p.brush)
                     it.remove()
                 }
             }
@@ -384,36 +604,27 @@ class EcosystemSimulation(
         kind: CreateElement,
         ix: Int,
         iz: Int,
-        top: Int
+        top: Int,
+        brush: Int
     ) {
         val y = (top + 1).coerceAtLeast(1)
         if (y >= w.sizeY - 1) return
+        val b = brush.coerceIn(CreateElement.MIN_BRUSH, CreateElement.MAX_BRUSH)
         when (kind) {
             CreateElement.SAND -> {
-                val cell = w.getBlock(ix, y, iz)
-                if (cell == BlockType.AIR || cell.isLiquid) {
-                    if (cell.isLiquid) waterCells.remove(w.index(ix, y, iz))
-                    w.setBlock(ix, y, iz, BlockType.SAND)
-                    notifyTerrain(ix, y, iz, BlockType.SAND)
-                }
+                // Steep dune: taller, narrower pile
+                val radius = 4.0f + b * 0.85f
+                stampMound(w, ix, iz, radius, slope = 1.0f, type = BlockType.SAND)
             }
             CreateElement.DIRT -> {
-                val cell = w.getBlock(ix, y, iz)
-                if (cell == BlockType.AIR || cell.isLiquid) {
-                    if (cell.isLiquid) waterCells.remove(w.index(ix, y, iz))
-                    w.setBlock(ix, y, iz, BlockType.DIRT)
-                    notifyTerrain(ix, y, iz, BlockType.DIRT)
-                }
+                // Broad low mound: builds walkable land terraces
+                val radius = 5.0f + b * 1.0f
+                stampMound(w, ix, iz, radius, slope = 0.55f, type = BlockType.DIRT)
             }
             CreateElement.WATER -> {
-                if (waterCells.size >= MAX_WATER_CELLS) return
-                var wy = y
-                while (wy < w.sizeY - 1 && w.getBlock(ix, wy, iz) == BlockType.WATER) wy++
-                if (wy >= w.sizeY - 1) return
-                if (w.getBlock(ix, wy, iz) != BlockType.AIR) return
-                w.setBlock(ix, wy, iz, BlockType.WATER)
-                waterCells.add(w.index(ix, wy, iz))
-                notifyTerrain(ix, wy, iz, BlockType.WATER)
+                val radius = 2.5f + b * 0.45f
+                val height = (2 + b * 0.8f).toInt().coerceAtLeast(2)
+                stampWater(w, ix, iz, y, radius, height)
             }
             else -> Unit
         }
@@ -614,7 +825,9 @@ class EcosystemSimulation(
                 VoxelTerrainGenerator.placeSaplingStage(
                     w, sp.x, sp.z, sp.baseY, sp.style, sp.stage
                 )
-                val canopy = if (sp.stage == 1) 14 else 22
+                // Growing trees green the surrounding ground as they expand
+                spreadGrass(w, sp.x, sp.z, if (sp.stage == 1) 18f else 28f)
+                val canopy = if (sp.stage == 1) 22 else 32
                 notifyRegion(
                     sp.x - canopy, sp.z - canopy,
                     sp.x + canopy, sp.z + canopy,
@@ -847,6 +1060,11 @@ class EcosystemSimulation(
                     CreateElement.DIRT -> dirtColor
                     else -> waterColor
                 }
+                val grain = when (p.kind) {
+                    CreateElement.SAND -> 1.6f + p.brush * 0.55f
+                    CreateElement.DIRT -> 1.8f + p.brush * 0.62f
+                    else -> 2.2f + p.brush * 0.75f
+                }
                 add(
                     SimTypes.ParticleSnapshot(
                         x = p.x,
@@ -856,7 +1074,7 @@ class EcosystemSimulation(
                         g = col[1],
                         b = col[2],
                         a = 1f,
-                        size = 3.0f
+                        size = grain
                     )
                 )
             }

@@ -18,12 +18,16 @@ uniform mat4 uModel;
 out vec3 vNormal;
 out vec4 vColor;
 out vec3 vWorldPos;
+out vec3 vLocalPos;
+out vec3 vLocalNormal;
 
 void main() {
     vec4 world = uModel * vec4(aPos, 1.0);
     vWorldPos = world.xyz;
     vNormal = normalize(mat3(uModel) * aNormal);
     vColor = aColor;
+    vLocalPos = aPos;
+    vLocalNormal = aNormal;
     gl_Position = uMvp * vec4(aPos, 1.0);
 }
 """.trimIndent()
@@ -35,6 +39,8 @@ precision highp float;
 in vec3 vNormal;
 in vec4 vColor;
 in vec3 vWorldPos;
+in vec3 vLocalPos;
+in vec3 vLocalNormal;
 
 uniform vec3 uLightDir;
 uniform vec3 uLightColor;
@@ -45,6 +51,7 @@ uniform float uEmissiveBoost;
 uniform float uAlpha;
 uniform float uTime;
 uniform float uWaterPass;
+uniform float uVoxelTerrain;
 
 uniform sampler2D uShadowMap;
 uniform mat4 uLightVP;
@@ -59,8 +66,40 @@ float shadowTap(vec3 proj, float bias) {
     return proj.z - bias > depth ? 0.0 : 1.0;
 }
 
+float voxHash(vec3 p) {
+    p = fract(p * 0.1031);
+    p += dot(p, p.yzx + 33.33);
+    return fract((p.x + p.y) * p.z);
+}
+
 void main() {
     vec3 n = normalize(vNormal);
+
+    // --- Micro-voxel detail (terrain pass only) -------------------------
+    // Greedy-merged terrain quads span many 1-block micro-voxels; rebuild
+    // the individual voxel look here: per-voxel brightness variation plus
+    // subtle dark seams at voxel edges. Fades out when a voxel shrinks below
+    // ~1 pixel so distant views stay stable and shimmer-free.
+    vec3 albedo = vColor.rgb;
+    if (uVoxelTerrain > 0.5) {
+        vec3 ln = normalize(vLocalNormal);
+        vec3 cell = floor(vLocalPos - ln * 0.02);
+        float vh = voxHash(cell + 17.0);
+        vec3 f = fract(vLocalPos);
+        vec3 e = min(f, 1.0 - f);
+        vec3 an = abs(ln);
+        float edgeDist = min(
+            an.x > 0.5 ? 1.0 : e.x,
+            min(an.y > 0.5 ? 1.0 : e.y, an.z > 0.5 ? 1.0 : e.z)
+        );
+        float aa = max(fwidth(vLocalPos.x), max(fwidth(vLocalPos.y), fwidth(vLocalPos.z)));
+        float detail = clamp(1.15 - aa * 1.2, 0.0, 1.0);
+        float seamLine = 1.0 - smoothstep(0.0, 0.10, edgeDist);
+        float vary = mix(1.0, 0.93 + 0.14 * vh, detail);
+        float seam = mix(1.0, 0.82, seamLine * detail);
+        albedo *= vary * seam;
+    }
+
     vec3 l = normalize(uLightDir);
     float ndl = max(dot(n, l), 0.0);
     // Soft wrap lighting — bright, sunlit, never a harsh lambert cut
@@ -89,8 +128,8 @@ void main() {
     vec3 skyFill = uSkyTint * 0.56 + vec3(0.12, 0.13, 0.15);
     vec3 ambientLight = skyFill * uAmbient;
     vec3 sunLight = uLightColor * (0.32 + 0.68 * wrap) * shadow;
-    vec3 lit = vColor.rgb * (ambientLight + sunLight);
-    lit += vColor.rgb * max(n.y, 0.0) * 0.05;
+    vec3 lit = albedo * (ambientLight + sunLight);
+    lit += albedo * max(n.y, 0.0) * 0.05;
 
     // Breathing emissive (campfires)
     float breathe = 0.82 + 0.18 * sin(uTime * 2.1);

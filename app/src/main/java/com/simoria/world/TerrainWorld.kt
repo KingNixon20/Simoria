@@ -148,8 +148,8 @@ class TerrainWorld(
     }
 
     /**
-     * Fast bulk fill used for the starting flat rock layer: writes whole
-     * chunk slabs directly and initialises the height maps.
+     * Fast bulk fill used for the starting flat rock slab: writes every
+     * chunk cell in the column with no gaps and initialises the height maps.
      */
     fun fillFlatBase(layerCount: Int, baseType: BlockType, fillType: BlockType) {
         val n = layerCount.coerceIn(1, sizeY)
