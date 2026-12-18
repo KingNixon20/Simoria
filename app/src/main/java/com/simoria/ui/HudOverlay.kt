@@ -22,6 +22,9 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -40,7 +43,9 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.simoria.rendering.PerfCounters
 import com.simoria.simulation.CreateElement
+import com.simoria.simulation.SimTypes.AnimalKind
 import com.simoria.simulation.TerrainTool
 
 // --- Retro 16-bit palette ------------------------------------------------
@@ -293,20 +298,17 @@ fun HudOverlay(
     isPlaced: Boolean,
     freeMode: Boolean,
     simSpeedLabel: String,
-    dayPhase: Float,
-    xp: Int,
-    level: Int,
     tickSpeedLabel: String,
-    villagerCount: Int,
-    animalCount: Int,
-    treesAlive: Int,
     waterQualityLabel: String,
-    fps: Float,
+    perfPresetLabel: String,
+    hudState: HudState,
     statusHint: String,
     onSaveWorld: () -> Unit,
+    onCyclePerfPreset: () -> Unit,
     createMode: Boolean,
     terrainMode: Boolean,
     selectedElement: CreateElement,
+    selectedAnimalKind: AnimalKind,
     selectedTerrainTool: TerrainTool,
     brushSize: Int,
     onBrushSizeChange: (Int) -> Unit,
@@ -317,9 +319,11 @@ fun HudOverlay(
     onCreateToggle: () -> Unit,
     onTerrainToggle: () -> Unit,
     onSelectElement: (CreateElement) -> Unit,
+    onSelectAnimalKind: (AnimalKind) -> Unit,
     onSelectTerrainTool: (TerrainTool) -> Unit,
     modifier: Modifier = Modifier
 ) {
+    SideEffect { PerfCounters.onHudRecompose() }
     Box(modifier = modifier.fillMaxSize()) {
 
         // --- Top stats bar ------------------------------------------------
@@ -331,14 +335,10 @@ fun HudOverlay(
             isPlaced = isPlaced,
             freeMode = freeMode,
             simSpeedLabel = simSpeedLabel,
-            dayPhase = dayPhase,
-            xp = xp,
-            level = level,
             tickSpeedLabel = tickSpeedLabel,
-            villagerCount = villagerCount,
-            animalCount = animalCount,
-            treesAlive = treesAlive,
-            fps = fps,
+            hudState = hudState,
+            perfPresetLabel = perfPresetLabel,
+            onCyclePerfPreset = onCyclePerfPreset,
             onSaveWorld = onSaveWorld
         )
 
@@ -366,6 +366,8 @@ fun HudOverlay(
                     text = when {
                         createMode -> if (selectedElement.isParticle) {
                             "TAP OR DRAG TO POUR ${selectedElement.label} FROM ABOVE"
+                        } else if (selectedElement == CreateElement.ANIMAL) {
+                            "PICK A FARM ANIMAL · TAP TERRAIN TO PLACE ${selectedAnimalKind.label}"
                         } else {
                             "TAP THE TERRAIN TO PLACE ${selectedElement.label}"
                         }
@@ -385,9 +387,11 @@ fun HudOverlay(
             if (createMode) {
                 CreateTrayPanel(
                     selectedElement = selectedElement,
+                    selectedAnimalKind = selectedAnimalKind,
                     brushSize = brushSize,
                     onBrushSizeChange = onBrushSizeChange,
-                    onSelectElement = onSelectElement
+                    onSelectElement = onSelectElement,
+                    onSelectAnimalKind = onSelectAnimalKind
                 )
             } else if (terrainMode) {
                 TerrainTrayPanel(
@@ -421,32 +425,53 @@ private fun TopStatsBar(
     isPlaced: Boolean,
     freeMode: Boolean,
     simSpeedLabel: String,
-    dayPhase: Float,
-    xp: Int,
-    level: Int,
     tickSpeedLabel: String,
-    villagerCount: Int,
-    animalCount: Int,
-    treesAlive: Int,
-    fps: Float,
+    hudState: HudState,
+    perfPresetLabel: String,
+    onCyclePerfPreset: () -> Unit,
     onSaveWorld: () -> Unit
 ) {
+    SideEffect { PerfCounters.onHudRecompose() }
     val speedSprite = when (simSpeedLabel) {
         "PAUSE" -> SPR_PAUSE
         "2×" -> SPR_FAST
         else -> SPR_PLAY
     }
-    val safePhase = ((dayPhase % 1f) + 1f) % 1f
-    val totalMinutes = (safePhase * 1440f).toInt()
-    val hh = (totalMinutes / 60) % 24
-    val mm = totalMinutes % 60
-    val clock = "${hh.toString().padStart(2, '0')}:${mm.toString().padStart(2, '0')}"
-    val isDay = safePhase in 0.22f..0.78f
-
-    val prevThreshold = 100 * level * (level - 1) / 2
-    val nextThreshold = 100 * level * (level + 1) / 2
-    val xpProgress = ((xp - prevThreshold).toFloat() /
-        (nextThreshold - prevThreshold).coerceAtLeast(1)).coerceIn(0f, 1f)
+    // derivedStateOf: visible strings only invalidate when their output changes.
+    val clock by remember {
+        derivedStateOf {
+            val safePhase = ((hudState.dayPhase % 1f) + 1f) % 1f
+            val totalMinutes = (safePhase * 1440f).toInt()
+            val hh = (totalMinutes / 60) % 24
+            val mm = totalMinutes % 60
+            "${hh.toString().padStart(2, '0')}:${mm.toString().padStart(2, '0')}"
+        }
+    }
+    val isDay by remember {
+        derivedStateOf {
+            val safePhase = ((hudState.dayPhase % 1f) + 1f) % 1f
+            safePhase in 0.22f..0.78f
+        }
+    }
+    val xpText by remember { derivedStateOf { hudState.xp.toString() } }
+    val levelText by remember { derivedStateOf { hudState.level.toString() } }
+    val xpProgress by remember {
+        derivedStateOf {
+            val xp = hudState.xp
+            val level = hudState.level
+            val prevThreshold = 100 * level * (level - 1) / 2
+            val nextThreshold = 100 * level * (level + 1) / 2
+            ((xp - prevThreshold).toFloat() /
+                (nextThreshold - prevThreshold).coerceAtLeast(1)).coerceIn(0f, 1f)
+        }
+    }
+    val telemetryText by remember {
+        derivedStateOf {
+            val fps = hudState.fps
+            val fpsLabel = if (fps > 0f) "  ${fps.toInt()}FPS" else ""
+            "V${hudState.villagerCount}  A${hudState.animalCount}  T${hudState.treesAlive}$fpsLabel"
+        }
+    }
 
     Column(modifier = modifier, horizontalAlignment = Alignment.CenterHorizontally) {
         Column(
@@ -473,7 +498,7 @@ private fun TopStatsBar(
                     sprite = SPR_STAR,
                     palette = StarPalette,
                     label = "XP",
-                    value = xp.toString(),
+                    value = xpText,
                     accent = Cyan
                 )
                 CellDivider()
@@ -482,7 +507,7 @@ private fun TopStatsBar(
                     sprite = SPR_CROWN,
                     palette = CrownPalette,
                     label = "LEVEL",
-                    value = level.toString(),
+                    value = levelText,
                     accent = Gold
                 )
                 CellDivider()
@@ -529,18 +554,18 @@ private fun TopStatsBar(
                     .padding(horizontal = 12.dp, vertical = 2.dp)
             ) {
                 PixelText(
-                    text = if (isPlaced || freeMode) {
-                        val fpsLabel = if (fps > 0f) "  ${fps.toInt()}FPS" else ""
-                        "V$villagerCount  A$animalCount  T$treesAlive$fpsLabel"
-                    } else {
-                        "SURFACE"
-                    },
+                    text = if (isPlaced || freeMode) telemetryText else "SURFACE",
                     color = Cream.copy(alpha = 0.82f),
                     fontSize = 7.5.sp,
                     letterSpacing = 1.2.sp
                 )
             }
             if (isPlaced || freeMode) {
+                PillButton(
+                    text = "P:$perfPresetLabel",
+                    color = if (perfPresetLabel == "LOW") Amber else Sage,
+                    onClick = onCyclePerfPreset
+                )
                 SavePillButton(onClick = onSaveWorld)
             }
         }
@@ -549,12 +574,17 @@ private fun TopStatsBar(
 
 @Composable
 private fun SavePillButton(onClick: () -> Unit) {
+    PillButton(text = "SAVE", color = Gold, onClick = onClick)
+}
+
+@Composable
+private fun PillButton(text: String, color: Color, onClick: () -> Unit) {
     val interaction = remember { MutableInteractionSource() }
     Box(
         modifier = Modifier
             .pixelPanel(
                 bg = Color(0xFF1A2333),
-                hi = Gold,
+                hi = color,
                 shadow = RetroShadow,
                 borderWidth = 2.dp
             )
@@ -567,10 +597,10 @@ private fun SavePillButton(onClick: () -> Unit) {
         contentAlignment = Alignment.Center
     ) {
         PixelText(
-            text = "SAVE",
-            color = Gold,
+            text = text,
+            color = color,
             fontSize = 7.5.sp,
-            letterSpacing = 1.4.sp
+            letterSpacing = 1.2.sp
         )
     }
 }
@@ -723,9 +753,11 @@ private fun BottomControlBar(
 @Composable
 private fun CreateTrayPanel(
     selectedElement: CreateElement,
+    selectedAnimalKind: AnimalKind,
     brushSize: Int,
     onBrushSizeChange: (Int) -> Unit,
-    onSelectElement: (CreateElement) -> Unit
+    onSelectElement: (CreateElement) -> Unit,
+    onSelectAnimalKind: (AnimalKind) -> Unit
 ) {
     Box(
         modifier = Modifier
@@ -748,6 +780,46 @@ private fun CreateTrayPanel(
                         selected = element == selectedElement,
                         onClick = { onSelectElement(element) }
                     )
+                }
+            }
+            // Secondary stack: species picker shown when ANIMALS is active.
+            if (selectedElement == CreateElement.ANIMAL) {
+                Spacer(Modifier.height(4.dp))
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 8.dp)
+                        .height(1.dp)
+                        .background(RetroShadow)
+                )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    PixelText(
+                        text = "FARM",
+                        color = Sage,
+                        fontSize = 7.sp,
+                        letterSpacing = 1.2.sp
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    LazyRow(
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(64.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        items(AnimalKind.farmAnimals) { kind ->
+                            FarmAnimalButton(
+                                kind = kind,
+                                selected = kind == selectedAnimalKind,
+                                onClick = { onSelectAnimalKind(kind) }
+                            )
+                        }
+                    }
                 }
             }
             Spacer(Modifier.height(6.dp))
@@ -976,6 +1048,64 @@ private fun ElementSquareButton(
             letterSpacing = 0.5.sp
         )
     }
+}
+
+@Composable
+private fun FarmAnimalButton(
+    kind: AnimalKind,
+    selected: Boolean,
+    onClick: () -> Unit
+) {
+    val interaction = remember { MutableInteractionSource() }
+    val palette = farmAnimalPalette(kind)
+    val tint = palette['A'] ?: SandTint
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(2.dp)
+    ) {
+        Box(
+            modifier = Modifier
+                .size(44.dp)
+                .pixelPanel(
+                    bg = if (selected) tint.scale(0.30f) else RetroPanel,
+                    hi = if (selected) Gold else RetroHi,
+                    shadow = RetroShadow,
+                    borderWidth = 2.dp
+                )
+                .clickable(
+                    interactionSource = interaction,
+                    indication = null,
+                    onClick = onClick
+                ),
+            contentAlignment = Alignment.Center
+        ) {
+            Canvas(modifier = Modifier.size(24.dp)) {
+                drawSprite(SPR_ANIMAL, palette)
+            }
+        }
+        PixelText(
+            text = kind.label,
+            color = if (selected) Gold else Cream.copy(alpha = 0.78f),
+            fontSize = 5.5.sp,
+            letterSpacing = 0.5.sp
+        )
+    }
+}
+
+private fun farmAnimalPalette(kind: AnimalKind): Map<Char, Color> = when (kind) {
+    AnimalKind.SHEEP -> mapOf(
+        'A' to Color(0xFFF2EEE2), 'B' to Color(0xFFCFC7B6), 'T' to Color(0xFF8A7F72)
+    )
+    AnimalKind.COW -> mapOf(
+        'A' to Color(0xFFF0EDE6), 'B' to Color(0xFF4A4644), 'T' to Color(0xFF3A3634)
+    )
+    AnimalKind.PIG -> mapOf(
+        'A' to Color(0xFFF0AFAE), 'B' to Color(0xFFD98B8C), 'T' to Color(0xFFB06C6E)
+    )
+    AnimalKind.CHICKEN -> mapOf(
+        'A' to Color(0xFFF6EFD8), 'B' to Color(0xFFE0D2A8), 'T' to Color(0xFFE08A32)
+    )
+    else -> AnimalPalette
 }
 
 @Composable

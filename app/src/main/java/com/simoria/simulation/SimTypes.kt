@@ -5,6 +5,9 @@ import com.simoria.math.Vec3
 /**
  * Pure-Kotlin simulation types shared by villagers, animals, and the
  * ecosystem tick loop. No Android / GL dependencies.
+ *
+ * Snapshot classes are mutable and pooled by [EcosystemSimulation] so the
+ * per-frame render snapshot allocates nothing in steady state.
  */
 object SimTypes {
 
@@ -17,13 +20,43 @@ object SimTypes {
         FLEE
     }
 
-    enum class AnimalKind {
-        DEER,
-        SHEEP,
-        WOLF,
-        FOX,
-        RABBIT,
-        CAMEL
+    /**
+     * Animal species. Ordinals are persisted in saves — append new kinds at
+     * the end and never reorder.
+     *
+     * Farm kinds ([isFarm]) run the full lifecycle: baby → adult growth,
+     * mating/gestation, birth, and old-age death. Wild kinds use the original
+     * wandering/predation AI without breeding.
+     */
+    enum class AnimalKind(
+        val label: String,
+        val isFarm: Boolean,
+        val isHerbivore: Boolean,
+        /** Seconds from birth to adult size (farm kinds only). */
+        val maturitySeconds: Float,
+        /** Seconds until old-age death (farm kinds only). */
+        val lifespanSeconds: Float,
+        /** Seconds between successful mating and birth. */
+        val gestationSeconds: Float,
+        /** Seconds before an adult can breed again. */
+        val breedCooldownSeconds: Float,
+        /** Home-range radius around the placed farmstead (blocks). */
+        val farmRange: Float
+    ) {
+        DEER("DEER", false, true, 0f, 0f, 0f, 0f, 0f),
+        SHEEP("SHEEP", true, true, 25f, 130f, 10f, 20f, 120f),
+        WOLF("WOLF", false, false, 0f, 0f, 0f, 0f, 0f),
+        FOX("FOX", false, false, 0f, 0f, 0f, 0f, 0f),
+        RABBIT("RABBIT", false, true, 0f, 0f, 0f, 0f, 0f),
+        CAMEL("CAMEL", false, true, 0f, 0f, 0f, 0f, 0f),
+        CHICKEN("CHICKEN", true, true, 20f, 90f, 6f, 14f, 70f),
+        COW("COW", true, true, 30f, 160f, 12f, 26f, 150f),
+        PIG("PIG", true, true, 22f, 110f, 9f, 18f, 100f);
+
+        companion object {
+            /** Species offered in the create-mode animal sub-palette. */
+            val farmAnimals: List<AnimalKind> = listOf(SHEEP, COW, PIG, CHICKEN)
+        }
     }
 
     enum class AnimalState {
@@ -52,72 +85,107 @@ object SimTypes {
         var alive: Boolean = true
     )
 
-    data class VillagerSnapshot(
-        val id: Int,
-        val x: Float,
-        val y: Float,
-        val z: Float,
-        val yaw: Float,
-        val state: VillagerState,
-        val hunger: Float,
-        val energy: Float,
-        val health: Float,
-        val moving: Boolean,
-        val bobPhase: Float
+    class VillagerSnapshot(
+        var id: Int = 0,
+        var x: Float = 0f,
+        var y: Float = 0f,
+        var z: Float = 0f,
+        var yaw: Float = 0f,
+        var state: VillagerState = VillagerState.WANDER,
+        var hunger: Float = 0f,
+        var energy: Float = 0f,
+        var health: Float = 1f,
+        var moving: Boolean = false,
+        var bobPhase: Float = 0f
     )
 
-    data class AnimalSnapshot(
-        val id: Int,
-        val kind: AnimalKind,
-        val x: Float,
-        val y: Float,
-        val z: Float,
-        val yaw: Float,
-        val state: AnimalState,
-        val health: Float,
-        val hunger: Float,
-        val moving: Boolean,
-        val hopPhase: Float
+    class AnimalSnapshot(
+        var id: Int = 0,
+        var kind: AnimalKind = AnimalKind.DEER,
+        var x: Float = 0f,
+        var y: Float = 0f,
+        var z: Float = 0f,
+        var yaw: Float = 0f,
+        var state: AnimalState = AnimalState.WANDER,
+        var health: Float = 1f,
+        var hunger: Float = 0f,
+        var moving: Boolean = false,
+        var hopPhase: Float = 0f,
+        /** Render scale (0.45 baby … 1.0 adult; always 1 for wild kinds). */
+        var growth: Float = 1f
     )
 
-    data class ParticleSnapshot(
-        val x: Float,
-        val y: Float,
-        val z: Float,
-        val r: Float,
-        val g: Float,
-        val b: Float,
-        val a: Float,
-        val size: Float
+    class ParticleSnapshot(
+        var x: Float = 0f,
+        var y: Float = 0f,
+        var z: Float = 0f,
+        var r: Float = 1f,
+        var g: Float = 1f,
+        var b: Float = 1f,
+        var a: Float = 1f,
+        var size: Float = 1f
     )
 
-    data class DayTint(
-        val lightDirX: Float,
-        val lightDirY: Float,
-        val lightDirZ: Float,
-        val lightColorR: Float,
-        val lightColorG: Float,
-        val lightColorB: Float,
-        val ambient: Float,
+    class DayTint(
+        var lightDirX: Float = 0f,
+        var lightDirY: Float = 1f,
+        var lightDirZ: Float = 0f,
+        var lightColorR: Float = 1f,
+        var lightColorG: Float = 1f,
+        var lightColorB: Float = 1f,
+        var ambient: Float = 0.65f,
         /** 0 = midnight, 0.25 = dawn, 0.5 = noon, 0.75 = dusk */
-        val dayPhase: Float,
-        val skyTintR: Float,
-        val skyTintG: Float,
-        val skyTintB: Float
+        var dayPhase: Float = 0.28f,
+        var skyTintR: Float = 0.5f,
+        var skyTintG: Float = 0.7f,
+        var skyTintB: Float = 0.9f
     )
 
-    data class SimSnapshot(
-        val tick: Long,
-        val timeOfDay: Float,
-        val dayTint: DayTint,
-        val villagers: List<VillagerSnapshot>,
-        val animals: List<AnimalSnapshot>,
-        val particles: List<ParticleSnapshot>,
-        val campfires: List<Vec3>,
-        val treesAlive: Int,
-        val foodAvailable: Float,
-        val simSpeed: Float
+    class SimSnapshot(
+        var tick: Long = 0L,
+        var timeOfDay: Float = 0f,
+        var dayTint: DayTint = DayTint(),
+        var villagers: List<VillagerSnapshot> = emptyList(),
+        var animals: List<AnimalSnapshot> = emptyList(),
+        var particles: List<ParticleSnapshot> = emptyList(),
+        var campfires: List<Vec3> = emptyList(),
+        var treesAlive: Int = 0,
+        var foodAvailable: Float = 0f,
+        var simSpeed: Float = 0f
     )
+
+    /**
+     * Append-only reusable list of pooled mutable objects: clearing only resets
+     * the count, so refilling every tick/frame reuses the same instances.
+     */
+    class PooledList<T : Any>(private val factory: () -> T) : AbstractList<T>() {
+        private var data = arrayOfNulls<Any>(32)
+        var count: Int = 0
+            private set
+
+        override val size: Int get() = count
+
+        @Suppress("UNCHECKED_CAST")
+        override fun get(index: Int): T = data[index] as T
+
+        fun clearCount() {
+            count = 0
+        }
+
+        @Suppress("UNCHECKED_CAST")
+        fun next(): T {
+            if (count == data.size) {
+                data = data.copyOf(data.size * 2)
+            }
+            val i = count++
+            var obj = data[i] as T?
+            if (obj == null) {
+                obj = factory()
+                data[i] = obj
+            }
+            return obj
+        }
+    }
 
     fun lerp(a: Float, b: Float, t: Float): Float = a + (b - a) * t.coerceIn(0f, 1f)
 

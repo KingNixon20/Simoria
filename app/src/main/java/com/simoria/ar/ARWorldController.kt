@@ -88,6 +88,15 @@ class ARWorldController(private val context: Context) {
 
     private var gestureScale = DEFAULT_USER_SCALE
 
+    // ARCore per-frame call caches (GL thread only): avoid redundant JNI/
+    // display-geometry work that can stall the render thread.
+    private var lastBoundTextureId = -2
+    private var lastDisplayW = -1
+    private var lastDisplayH = -1
+    private var lastDisplayRotation = -1
+    private var rotationCheckCounter = 0
+    private var reticleFrameCounter = 0
+
     companion object {
         private const val TAG = "SimoriaAR"
         const val DEFAULT_USER_SCALE = 0.5f
@@ -222,6 +231,10 @@ class ARWorldController(private val context: Context) {
         session = null
         tracking = Tracking.UNAVAILABLE
         isPlaced = false
+        lastBoundTextureId = -2
+        lastDisplayW = -1
+        lastDisplayH = -1
+        lastDisplayRotation = -1
     }
 
     // ------------------------------------------------------------------
@@ -237,6 +250,7 @@ class ARWorldController(private val context: Context) {
         val s = session ?: return
         try {
             s.setCameraTextureName(textureId)
+            lastBoundTextureId = textureId
             lastCameraTextureBound = true
             Log.i(TAG, "onCameraTextureReady: bound tex=$textureId, resuming session")
         } catch (t: Exception) {
@@ -258,8 +272,12 @@ class ARWorldController(private val context: Context) {
             return null
         }
 
-        if (cameraTextureId >= 0) {
-            s.setCameraTextureName(cameraTextureId)
+        val texId = cameraTextureId
+        if (texId >= 0) {
+            if (texId != lastBoundTextureId) {
+                s.setCameraTextureName(texId)
+                lastBoundTextureId = texId
+            }
             lastCameraTextureBound = true
         } else {
             lastCameraTextureBound = false
@@ -267,10 +285,25 @@ class ARWorldController(private val context: Context) {
         }
 
         if (viewportWidth > 0 && viewportHeight > 0) {
-            try {
-                s.setDisplayGeometry(viewportWidth, viewportHeight, displayRotation())
-            } catch (t: Exception) {
-                Log.w(TAG, "setDisplayGeometry failed", t)
+            // Only touch display geometry when the surface or rotation changed;
+            // the rotation query itself is throttled.
+            val checkRotation = viewportWidth != lastDisplayW || viewportHeight != lastDisplayH ||
+                (++rotationCheckCounter >= 60)
+            if (checkRotation) {
+                rotationCheckCounter = 0
+                val rot = displayRotation()
+                if (viewportWidth != lastDisplayW || viewportHeight != lastDisplayH ||
+                    rot != lastDisplayRotation
+                ) {
+                    lastDisplayW = viewportWidth
+                    lastDisplayH = viewportHeight
+                    lastDisplayRotation = rot
+                    try {
+                        s.setDisplayGeometry(viewportWidth, viewportHeight, rot)
+                    } catch (t: Exception) {
+                        Log.w(TAG, "setDisplayGeometry failed", t)
+                    }
+                }
             }
         }
 
@@ -291,19 +324,28 @@ class ARWorldController(private val context: Context) {
         }
         tracking = Tracking.TRACKING
 
+        // Reticle hit-testing is JNI-heavy: refresh every 3rd frame (plenty
+        // for a placement ring) instead of every rendered frame.
         if (!isPlaced && viewportWidth > 0 && viewportHeight > 0) {
-            val hits = frame.hitTest(
-                viewportWidth * 0.5f,
-                viewportHeight * 0.5f
-            )
-            val planeHit = hits.firstOrNull { hit ->
-                val trackable = hit.trackable
-                trackable is Plane && trackable.isPoseInPolygon(hit.hitPose)
-            }
-            reticle = if (planeHit != null) {
-                ReticleState(true, planeHit.hitPose)
-            } else {
-                ReticleState(false, null)
+            reticleFrameCounter++
+            if (reticleFrameCounter % 3 == 0) {
+                val hits = frame.hitTest(
+                    viewportWidth * 0.5f,
+                    viewportHeight * 0.5f
+                )
+                val planeHit = hits.firstOrNull { hit ->
+                    val trackable = hit.trackable
+                    trackable is Plane && trackable.isPoseInPolygon(hit.hitPose)
+                }
+                val next = if (planeHit != null) {
+                    ReticleState(true, planeHit.hitPose)
+                } else {
+                    ReticleState(false, null)
+                }
+                val prev = reticle
+                if (prev.hasPose != next.hasPose || prev.pose != next.pose) {
+                    reticle = next
+                }
             }
         }
 

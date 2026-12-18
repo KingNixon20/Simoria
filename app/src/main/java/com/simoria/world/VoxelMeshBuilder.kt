@@ -27,13 +27,19 @@ object VoxelMeshBuilder {
     /** Tiny in-plane overlap (blocks) that seals T-junction cracks. */
     private const val FACE_OVERLAP = 0.02f
 
-    data class MeshData(
+    /**
+     * [vertices] / [indices] may be larger than the used range (box batches and
+     * reusable writers return their backing arrays without copying); consumers
+     * must respect [vertexCount] and [indexCount].
+     */
+    class MeshData(
         val vertices: FloatArray,
         val indices: IntArray,
-        val vertexCount: Int
+        val vertexCount: Int,
+        val indexCount: Int = indices.size
     ) {
         override fun equals(other: Any?): Boolean = this === other
-        override fun hashCode(): Int = vertexCount * 31 + indices.size
+        override fun hashCode(): Int = vertexCount * 31 + indexCount
     }
 
     /** Optional transparent water layer (own draw pass). */
@@ -169,6 +175,226 @@ object VoxelMeshBuilder {
     }
 
     // ------------------------------------------------------------------
+    // Distant LOD (coarse uniform-color greedy mesh)
+    // ------------------------------------------------------------------
+
+    private var lodGrid = ByteArray(0)
+
+    /**
+     * Representative block id for a coarse cell [gx, gy, gz] (stride [step]).
+     * Samples the cell's top/mid/bottom so a thin surface layer is never lost.
+     */
+    private fun lodCellBlock(world: TerrainWorld, gx: Int, gy: Int, gz: Int, step: Int): Int {
+        val wx = gx * step + step / 2
+        val wz = gz * step + step / 2
+        val wy = gy * step
+        if (wx < 0 || wz < 0 || wy < 0 || wx >= world.sizeX || wz >= world.sizeZ || wy >= world.sizeY) {
+            return 0
+        }
+        val yTop = (wy + step - 1).coerceAtMost(world.sizeY - 1)
+        val topId = world.getBlockId(wx, yTop, wz)
+        if (topId != 0) return topId
+        val yMid = wy + step / 2
+        if (yMid != yTop) {
+            val midId = world.getBlockId(wx, yMid, wz)
+            if (midId != 0) return midId
+        }
+        if (wy != yMid) {
+            val botId = world.getBlockId(wx, wy, wz)
+            if (botId != 0) return botId
+        }
+        return 0
+    }
+
+    /**
+     * Coarse opaque LOD mesh for a distant region: voxels are decimated to
+     * [step]-sized cells with flat per-block colours (no per-corner AO), so
+     * greedy merging collapses large flat areas into a handful of quads.
+     * Water is excluded; overhangs narrower than [step] drop out by design.
+     */
+    fun buildLodRegion(
+        world: TerrainWorld,
+        minX: Int,
+        minZ: Int,
+        maxX: Int,
+        maxZ: Int,
+        step: Int
+    ): MeshData {
+        if (step <= 1) return buildOpaqueRegion(world, minX, minZ, maxX, maxZ)
+        val gx0 = minX / step
+        val gz0 = minZ / step
+        val gx1 = (maxX + step - 1) / step
+        val gz1 = (maxZ + step - 1) / step
+        val nx = gx1 - gx0
+        val nz = gz1 - gz0
+        if (nx <= 0 || nz <= 0) return EMPTY_MESH
+        val maxY = regionMaxY(world, minX, minZ, maxX, maxZ)
+        val ny = ((maxY + 1) + step - 1) / step
+        if (ny <= 0) return EMPTY_MESH
+        val total = nx * ny * nz
+        if (total > 8_000_000) return buildOpaqueRegion(world, minX, minZ, maxX, maxZ)
+
+        if (lodGrid.size < total) lodGrid = ByteArray(total)
+        val grid = lodGrid
+        var p = 0
+        for (gy in 0 until ny) {
+            for (gz in 0 until nz) {
+                for (gx in 0 until nx) {
+                    grid[p++] = lodCellBlock(world, gx0 + gx, gy, gz0 + gz, step).toByte()
+                }
+            }
+        }
+
+        val out = meshWriter
+        out.reset()
+        val rgba = FloatArray(4)
+        val attr = FloatArray(7)
+        var gx = 0
+        var gy = 0
+        var gz = 0
+
+        for (face in 0..5) {
+            val nAxis = F_N_AXIS[face]
+            val uAxis = F_U_AXIS[face]
+            val vAxis = F_V_AXIS[face]
+            val planeOff = F_PLANE_OFF[face]
+            val nrm = FACE_NORMALS[face]
+            val nrmX = nrm[0]
+            val nrmY = nrm[1]
+            val nrmZ = nrm[2]
+            val dimS = when (nAxis) { 0 -> nx; 1 -> ny; else -> nz }
+            val dimU = when (uAxis) { 0 -> nx; 1 -> ny; else -> nz }
+            val dimV = when (vAxis) { 0 -> nx; 1 -> ny; else -> nz }
+            if (dimS <= 0 || dimU <= 0 || dimV <= 0) continue
+            val mask = maskBuffer(dimU * dimV)
+            for (slice in 0 until dimS) {
+                java.util.Arrays.fill(mask, 0, dimU * dimV, 0)
+                // Build face mask.
+                for (vi in 0 until dimV) {
+                    val maskRow = vi * dimU
+                    for (ui in 0 until dimU) {
+                        when (nAxis) { 0 -> { gx = slice; gy = 0; gz = 0 }; 1 -> { gy = slice; gx = 0; gz = 0 }; else -> { gz = slice; gx = 0; gy = 0 } }
+                        when (uAxis) { 0 -> gx = ui; 1 -> gy = ui; else -> gz = ui }
+                        when (vAxis) { 0 -> gx = vi; 1 -> gy = vi; else -> gz = vi }
+                        val selfId = cellAt(grid, world, gx0, gz0, nx, ny, nz, gx, gy, gz, step)
+                        if (selfId == 0) continue
+                        val selfType = BlockType.fromId(selfId)
+                        if (selfType.isLiquid) continue
+                        val otherId = cellAt(
+                            grid, world, gx0, gz0, nx, ny, nz,
+                            gx + nrmX, gy + nrmY, gz + nrmZ, step
+                        )
+                        var visible = otherId == 0
+                        if (!visible) {
+                            val otherType = BlockType.fromId(otherId)
+                            visible = otherType.isLiquid ||
+                                (otherType.isTransparent && !selfType.isTransparent)
+                        }
+                        if (visible) mask[maskRow + ui] = selfId
+                    }
+                }
+                // Greedy merge identical block ids into rectangles.
+                for (vi in 0 until dimV) {
+                    var ui = 0
+                    while (ui < dimU) {
+                        val id = mask[vi * dimU + ui]
+                        if (id == 0) { ui++; continue }
+                        var w = 1
+                        while (ui + w < dimU && mask[vi * dimU + ui + w] == id) w++
+                        var h = 1
+                        var extend = true
+                        while (extend && vi + h < dimV) {
+                            val base = (vi + h) * dimU + ui
+                            for (k in 0 until w) {
+                                if (mask[base + k] != id) { extend = false; break }
+                            }
+                            if (extend) h++
+                        }
+                        val type = BlockType.fromId(id)
+                        BlockType.unpackRgba(type.rgba, rgba)
+                        attr[0] = if (nAxis == 0) nrmX.toFloat() else 0f
+                        attr[1] = if (nAxis == 1) nrmY.toFloat() else 0f
+                        attr[2] = if (nAxis == 2) nrmZ.toFloat() else 0f
+                        attr[3] = rgba[0]; attr[4] = rgba[1]; attr[5] = rgba[2]
+                        attr[6] = if (type.isLiquid) 1f else rgba[3]
+                        emitLodQuad(
+                            out, face, (slice + planeOff) * step,
+                            ui * step, (ui + w) * step,
+                            vi * step, (vi + h) * step,
+                            attr
+                        )
+                        for (hh in 0 until h) {
+                            val base = (vi + hh) * dimU + ui
+                            for (ww in 0 until w) mask[base + ww] = 0
+                        }
+                        ui += w
+                    }
+                }
+            }
+        }
+        return out.toMesh(copyArrays = false)
+    }
+
+    private fun cellAt(
+        grid: ByteArray,
+        world: TerrainWorld,
+        gx0: Int, gz0: Int,
+        nx: Int, ny: Int, nz: Int,
+        gx: Int, gy: Int, gz: Int,
+        step: Int
+    ): Int {
+        if (gy < 0 || gy >= ny) return 0
+        if (gx in 0 until nx && gz in 0 until nz) {
+            return grid[(gy * nz + gz) * nx + gx].toInt() and 0xFF
+        }
+        return lodCellBlock(world, gx0 + gx, gy, gz0 + gz, step)
+    }
+
+    private fun emitLodQuad(
+        out: MeshWriter,
+        face: Int,
+        planeCoord: Int,
+        u0: Int, u1: Int,
+        v0: Int, v1: Int,
+        attr: FloatArray
+    ) {
+        val nAxis = F_N_AXIS[face]
+        val uAxis = F_U_AXIS[face]
+        val vAxis = F_V_AXIS[face]
+        val du = F_CORNER_DU[face]
+        val dv = F_CORNER_DV[face]
+        val base = out.beginQuad()
+        for (ci in 0 until 4) {
+            val uu = if (du[ci] == 1) u1 else u0
+            val vv = if (dv[ci] == 1) v1 else v0
+            var px = 0f
+            var py = 0f
+            var pz = 0f
+            when (nAxis) {
+                0 -> px = planeCoord.toFloat()
+                1 -> py = planeCoord.toFloat()
+                else -> pz = planeCoord.toFloat()
+            }
+            when (uAxis) {
+                0 -> px = uu.toFloat()
+                1 -> py = uu.toFloat()
+                else -> pz = uu.toFloat()
+            }
+            when (vAxis) {
+                0 -> px = vv.toFloat()
+                1 -> py = vv.toFloat()
+                else -> pz = vv.toFloat()
+            }
+            out.vertex(
+                px, py, pz,
+                attr[0], attr[1], attr[2],
+                attr[3], attr[4], attr[5], attr[6]
+            )
+        }
+        out.quadIndices(base)
+    }
+
+    // ------------------------------------------------------------------
     // Greedy mesh writer
     // ------------------------------------------------------------------
 
@@ -230,11 +456,16 @@ object VoxelMeshBuilder {
             idxSize += 6
         }
 
-        fun toMesh(): MeshData {
+        fun toMesh(copyArrays: Boolean = true): MeshData {
+            val vCount = vertSize / FLOATS_PER_VERTEX
+            if (!copyArrays) {
+                return MeshData(verts, idx, vCount, idxSize)
+            }
             return MeshData(
                 vertices = verts.copyOf(vertSize),
                 indices = idx.copyOf(idxSize),
-                vertexCount = vertSize / FLOATS_PER_VERTEX
+                vertexCount = vCount,
+                indexCount = idxSize
             )
         }
     }
@@ -732,12 +963,9 @@ object VoxelMeshBuilder {
             idxSize += 6
         }
 
+        /** No-copy view of the batch backing arrays; upload before the next reset. */
         fun toMesh(): MeshData {
-            return MeshData(
-                vertices = verts.copyOf(vertSize),
-                indices = indices.copyOf(idxSize),
-                vertexCount = vertSize / FLOATS_PER_VERTEX
-            )
+            return MeshData(verts, indices, vertSize / FLOATS_PER_VERTEX, idxSize)
         }
     }
 
@@ -756,19 +984,23 @@ object VoxelMeshBuilder {
         return batch.toMesh()
     }
 
-    /** Merge meshes (indices rebased). */
+    /** Merge meshes (indices rebased). Respects used vertex/index counts. */
     fun merge(a: MeshData, b: MeshData): MeshData {
-        if (a.vertices.isEmpty()) return b
-        if (b.vertices.isEmpty()) return a
-        val v = FloatArray(a.vertices.size + b.vertices.size)
-        System.arraycopy(a.vertices, 0, v, 0, a.vertices.size)
-        System.arraycopy(b.vertices, 0, v, a.vertices.size, b.vertices.size)
+        val av = a.vertexCount * FLOATS_PER_VERTEX
+        val bv = b.vertexCount * FLOATS_PER_VERTEX
+        if (av == 0) return b
+        if (bv == 0) return a
+        val v = FloatArray(av + bv)
+        System.arraycopy(a.vertices, 0, v, 0, av)
+        System.arraycopy(b.vertices, 0, v, av, bv)
         val offset = a.vertexCount
-        val idx = IntArray(a.indices.size + b.indices.size)
-        System.arraycopy(a.indices, 0, idx, 0, a.indices.size)
-        for (i in b.indices.indices) {
-            idx[a.indices.size + i] = b.indices[i] + offset
+        val ai = a.indexCount
+        val bi = b.indexCount
+        val idx = IntArray(ai + bi)
+        System.arraycopy(a.indices, 0, idx, 0, ai)
+        for (i in 0 until bi) {
+            idx[ai + i] = b.indices[i] + offset
         }
-        return MeshData(v, idx, a.vertexCount + b.vertexCount)
+        return MeshData(v, idx, a.vertexCount + b.vertexCount, ai + bi)
     }
 }

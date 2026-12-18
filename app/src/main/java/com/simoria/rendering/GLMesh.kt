@@ -29,7 +29,7 @@ class GLMesh(
     private var valid = false
 
     init {
-        if (mesh.vertexCount > 0 && mesh.indices.isNotEmpty()) {
+        if (mesh.vertexCount > 0 && mesh.indexCount > 0) {
             upload(mesh)
             valid = true
         }
@@ -42,7 +42,7 @@ class GLMesh(
      * so per-frame entity animation and chunk edits do not thrash GPU allocations.
      */
     fun update(mesh: VoxelMeshBuilder.MeshData) {
-        if (mesh.vertexCount <= 0 || mesh.indices.isEmpty()) {
+        if (mesh.vertexCount <= 0 || mesh.indexCount <= 0) {
             indexCount = 0
             return
         }
@@ -53,7 +53,7 @@ class GLMesh(
             return
         }
         GLES30.glBindVertexArray(vao)
-        val vertFloats = mesh.vertices.size
+        val vertFloats = mesh.vertexCount * VoxelMeshBuilder.FLOATS_PER_VERTEX
         GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, vbo)
         val vertexBuffer = UploadScratch.floatBuffer(vertFloats, mesh.vertices)
         if (vertFloats > vertexCapacityFloats) {
@@ -69,7 +69,7 @@ class GLMesh(
         }
 
         GLES30.glBindBuffer(GLES30.GL_ELEMENT_ARRAY_BUFFER, ibo)
-        val idxCount = mesh.indices.size
+        val idxCount = mesh.indexCount
         val indexBuffer = UploadScratch.intBuffer(idxCount, mesh.indices)
         if (idxCount > indexCapacity) {
             GLES30.glBufferData(
@@ -94,27 +94,29 @@ class GLMesh(
         vao = vaoArr[0]
         vbo = bufArr[0]
         ibo = bufArr[1]
-        indexCount = mesh.indices.size
-        vertexCapacityFloats = mesh.vertices.size
-        indexCapacity = mesh.indices.size
+        val vertFloats = mesh.vertexCount * VoxelMeshBuilder.FLOATS_PER_VERTEX
+        val idxTotal = mesh.indexCount
+        indexCount = idxTotal
+        vertexCapacityFloats = vertFloats
+        indexCapacity = idxTotal
 
         GLES30.glBindVertexArray(vao)
 
-        val vertexBuffer = UploadScratch.floatBuffer(mesh.vertices.size, mesh.vertices)
+        val vertexBuffer = UploadScratch.floatBuffer(vertFloats, mesh.vertices)
         val usage = if (dynamic) GLES30.GL_DYNAMIC_DRAW else GLES30.GL_STATIC_DRAW
         GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, vbo)
         GLES30.glBufferData(
             GLES30.GL_ARRAY_BUFFER,
-            mesh.vertices.size * 4,
+            vertFloats * 4,
             vertexBuffer,
             usage
         )
 
-        val indexBuffer = UploadScratch.intBuffer(mesh.indices.size, mesh.indices)
+        val indexBuffer = UploadScratch.intBuffer(idxTotal, mesh.indices)
         GLES30.glBindBuffer(GLES30.GL_ELEMENT_ARRAY_BUFFER, ibo)
         GLES30.glBufferData(
             GLES30.GL_ELEMENT_ARRAY_BUFFER,
-            mesh.indices.size * 4,
+            idxTotal * 4,
             indexBuffer,
             usage
         )
@@ -130,11 +132,13 @@ class GLMesh(
         GLES30.glBindVertexArray(0)
     }
 
-    fun draw() {
-        if (!valid || indexCount == 0) return
+    /** Returns true when a draw call was actually issued. */
+    fun draw(): Boolean {
+        if (!valid || indexCount == 0) return false
         GLES30.glBindVertexArray(vao)
         GLES30.glDrawElements(GLES30.GL_TRIANGLES, indexCount, GLES30.GL_UNSIGNED_INT, 0)
         GLES30.glBindVertexArray(0)
+        return true
     }
 
     fun delete() {

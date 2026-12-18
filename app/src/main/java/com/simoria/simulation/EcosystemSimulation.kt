@@ -33,7 +33,8 @@ class EcosystemSimulation(
     seed: Long = System.nanoTime()
 ) {
     companion object {
-        const val DEFAULT_TICK_HZ = 16
+        /** Default AI/ecosystem tick rate — kept in the 5–15 Hz throttle band. */
+        const val DEFAULT_TICK_HZ = 10
         const val DEFAULT_ISLAND = VoxelTerrainGenerator.DEFAULT_SIZE
         const val DEFAULT_HEIGHT = VoxelTerrainGenerator.DEFAULT_HEIGHT
         /** Full day length in simulation seconds. */
@@ -43,7 +44,15 @@ class EcosystemSimulation(
         private const val ELEMENT_GRAVITY = 110f
         private const val MAX_ELEMENT_PARTICLES = 700
         private const val MAX_WATER_CELLS = 16000
-        private const val SAPLING_GROW_SECONDS = 1.8f
+        private const val MAX_ACORNS = 160
+        /** Population cap for farm/wild animals (breeding stops at the cap). */
+        private const val MAX_ANIMALS = 140
+        private const val ACORN_GRAVITY = 78f
+        private const val ACORN_REST_SECONDS = 12f
+        /** Keep re-checking water for this long after its last move before settling. */
+        private const val WATER_SETTLE_GRACE_SECONDS = 30f
+        /** Interval between full water re-checks while in the grace window. */
+        private const val WATER_RECHECK_INTERVAL = 0.5f
         /** Orthogonal neighbour offsets shared by water flow + wakeups. */
         private val WATER_DX = intArrayOf(1, -1, 0, 0)
         private val WATER_DZ = intArrayOf(0, 0, 1, -1)
@@ -66,6 +75,8 @@ class EcosystemSimulation(
     @Volatile var isPaused: Boolean = false
     /** Water sim/render tier — also drives the A/B HUD toggle. */
     @Volatile var waterQuality: WaterQuality = WaterQuality.MEDIUM
+    /** Throttled AI/ecosystem tick rate (Hz), driven by the perf preset. */
+    @Volatile var tickHz: Float = DEFAULT_TICK_HZ.toFloat()
 
     private val generator = VoxelTerrainGenerator(seed)
     var seed: Long = seed
@@ -84,10 +95,12 @@ class EcosystemSimulation(
     private val clouds = ArrayList<Cloud>()
     private val fireflies = ArrayList<Firefly>()
     private val saplings = ArrayList<Sapling>()
+    private val acorns = ArrayList<Acorn>()
     private val elementParticles = ArrayList<ElementParticle>()
     private val waterCells = IntHashSet(2048)
     private val activeWaterCells = IntHashSet(2048)
     private var waterSnapshot: IntArray = IntArray(1024)
+    private var waterWakeSnapshot: IntArray = IntArray(1024)
 
     private val terrainListeners = ArrayList<(TerrainMutated) -> Unit>()
     private val waterListeners = ArrayList<(Int, Int) -> Unit>()
@@ -106,17 +119,52 @@ class EcosystemSimulation(
     private var accumulator: Float = 0f
     private var waterTickAccum: Float = 0f
     private var waterFlowSteps: Int = 0
+    private var waterGraceTimer: Float = 0f
+    private var waterRecheckAccum: Float = 0f
+    private var waterMovedThisStep: Boolean = false
     private var ambienceSpawned: Boolean = false
     private var nextVillagerId: Int = 0
     private var nextAnimalId: Int = 0
     private var nextResourceId: Int = 100
 
-    // Interpolation buffers
-    private var prevVillagers: List<VillagerSnapshot> = emptyList()
-    private var nextVillagers: List<VillagerSnapshot> = emptyList()
-    private var prevAnimals: List<AnimalSnapshot> = emptyList()
-    private var nextAnimals: List<AnimalSnapshot> = emptyList()
+    // Interpolation buffers — pooled mutable snapshots swapped every tick.
+    private var prevVillagers = SimTypes.PooledList { VillagerSnapshot() }
+    private var nextVillagers = SimTypes.PooledList { VillagerSnapshot() }
+    private var prevAnimals = SimTypes.PooledList { AnimalSnapshot() }
+    private var nextAnimals = SimTypes.PooledList { AnimalSnapshot() }
+    private val snapVillagers = SimTypes.PooledList { VillagerSnapshot() }
+    private val snapAnimals = SimTypes.PooledList { AnimalSnapshot() }
+    private val snapParticles = SimTypes.PooledList { SimTypes.ParticleSnapshot() }
+    private val cachedDayTint = DayTint()
+    private val renderSnapshot = SimSnapshot(dayTint = cachedDayTint)
+    private var cachedFood: Float = 0f
     private var alpha: Float = 1f
+
+    // Allocation-free spatial buckets rebuilt once per AI tick.
+    private val predatorGrid = SpatialGrid()
+    private val herbivoreGrid = SpatialGrid()
+    private val threatGrid = SpatialGrid()
+    private val foodGrid = SpatialGrid()
+    private val treeGrid = SpatialGrid()
+    private val herdCenterX = FloatArray(AnimalKind.entries.size)
+    private val herdCenterZ = FloatArray(AnimalKind.entries.size)
+    private val herdCount = IntArray(AnimalKind.entries.size)
+    private var gridsConfigured = false
+
+    // Rolling per-window profile counters (read + reset by the GL thread).
+    var profTickCount: Int = 0; private set
+    var profTickNsSum: Long = 0L; private set
+    var profTickNsMax: Long = 0L; private set
+    var profAiNsSum: Long = 0L; private set
+    var profWaterNsSum: Long = 0L; private set
+
+    fun resetProfileCounters() {
+        profTickCount = 0
+        profTickNsSum = 0L
+        profTickNsMax = 0L
+        profAiNsSum = 0L
+        profWaterNsSum = 0L
+    }
 
     private val rng = RngLite(seed xor 0xA5A5A5A5L)
 
@@ -159,15 +207,26 @@ class EcosystemSimulation(
     ) {
         var stage: Int = 0
         var age: Float = 0f
+        var acornTimer: Float = 0f
     }
+
+    private data class Acorn(
+        var x: Float,
+        var y: Float,
+        var z: Float,
+        var vy: Float = 0f,
+        var vx: Float = 0f,
+        var vz: Float = 0f,
+        var landed: Boolean = false,
+        var life: Float = 0f
+    )
 
     init {
         populateFromGeneration()
         spawnAmbience()
         ambienceSpawned = true
+        updateDayTint(timeOfDay)
         captureSnapshot()
-        prevVillagers = nextVillagers
-        prevAnimals = nextAnimals
     }
 
     // ------------------------------------------------------------------
@@ -185,6 +244,7 @@ class EcosystemSimulation(
         clouds.clear()
         fireflies.clear()
         saplings.clear()
+        acorns.clear()
         elementParticles.clear()
         waterCells.clear()
         activeWaterCells.clear()
@@ -194,6 +254,8 @@ class EcosystemSimulation(
         nextResourceId = 100
         waterTickAccum = 0f
         waterFlowSteps = 0
+        waterGraceTimer = 0f
+        waterRecheckAccum = 0f
         xpValue = 0
         levelValue = 1
         hudXpValue = 0
@@ -202,9 +264,9 @@ class EcosystemSimulation(
         spawnAmbience()
         ambienceSpawned = true
         tick = 0
+        gridsConfigured = false
+        updateDayTint(timeOfDay)
         captureSnapshot()
-        prevVillagers = nextVillagers
-        prevAnimals = nextAnimals
     }
 
     /** The starting world is just a flat rock layer — nothing else spawns. */
@@ -270,6 +332,8 @@ class EcosystemSimulation(
     val waterCellCount: Int get() = waterCells.size
     val activeWaterCount: Int get() = activeWaterCells.size
     val waterFlowStepCount: Int get() = waterFlowSteps
+    /** Seconds of re-check grace left after water last moved (0 = settled). */
+    val waterGraceRemaining: Float get() = waterGraceTimer
 
     // ------------------------------------------------------------------
     // Create mode: elements, particles, objects
@@ -299,7 +363,13 @@ class EcosystemSimulation(
     }
 
     /** Place a discrete object (sapling / animal / human) on the tapped terrain. */
-    fun placeCreateObject(element: CreateElement, x: Float, z: Float, groundY: Float) {
+    fun placeCreateObject(
+        element: CreateElement,
+        x: Float,
+        z: Float,
+        groundY: Float,
+        animalKind: AnimalKind? = null
+    ) {
         if (element.isParticle) return
         val w = gen.world
         val ix = floor(x).toInt().coerceIn(2, w.sizeX - 3)
@@ -310,27 +380,28 @@ class EcosystemSimulation(
                 var baseY = (w.surfaceY(ix, iz) + 1).coerceAtLeast(1)
                 while (baseY < w.sizeY - 40 && !w.isAir(ix, baseY, iz)) baseY++
                 if (baseY >= w.sizeY - 40) return
-                val style = rng.nextInt(3)
+                val style = rng.nextInt(VoxelTerrainGenerator.TREE_STYLE_COUNT)
                 VoxelTerrainGenerator.placeSaplingStage(w, ix, iz, baseY, style, 0)
-                spreadGrass(w, ix, iz, 10f)
+                spreadGrass(w, ix, iz, 8f)
                 val node = ResourceNode(
                     id = nextResourceId++,
                     kind = ResourceKind.TREE,
                     x = ix.toFloat(),
                     y = baseY.toFloat(),
                     z = iz.toFloat(),
-                    amount = VoxelTerrainGenerator.saplingTrunkHeight(0).toFloat()
+                    amount = VoxelTerrainGenerator.treeTrunkHeight(style, 0).toFloat()
                 )
                 resources += node
                 saplings += Sapling(ix, iz, baseY, style, node)
-                notifyRegion(ix - 14, iz - 14, ix + 14, iz + 14, baseY, BlockType.WOOD)
+                val r0 = VoxelTerrainGenerator.treeCanopyRadius(style, 0).toInt() + 4
+                notifyRegion(ix - r0, iz - r0, ix + r0, iz + r0, baseY + 8, BlockType.WOOD)
                 awardXp(20)
                 ensureAmbience()
                 captureSnapshot()
             }
             CreateElement.ANIMAL -> {
-                val kinds = AnimalKind.entries
-                val kind = kinds[rng.nextInt(kinds.size)]
+                val kind = animalKind
+                    ?: AnimalKind.entries[rng.nextInt(AnimalKind.entries.size)]
                 val id = nextAnimalId++
                 var by = (w.surfaceY(ix, iz) + 1).coerceAtLeast(1)
                 while (by < w.sizeY - 12 && !w.isAir(ix, by, iz)) by++
@@ -401,6 +472,8 @@ class EcosystemSimulation(
                         if (cell.isLiquid) {
                             waterCells.remove(w.index(x, y, z))
                             activeWaterCells.remove(w.index(x, y, z))
+                            waterGraceTimer = WATER_SETTLE_GRACE_SECONDS
+                            waterRecheckAccum = 0f
                         }
                         w.setBlock(x, y, z, type)
                         wakeWaterAround(x, y, z)
@@ -432,6 +505,7 @@ class EcosystemSimulation(
         val minZ = (cz - lim).coerceAtLeast(1)
         val maxZ = (cz + lim).coerceAtMost(w.sizeZ - 2)
         var maxY = topY
+        var placedAny = false
         for (z in minZ..maxZ) {
             val dz = z - cz
             for (x in minX..maxX) {
@@ -452,6 +526,7 @@ class EcosystemSimulation(
                             val idx = w.index(x, y, z)
                             waterCells.add(idx)
                             activeWaterCells.add(idx)
+                            placedAny = true
                             if (y > maxY) maxY = y
                             placed++
                             y++
@@ -461,6 +536,10 @@ class EcosystemSimulation(
                     }
                 }
             }
+        }
+        if (placedAny) {
+            waterGraceTimer = WATER_SETTLE_GRACE_SECONDS
+            waterRecheckAccum = 0f
         }
         notifyRegion(minX, minZ, maxX, maxZ, maxY, BlockType.WATER, waterOnly = true)
     }
@@ -779,10 +858,13 @@ class EcosystemSimulation(
             return
         }
         val scaled = (dt * simSpeed).coerceIn(0f, 0.1f)
-        val step = 1f / DEFAULT_TICK_HZ
+        val step = 1f / tickHz.coerceIn(5f, 15f)
         accumulator += scaled
+        // Drop excess backlog instead of catching up in a burst (spike guard).
+        val maxBacklog = step * 2f
+        if (accumulator > maxBacklog) accumulator = maxBacklog
         var guard = 0
-        while (accumulator >= step && guard < 8) {
+        while (accumulator >= step && guard < 2) {
             tickOnce(step)
             accumulator -= step
             guard++
@@ -813,23 +895,62 @@ class EcosystemSimulation(
                 }
             }
         }
+        if (!isPaused && dt > 0f && acorns.isNotEmpty()) {
+            updateAcorns(w, dt)
+        }
         // Water flow runs on its own fixed, slower tick (15–30 Hz depending on
         // quality), decoupled from the render frame rate. At most one flow tick
         // executes per rendered frame so a slow frame never cascades into a
         // multi-tick spike; the renderer's shader ripple animates the surface
         // smoothly at display rate between ticks.
-        if (activeWaterCells.size > 0) {
+        if (waterCells.size > 0 &&
+            (activeWaterCells.size > 0 || waterGraceTimer > 0f)
+        ) {
             val q = waterQuality
             val period = 1f / q.tickHz
             waterTickAccum += dt
             if (waterTickAccum > period * 2f) waterTickAccum = period
             if (waterTickAccum >= period) {
                 waterTickAccum -= period
-                stepWaterFlow(q.flowBudget)
+                // While in the grace window, periodically re-wake every water
+                // cell so a settled-looking pool can resume flowing if any
+                // latent imbalance remains. After 30 s without a move it
+                // truly settles and the flow loop idles again.
+                if (activeWaterCells.size == 0 && waterGraceTimer > 0f) {
+                    waterRecheckAccum += period
+                    if (waterRecheckAccum >= WATER_RECHECK_INTERVAL) {
+                        waterRecheckAccum = 0f
+                        wakeAllWaterCells()
+                    }
+                }
+                if (activeWaterCells.size > 0) {
+                    waterMovedThisStep = false
+                    val wt0 = System.nanoTime()
+                    stepWaterFlow(q.flowBudget)
+                    profWaterNsSum += System.nanoTime() - wt0
+                    if (waterMovedThisStep) {
+                        waterGraceTimer = WATER_SETTLE_GRACE_SECONDS
+                        waterRecheckAccum = 0f
+                    }
+                }
+                waterGraceTimer = (waterGraceTimer - period).coerceAtLeast(0f)
             }
         } else {
             waterTickAccum = 0f
+            if (waterCells.size == 0) {
+                waterGraceTimer = 0f
+                waterRecheckAccum = 0f
+            }
         }
+    }
+
+    /** Re-activate every water cell for a full settle re-check. */
+    private fun wakeAllWaterCells() {
+        val n = waterCells.size
+        if (n <= 0) return
+        if (waterWakeSnapshot.size < n) waterWakeSnapshot = IntArray(n)
+        val count = waterCells.snapshotInto(waterWakeSnapshot)
+        for (i in 0 until count) activeWaterCells.add(waterWakeSnapshot[i])
     }
 
     /** Convert a landed particle into terrain blocks at the hit column. */
@@ -876,6 +997,10 @@ class EcosystemSimulation(
             activeWaterCells.remove(idx)
         }
         w.setBlock(x, y, z, type)
+        if (old.isLiquid || type.isLiquid) {
+            waterGraceTimer = WATER_SETTLE_GRACE_SECONDS
+            waterRecheckAccum = 0f
+        }
         wakeWaterAround(x, y, z)
     }
 
@@ -931,6 +1056,13 @@ class EcosystemSimulation(
                 val nz = z + WATER_DZ[d]
                 if (nx < 1 || nx >= sx - 1 || nz < 1 || nz >= sz - 1) continue
                 if (w.getBlockId(nx, y, nz) != 0) continue
+                // Don't slide under a column that already has water above:
+                // that cell's own upper water will fall into the gap. Without
+                // this, two columns with water above can ping-pong a hole
+                // sideways forever (never settling, endless mesh rebuilds).
+                if (hasAbove && y + 1 < sy &&
+                    w.getBlockId(nx, y + 1, nz) == BlockType.WATER.id
+                ) continue
                 val canFallOff = y > 0 && w.getBlockId(nx, y - 1, nz) == 0
                 if (!hasAbove && !canFallOff) continue
                 moveWater(w, x, y, z, nx, y, nz)
@@ -965,6 +1097,9 @@ class EcosystemSimulation(
         waterCells.add(w.index(nx, ny, nz))
         wakeWaterAround(x, y, z)
         wakeWaterAround(nx, ny, nz)
+        waterMovedThisStep = true
+        waterGraceTimer = WATER_SETTLE_GRACE_SECONDS
+        waterRecheckAccum = 0f
         // Opaque geometry is unaffected by water moving (a solid face is
         // visible against both AIR and WATER), so notify the water mesh only.
         notifyWaterCell(x, z)
@@ -1003,8 +1138,10 @@ class EcosystemSimulation(
     }
 
     private fun tickOnce(dt: Float) {
+        val tickStartNs = System.nanoTime()
         tick++
         timeOfDay = (timeOfDay + dt / DAY_LENGTH_SECONDS) % 1f
+        updateDayTint(timeOfDay)
 
         val w = gen.world
         val cx = w.centerX
@@ -1012,19 +1149,71 @@ class EcosystemSimulation(
         val bounds = minOf(w.sizeX, w.sizeZ) * 0.46f
         val scale = OBJECT_RANGE_SCALE
 
-        // Predators nearby? (for villager flee)
-        val predatorXZ = animals.filter { it.isAlive && !it.isHerbivore }
-            .map { it.x to it.z }
-        val herbivores = animals.filter { it.isAlive && it.isHerbivore }
+        if (!gridsConfigured) {
+            gridsConfigured = true
+            predatorGrid.configure(w.sizeX, w.sizeZ)
+            herbivoreGrid.configure(w.sizeX, w.sizeZ)
+            threatGrid.configure(w.sizeX, w.sizeZ)
+            foodGrid.configure(w.sizeX, w.sizeZ)
+            treeGrid.configure(w.sizeX, w.sizeZ)
+        }
+        predatorGrid.clear()
+        herbivoreGrid.clear()
+        threatGrid.clear()
+        foodGrid.clear()
+        treeGrid.clear()
+        java.util.Arrays.fill(herdCenterX, 0f)
+        java.util.Arrays.fill(herdCenterZ, 0f)
+        java.util.Arrays.fill(herdCount, 0)
+
+        // --- Build spatial buckets (one O(N) pass, no allocations) ------
+        for (i in 0 until villagers.size) {
+            val v = villagers[i]
+            if (!v.isAlive) continue
+            if (v.state == SimTypes.VillagerState.WANDER ||
+                v.state == SimTypes.VillagerState.CHOP_WOOD
+            ) {
+                threatGrid.add(v.x, v.z, i)
+            }
+        }
+        for (i in 0 until animals.size) {
+            val a = animals[i]
+            if (!a.isAlive) continue
+            if (a.isHerbivore) {
+                herbivoreGrid.add(a.x, a.z, i)
+            } else {
+                predatorGrid.add(a.x, a.z, i)
+            }
+            val k = a.kind.ordinal
+            herdCenterX[k] += a.x
+            herdCenterZ[k] += a.z
+            herdCount[k]++
+        }
+        for (k in herdCount.indices) {
+            if (herdCount[k] > 0) {
+                val inv = 1f / herdCount[k]
+                herdCenterX[k] *= inv
+                herdCenterZ[k] *= inv
+            }
+        }
+        for (i in 0 until resources.size) {
+            val r = resources[i]
+            if (!r.alive) continue
+            when (r.kind) {
+                ResourceKind.BERRY, ResourceKind.CROP -> foodGrid.add(r.x, r.z, i)
+                ResourceKind.TREE -> treeGrid.add(r.x, r.z, i)
+                else -> {}
+            }
+        }
+
+        val aiStartNs = System.nanoTime()
 
         // --- Villagers -------------------------------------------------
-        villagers.forEach { v ->
-            val threatened = predatorXZ.any { (px, pz) ->
-                val dx = px - v.x
-                val dz = pz - v.z
-                dx * dx + dz * dz < 20f * scale * scale
-            }
-            val camp = campfires.firstOrNull()
+        val camp = if (campfires.isEmpty()) null else campfires[0]
+        val threatRadius = 20f * scale
+        for (i in 0 until villagers.size) {
+            val v = villagers[i]
+            val threatened = predatorGrid.anyWithin(v.x, v.z, threatRadius)
             v.update(
                 dt = dt,
                 worldBounds = bounds,
@@ -1035,19 +1224,27 @@ class EcosystemSimulation(
                 predatorsNearby = threatened,
                 campfireX = camp?.x,
                 campfireZ = camp?.z,
-                onHarvest = { node, kind ->
-                    harvest(node, kind, v.x, v.z)
-                },
-                onPlaceBlock = { bx, bz ->
-                    placeHutBlock(bx, bz)
-                }
+                foodGrid = foodGrid,
+                treeGrid = treeGrid
             )
+            val harvestNode = v.harvestRequest
+            if (harvestNode != null) {
+                v.harvestRequest = null
+                harvest(harvestNode, v.harvestKind, v.x, v.z)
+            }
+            if (v.hutRequestX != Int.MIN_VALUE) {
+                val hx = v.hutRequestX
+                val hz = v.hutRequestZ
+                v.hutRequestX = Int.MIN_VALUE
+                placeHutBlock(hx, hz)
+            }
         }
 
         // Follow the terrain height so villagers/animals climb player-built piles
         val sxMax = w.sizeX - 1
         val szMax = w.sizeZ - 1
-        villagers.forEach { v ->
+        for (i in 0 until villagers.size) {
+            val v = villagers[i]
             if (v.isAlive) {
                 v.y = w.walkSurfaceY(
                     v.x.toInt().coerceIn(0, sxMax),
@@ -1057,28 +1254,69 @@ class EcosystemSimulation(
         }
 
         // --- Animals ----------------------------------------------------
-        val threatPositions = villagers.filter { it.isAlive && it.state == SimTypes.VillagerState.WANDER }
-            .map { it.x to it.z } +
-            villagers.filter { it.state == SimTypes.VillagerState.CHOP_WOOD }.map { it.x to it.z }
-
-        animals.forEach { a ->
-            val mates = animals.filter { it.kind == a.kind && it.isAlive }
-            val prey = if (a.isHerbivore) emptyList() else herbivores
+        val nAnimals = animals.size
+        for (i in 0 until nAnimals) {
+            val a = animals[i]
+            val k = a.kind.ordinal
             a.update(
                 dt = dt,
                 centerX = cx,
                 centerZ = cz,
                 worldBounds = bounds,
-                herdMates = mates,
-                threatsXZ = if (a.isHerbivore) threatPositions else emptyList(),
-                prey = prey,
-                onAttack = { victim ->
-                    victim.health = (victim.health - 0.45f).coerceAtLeast(0f)
-                }
+                herdCenterX = herdCenterX[k],
+                herdCenterZ = herdCenterZ[k],
+                herdCount = herdCount[k],
+                threatGrid = threatGrid,
+                preyGrid = herbivoreGrid,
+                animals = animals
             )
         }
 
-        animals.forEach { a ->
+        // --- Farm lifecycle matchmaking --------------------------------
+        // Well-fed unrelated adults of the same farm species that meet within
+        // a few body lengths pair up; one becomes expecting.
+        if (animals.size < MAX_ANIMALS) {
+            for (i in 0 until nAnimals) {
+                if (animals.size >= MAX_ANIMALS) break
+                val a = animals[i]
+                if (!a.isAlive || !a.kind.isFarm || !a.isAdult || a.isExpecting ||
+                    a.breedCooldown > 0f || a.hunger > 0.6f || a.health < 0.5f
+                ) continue
+                val pi = herbivoreGrid.nearest(a.x, a.z, 46f, i)
+                if (pi < 0 || pi >= nAnimals || pi == i) continue
+                val b = animals[pi]
+                if (b === a || !b.isAlive || b.kind != a.kind || !b.isAdult ||
+                    b.isExpecting || b.breedCooldown > 0f || b.hunger > 0.7f || b.health < 0.5f
+                ) continue
+                a.startGestation()
+                b.breedCooldown = a.kind.breedCooldownSeconds
+            }
+        }
+
+        // --- Births (babies spawn as growth 0.45 juveniles) ------------
+        for (i in 0 until nAnimals) {
+            val a = animals[i]
+            if (!a.isAlive || !a.birthRequest) continue
+            a.birthRequest = false
+            if (animals.size >= MAX_ANIMALS) continue
+            val bx = (a.x + (rng.nextFloat() - 0.5f) * 10f).coerceIn(1f, sxMax - 1f)
+            val bz = (a.z + (rng.nextFloat() - 0.5f) * 10f).coerceIn(1f, szMax - 1f)
+            val id = nextAnimalId++
+            val baby = AnimalAI(
+                id, a.kind, bx, bz,
+                w.walkSurfaceY(bx.toInt(), bz.toInt()),
+                RngLite(seed + 9000L + id * 31L)
+            )
+            baby.age = 0f
+            baby.hunger = 0.2f
+            baby.health = 1f
+            baby.homeX = a.homeX
+            baby.homeZ = a.homeZ
+            animals.add(baby)
+        }
+
+        for (i in 0 until animals.size) {
+            val a = animals[i]
             if (a.isAlive) {
                 a.y = w.walkSurfaceY(
                     a.x.toInt().coerceIn(0, sxMax),
@@ -1087,9 +1325,19 @@ class EcosystemSimulation(
             }
         }
 
+        // Remove dead animals (predation / old age) so the herd stays valid.
+        var ri = animals.size - 1
+        while (ri >= 0) {
+            if (!animals[ri].isAlive) animals.removeAt(ri)
+            ri--
+        }
+
+        profAiNsSum += System.nanoTime() - aiStartNs
+
         // --- Resource regen -------------------------------------------
         if (tick % 200L == 0L) {
-            resources.forEach { r ->
+            for (i in 0 until resources.size) {
+                val r = resources[i]
                 if (!r.alive && r.kind == ResourceKind.BERRY) {
                     r.alive = true
                     r.amount = 1f
@@ -1106,38 +1354,60 @@ class EcosystemSimulation(
             }
         }
 
-        // --- Sapling growth --------------------------------------------
-        saplings.forEach { sp ->
-            if (sp.stage >= VoxelTerrainGenerator.SAPLING_MAX_STAGE) return@forEach
+        // --- Sapling growth (6 stages, species-specific shape) --------
+        for (i in 0 until saplings.size) {
+            val sp = saplings[i]
+            if (sp.stage >= VoxelTerrainGenerator.SAPLING_MAX_STAGE) continue
             sp.age += dt
-            if (sp.age >= SAPLING_GROW_SECONDS) {
+            if (sp.age >= VoxelTerrainGenerator.saplingStageSeconds(sp.stage)) {
                 sp.age = 0f
                 sp.stage++
                 VoxelTerrainGenerator.placeSaplingStage(
                     w, sp.x, sp.z, sp.baseY, sp.style, sp.stage
                 )
                 // Growing trees green the surrounding ground as they expand
-                spreadGrass(w, sp.x, sp.z, if (sp.stage == 1) 18f else 28f)
-                val canopy = if (sp.stage == 1) 22 else 32
+                val canopyR = VoxelTerrainGenerator.treeCanopyRadius(sp.style, sp.stage)
+                spreadGrass(w, sp.x, sp.z, canopyR * 1.15f)
+                val canopy = canopyR.toInt() + 4
+                val topY = sp.baseY + VoxelTerrainGenerator.treeTrunkHeight(sp.style, sp.stage)
                 notifyRegion(
                     sp.x - canopy, sp.z - canopy,
                     sp.x + canopy, sp.z + canopy,
-                    sp.baseY + 12, BlockType.LEAVES_OLIVE
+                    topY, BlockType.LEAVES_OAK
                 )
                 if (sp.node.alive) {
                     sp.node.amount =
-                        VoxelTerrainGenerator.saplingTrunkHeight(sp.stage).toFloat()
+                        VoxelTerrainGenerator.treeTrunkHeight(sp.style, sp.stage).toFloat()
+                }
+                if (sp.style == VoxelTerrainGenerator.TREE_OAK &&
+                    sp.stage >= VoxelTerrainGenerator.SAPLING_MAX_STAGE
+                ) {
+                    sp.acornTimer = 4f + rng.nextFloat() * 4f
                 }
                 awardXp(15)
             }
         }
 
+        // --- Mature oak trees drop acorns ------------------------------
+        for (i in 0 until saplings.size) {
+            val sp = saplings[i]
+            if (sp.style != VoxelTerrainGenerator.TREE_OAK) continue
+            if (sp.stage < VoxelTerrainGenerator.SAPLING_MAX_STAGE || !sp.node.alive) continue
+            sp.acornTimer -= dt
+            if (sp.acornTimer <= 0f) {
+                sp.acornTimer = 10f + rng.nextFloat() * 6f
+                dropAcorns(w, sp)
+            }
+        }
+
         // --- Clouds + fireflies ----------------------------------------
-        clouds.forEach { c ->
+        for (i in 0 until clouds.size) {
+            val c = clouds[i]
             c.x += c.speed * dt
             if (c.x > w.sizeX + 8f) c.x = -8f
         }
-        fireflies.forEach { f ->
+        for (i in 0 until fireflies.size) {
+            val f = fireflies[i]
             f.phase += dt * f.speed * 2.2f
             f.x += sin(f.phase * 0.7f) * dt * 0.6f * scale
             f.z += cos(f.phase * 0.5f) * dt * 0.6f * scale
@@ -1152,6 +1422,130 @@ class EcosystemSimulation(
         }
 
         captureSnapshot()
+        val totalNs = System.nanoTime() - tickStartNs
+        profTickCount++
+        profTickNsSum += totalNs
+        if (totalNs > profTickNsMax) profTickNsMax = totalNs
+    }
+
+    // ------------------------------------------------------------------
+    // Oak acorns: fall, land on soil with open sky, grow a new oak
+    // ------------------------------------------------------------------
+
+    private fun dropAcorns(w: TerrainWorld, sp: Sapling) {
+        val slots = MAX_ACORNS - acorns.size
+        if (slots <= 0) return
+        val count = (1 + rng.nextInt(2)).coerceAtMost(slots)
+        val maxR = VoxelTerrainGenerator.treeCanopyRadius(
+            VoxelTerrainGenerator.TREE_OAK, VoxelTerrainGenerator.SAPLING_MAX_STAGE
+        )
+        val trunkH = VoxelTerrainGenerator.treeTrunkHeight(
+            VoxelTerrainGenerator.TREE_OAK, VoxelTerrainGenerator.SAPLING_MAX_STAGE
+        )
+        repeat(count) {
+            val ang = rng.nextFloat() * 6.2831855f
+            // Reach past the crown edge so some acorns land in open ground
+            // instead of all dropping underneath the parent canopy.
+            val dist = maxR * (0.60f + rng.nextFloat() * 0.60f)
+            val ax = (sp.x + cos(ang) * dist).coerceIn(2f, w.sizeX - 3f)
+            val az = (sp.z + sin(ang) * dist).coerceIn(2f, w.sizeZ - 3f)
+            val ay = (sp.baseY + trunkH * (0.55f + rng.nextFloat() * 0.25f))
+                .coerceAtMost((w.sizeY - 2).toFloat())
+            acorns += Acorn(
+                x = ax, y = ay, z = az,
+                vy = 0f,
+                vx = (rng.nextFloat() - 0.5f) * 2.5f,
+                vz = (rng.nextFloat() - 0.5f) * 2.5f
+            )
+        }
+    }
+
+    private fun updateAcorns(w: TerrainWorld, dt: Float) {
+        val it = acorns.iterator()
+        while (it.hasNext()) {
+            val a = it.next()
+            if (!a.landed) {
+                a.vy = (a.vy - ACORN_GRAVITY * dt).coerceAtLeast(-90f)
+                a.x = (a.x + a.vx * dt).coerceIn(1f, (w.sizeX - 2).toFloat())
+                a.z = (a.z + a.vz * dt).coerceIn(1f, (w.sizeZ - 2).toFloat())
+                val ix = floor(a.x).toInt().coerceIn(1, w.sizeX - 2)
+                val iz = floor(a.z).toInt().coerceIn(1, w.sizeZ - 2)
+                val ground = acornGroundY(w, ix, iz, a.y.toInt().coerceAtMost(w.sizeY - 1))
+                a.y += a.vy * dt
+                if (a.y <= ground) {
+                    a.y = ground.toFloat()
+                    a.vy = 0f; a.vx = 0f; a.vz = 0f
+                    a.landed = true
+                    a.life = 0f
+                } else {
+                    continue
+                }
+            } else {
+                a.life += dt
+                if (a.life > ACORN_REST_SECONDS) {
+                    it.remove()
+                    continue
+                }
+                val ix = floor(a.x).toInt().coerceIn(1, w.sizeX - 2)
+                val iz = floor(a.z).toInt().coerceIn(1, w.sizeZ - 2)
+                val ground = acornGroundY(w, ix, iz, a.y.toInt().coerceAtMost(w.sizeY - 1))
+                a.y = ground.toFloat()
+            }
+            val ix = floor(a.x).toInt().coerceIn(1, w.sizeX - 2)
+            val iz = floor(a.z).toInt().coerceIn(1, w.sizeZ - 2)
+            if (tryGerminateAcorn(w, ix, iz, a.y.toInt())) {
+                it.remove()
+            }
+        }
+    }
+
+    /** Drop through foliage/water to the first solid ground surface below. */
+    private fun acornGroundY(w: TerrainWorld, x: Int, z: Int, fromY: Int): Int {
+        var y = fromY.coerceIn(0, w.sizeY - 1)
+        while (y >= 0) {
+            val b = w.getBlock(x, y, z)
+            if (b != BlockType.AIR && !b.isFoliage && !b.isLiquid) return y + 1
+            y--
+        }
+        return 1
+    }
+
+    private fun isAcornSoil(b: BlockType): Boolean = when (b) {
+        BlockType.DIRT, BlockType.DIRT_DARK,
+        BlockType.GRASS, BlockType.GRASS_LIGHT, BlockType.GRASS_FOREST -> true
+        else -> false
+    }
+
+    /**
+     * Germinate an acorn into a fresh oak sapling when it rests on soil and
+     * the column above it is clear of blocks (not under a tree, roof, etc.).
+     */
+    private fun tryGerminateAcorn(w: TerrainWorld, ix: Int, iz: Int, groundTop: Int): Boolean {
+        val soilY = groundTop - 1
+        if (soilY < 0 || groundTop >= w.sizeY - 8) return false
+        if (!isAcornSoil(w.getBlock(ix, soilY, iz))) return false
+        // "Not under something": the whole column above the landing cell
+        // must be open air (no canopy, roof, overhang, etc.).
+        for (y in groundTop until w.sizeY) {
+            if (w.getBlockId(ix, y, iz) != 0) return false
+        }
+        val style = VoxelTerrainGenerator.TREE_OAK
+        VoxelTerrainGenerator.placeSaplingStage(w, ix, iz, groundTop, style, 0)
+        spreadGrass(w, ix, iz, 6f)
+        val node = ResourceNode(
+            id = nextResourceId++,
+            kind = ResourceKind.TREE,
+            x = ix.toFloat(),
+            y = groundTop.toFloat(),
+            z = iz.toFloat(),
+            amount = VoxelTerrainGenerator.treeTrunkHeight(style, 0).toFloat()
+        )
+        resources += node
+        saplings += Sapling(ix, iz, groundTop, style, node)
+        val r = VoxelTerrainGenerator.treeCanopyRadius(style, 0).toInt() + 4
+        notifyRegion(ix - r, iz - r, ix + r, iz + r, groundTop + 8, BlockType.LEAVES_OAK)
+        awardXp(12)
+        return true
     }
 
     private fun harvest(node: ResourceNode, kind: ResourceKind, fromX: Float, fromZ: Float) {
@@ -1173,17 +1567,18 @@ class EcosystemSimulation(
                 )
             }
             ResourceKind.TREE -> {
-                // Chop one block layer from the top of the trunk (trunk is
-                // 2*OBJECT_SCALE blocks wide, centred on node.x)
-                val half = VoxelTerrainGenerator.OBJECT_SCALE
+                // Chop one block layer from the top of the trunk. The trunk
+                // can sway a couple blocks, so cover a slightly wider box.
+                val half = VoxelTerrainGenerator.TREE_TRUNK_HALF + 3
                 val tx = node.x.toInt() - half
                 val tz = node.z.toInt() - half
+                val chopW = half * 2
                 val layer = (node.amount.toInt() - 1).coerceAtLeast(0)
                 val ty = node.y.toInt() + layer
                 node.amount -= 1f
                 var chopped = false
-                for (dx in 0 until s) {
-                    for (dz in 0 until s) {
+                for (dx in 0 until chopW) {
+                    for (dz in 0 until chopW) {
                         val bx = tx + dx
                         val bz = tz + dz
                         val b = w.getBlock(bx, ty, bz)
@@ -1193,7 +1588,7 @@ class EcosystemSimulation(
                         }
                     }
                 }
-                if (chopped) notifyRegion(tx, tz, tx + s - 1, tz + s - 1, ty, BlockType.AIR)
+                if (chopped) notifyRegion(tx, tz, tx + chopW - 1, tz + chopW - 1, ty, BlockType.AIR)
                 if (node.amount <= 0f) {
                     node.alive = false
                 }
@@ -1289,166 +1684,205 @@ class EcosystemSimulation(
     // ------------------------------------------------------------------
 
     private fun captureSnapshot() {
+        // Swap prev/next pools (O(1)) so prev holds the previous tick's state
+        // and next reuses the older snapshot objects for this tick.
+        val oldPrevV = prevVillagers
         prevVillagers = nextVillagers
+        nextVillagers = oldPrevV
+        nextVillagers.clearCount()
+        for (i in 0 until villagers.size) {
+            val v = villagers[i]
+            val s = nextVillagers.next()
+            s.id = v.id
+            s.x = v.x; s.y = v.y; s.z = v.z
+            s.yaw = v.yaw
+            s.state = v.state
+            s.hunger = v.hunger; s.energy = v.energy; s.health = v.health
+            s.moving = v.moving
+            s.bobPhase = v.bobPhase
+        }
+        val oldPrevA = prevAnimals
         prevAnimals = nextAnimals
+        nextAnimals = oldPrevA
+        nextAnimals.clearCount()
+        for (i in 0 until animals.size) {
+            val a = animals[i]
+            val s = nextAnimals.next()
+            s.id = a.id
+            s.kind = a.kind
+            s.x = a.x; s.y = a.y; s.z = a.z
+            s.yaw = a.yaw
+            s.state = a.state
+            s.health = a.health; s.hunger = a.hunger
+            s.moving = a.moving
+            s.hopPhase = a.hopPhase
+            s.growth = a.growth
+        }
+
+        var aliveV = 0
+        for (i in 0 until villagers.size) if (villagers[i].isAlive) aliveV++
+        var aliveA = 0
+        for (i in 0 until animals.size) if (animals[i].isAlive) aliveA++
+        var trees = 0
+        var food = 0f
+        for (i in 0 until resources.size) {
+            val r = resources[i]
+            if (!r.alive) continue
+            if (r.kind == ResourceKind.TREE) trees++
+            else if (r.kind == ResourceKind.BERRY || r.kind == ResourceKind.CROP) food += r.amount
+        }
+        cachedFood = food
         hudTimeOfDayValue = timeOfDay
-        hudVillagersValue = villagers.count { it.isAlive }
-        hudAnimalsValue = animals.count { it.isAlive }
-        hudTreesValue = resources.count { it.kind == ResourceKind.TREE && it.alive }
+        hudVillagersValue = aliveV
+        hudAnimalsValue = aliveA
+        hudTreesValue = trees
         hudXpValue = xpValue
         hudLevelValue = levelValue
-
-        nextVillagers = villagers.map {
-            VillagerSnapshot(
-                id = it.id,
-                x = it.x,
-                y = it.y,
-                z = it.z,
-                yaw = it.yaw,
-                state = it.state,
-                hunger = it.hunger,
-                energy = it.energy,
-                health = it.health,
-                moving = it.moving,
-                bobPhase = it.bobPhase
-            )
-        }
-        nextAnimals = animals.map {
-            AnimalSnapshot(
-                id = it.id,
-                kind = it.kind,
-                x = it.x,
-                y = it.y,
-                z = it.z,
-                yaw = it.yaw,
-                state = it.state,
-                health = it.health,
-                hunger = it.hunger,
-                moving = it.moving,
-                hopPhase = it.hopPhase
-            )
-        }
     }
 
     /**
      * Visual snapshot with interpolation between the last two ticks.
+     * Reuses pooled mutable snapshots — no allocations in steady state.
      */
     fun snapshot(): SimSnapshot {
         val a = alpha
-        val vInterp = nextVillagers.mapIndexed { i, next ->
-            val prev = prevVillagers.getOrNull(i)
-            if (prev == null || prev.id != next.id) next
-            else next.copy(
-                x = SimTypes.lerp(prev.x, next.x, a),
-                y = SimTypes.lerp(prev.y, next.y, a),
-                z = SimTypes.lerp(prev.z, next.z, a),
-                yaw = SimTypes.lerpAngle(prev.yaw, next.yaw, a),
-                bobPhase = SimTypes.lerp(prev.bobPhase, next.bobPhase, a)
-            )
+        snapVillagers.clearCount()
+        val nv = nextVillagers.size
+        val pv = prevVillagers.size
+        for (i in 0 until nv) {
+            val next = nextVillagers[i]
+            val out = snapVillagers.next()
+            out.id = next.id
+            out.state = next.state
+            out.hunger = next.hunger
+            out.energy = next.energy
+            out.health = next.health
+            out.moving = next.moving
+            val prev = if (i < pv) prevVillagers[i] else null
+            if (prev == null || prev.id != next.id) {
+                out.x = next.x; out.y = next.y; out.z = next.z
+                out.yaw = next.yaw; out.bobPhase = next.bobPhase
+            } else {
+                out.x = SimTypes.lerp(prev.x, next.x, a)
+                out.y = SimTypes.lerp(prev.y, next.y, a)
+                out.z = SimTypes.lerp(prev.z, next.z, a)
+                out.yaw = SimTypes.lerpAngle(prev.yaw, next.yaw, a)
+                out.bobPhase = SimTypes.lerp(prev.bobPhase, next.bobPhase, a)
+            }
         }
-        val aInterp = nextAnimals.mapIndexed { i, next ->
-            val prev = prevAnimals.getOrNull(i)
-            if (prev == null || prev.id != next.id) next
-            else next.copy(
-                x = SimTypes.lerp(prev.x, next.x, a),
-                y = SimTypes.lerp(prev.y, next.y, a),
-                z = SimTypes.lerp(prev.z, next.z, a),
-                yaw = SimTypes.lerpAngle(prev.yaw, next.yaw, a),
-                hopPhase = SimTypes.lerp(prev.hopPhase, next.hopPhase, a)
-            )
+        snapAnimals.clearCount()
+        val na = nextAnimals.size
+        val pa = prevAnimals.size
+        for (i in 0 until na) {
+            val next = nextAnimals[i]
+            val out = snapAnimals.next()
+            out.id = next.id
+            out.kind = next.kind
+            out.state = next.state
+            out.health = next.health
+            out.hunger = next.hunger
+            out.moving = next.moving
+            out.growth = next.growth
+            val prev = if (i < pa) prevAnimals[i] else null
+            if (prev == null || prev.id != next.id) {
+                out.x = next.x; out.y = next.y; out.z = next.z
+                out.yaw = next.yaw; out.hopPhase = next.hopPhase
+            } else {
+                out.x = SimTypes.lerp(prev.x, next.x, a)
+                out.y = SimTypes.lerp(prev.y, next.y, a)
+                out.z = SimTypes.lerp(prev.z, next.z, a)
+                out.yaw = SimTypes.lerpAngle(prev.yaw, next.yaw, a)
+                out.hopPhase = SimTypes.lerp(prev.hopPhase, next.hopPhase, a)
+            }
         }
 
-        val particles = buildList {
-            // Falling element particles (create mode)
-            elementParticles.forEach { p ->
-                val col = when (p.kind) {
-                    CreateElement.SAND -> sandColor
-                    CreateElement.DIRT -> dirtColor
-                    else -> waterColor
-                }
-                val grain = when (p.kind) {
-                    CreateElement.SAND -> 1.6f + p.brush * 0.55f
-                    CreateElement.DIRT -> 1.8f + p.brush * 0.62f
-                    else -> 2.2f + p.brush * 0.75f
-                }
-                add(
-                    SimTypes.ParticleSnapshot(
-                        x = p.x,
-                        y = p.y,
-                        z = p.z,
-                        r = col[0],
-                        g = col[1],
-                        b = col[2],
-                        a = 1f,
-                        size = grain
-                    )
-                )
+        snapParticles.clearCount()
+        // Falling element particles (create mode)
+        for (i in 0 until elementParticles.size) {
+            val p = elementParticles[i]
+            val col = when (p.kind) {
+                CreateElement.SAND -> sandColor
+                CreateElement.DIRT -> dirtColor
+                else -> waterColor
             }
-            // Campfire embers — small warm sparks above the fire block
-            campfires.forEach { c ->
-                repeat(4) { i ->
-                    val t = (System.nanoTime() * 1e-9f + i * 0.37f) % 1f
+            val grain = when (p.kind) {
+                CreateElement.SAND -> 1.6f + p.brush * 0.55f
+                CreateElement.DIRT -> 1.8f + p.brush * 0.62f
+                else -> 2.2f + p.brush * 0.75f
+            }
+            val q = snapParticles.next()
+            q.x = p.x; q.y = p.y; q.z = p.z
+            q.r = col[0]; q.g = col[1]; q.b = col[2]
+            q.a = 1f
+            q.size = grain
+        }
+        // Fallen / falling acorns (mature oak trees)
+        for (i in 0 until acorns.size) {
+            val a2 = acorns[i]
+            val q = snapParticles.next()
+            q.x = a2.x; q.y = a2.y + 0.85f; q.z = a2.z
+            q.r = 0.56f; q.g = 0.36f; q.b = 0.16f
+            q.a = 1f
+            q.size = 1.75f
+        }
+        // Campfire embers — small warm sparks above the fire block
+        if (campfires.isNotEmpty()) {
+            val now = (System.nanoTime() * 1e-9f)
+            for (ci in 0 until campfires.size) {
+                val c = campfires[ci]
+                for (k in 0 until 4) {
+                    val t = (now + k * 0.37f) % 1f
                     val rise = t * 10.8f
-                    val flicker = 0.7f + 0.3f * kotlin.math.sin(t * 20f + i)
-                    add(
-                        SimTypes.ParticleSnapshot(
-                            x = c.x + 0.5f + sin(t * 6f + i) * 0.96f,
-                            y = c.y + 1.1f + rise,
-                            z = c.z + 0.5f + cos(t * 5f + i) * 0.96f,
-                            r = 1f,
-                            g = 0.55f + 0.25f * flicker,
-                            b = 0.2f,
-                            a = (1f - t) * 0.85f,
-                            size = 0.96f + 0.84f * (1f - t)
-                        )
-                    )
-                }
-            }
-            // Fireflies (visible at dusk/night)
-            val nf = nightFactor(timeOfDay)
-            if (nf > 0.15f) {
-                fireflies.forEach { f ->
-                    val twinkle = 0.5f + 0.5f * sin(f.phase * 3f)
-                    add(
-                        SimTypes.ParticleSnapshot(
-                            x = f.x,
-                            y = f.y,
-                            z = f.z,
-                            r = 0.85f,
-                            g = 0.95f,
-                            b = 0.55f,
-                            a = nf * twinkle * 0.9f,
-                            size = 0.72f + 0.48f * twinkle
-                        )
-                    )
+                    val flicker = 0.7f + 0.3f * kotlin.math.sin(t * 20f + k)
+                    val q = snapParticles.next()
+                    q.x = c.x + 0.5f + sin(t * 6f + k) * 0.96f
+                    q.y = c.y + 1.1f + rise
+                    q.z = c.z + 0.5f + cos(t * 5f + k) * 0.96f
+                    q.r = 1f
+                    q.g = 0.55f + 0.25f * flicker
+                    q.b = 0.2f
+                    q.a = (1f - t) * 0.85f
+                    q.size = 0.96f + 0.84f * (1f - t)
                 }
             }
         }
+        // Fireflies (visible at dusk/night)
+        val nf = nightFactor(timeOfDay)
+        if (nf > 0.15f) {
+            for (i in 0 until fireflies.size) {
+                val f = fireflies[i]
+                val twinkle = 0.5f + 0.5f * sin(f.phase * 3f)
+                val q = snapParticles.next()
+                q.x = f.x; q.y = f.y; q.z = f.z
+                q.r = 0.85f; q.g = 0.95f; q.b = 0.55f
+                q.a = nf * twinkle * 0.9f
+                q.size = 0.72f + 0.48f * twinkle
+            }
+        }
 
-        val food = resources.filter { it.alive && (it.kind == ResourceKind.BERRY || it.kind == ResourceKind.CROP) }
-            .sumOf { it.amount.toDouble() }.toFloat()
-
-        return SimSnapshot(
-            tick = tick,
-            timeOfDay = timeOfDay,
-            dayTint = dayTint(timeOfDay),
-            villagers = vInterp,
-            animals = aInterp,
-            particles = particles,
-            campfires = campfires.toList(),
-            treesAlive = resources.count { it.kind == ResourceKind.TREE && it.alive },
-            foodAvailable = food,
-            simSpeed = if (isPaused) 0f else simSpeed
-        )
+        val snap = renderSnapshot
+        snap.tick = tick
+        snap.timeOfDay = timeOfDay
+        snap.dayTint = cachedDayTint
+        snap.villagers = snapVillagers
+        snap.animals = snapAnimals
+        snap.particles = snapParticles
+        snap.campfires = campfires
+        snap.treesAlive = hudTreesValue
+        snap.foodAvailable = cachedFood
+        snap.simSpeed = if (isPaused) 0f else simSpeed
+        return snap
     }
 
-    fun cloudList(): List<Cloud> = clouds.toList()
+    /** Direct cloud access for the renderer (GL thread only, no list copy). */
+    val cloudCount: Int get() = clouds.size
+    fun cloudAt(i: Int): Cloud = clouds[i]
 
     // ------------------------------------------------------------------
     // Day / night lighting
     // ------------------------------------------------------------------
 
-    fun dayTint(phase: Float): DayTint {
+    private fun updateDayTint(phase: Float) {
         // phase 0=midnight 0.25=dawn 0.5=noon 0.75=dusk
         val sunAngle = (phase - 0.25f) * 2f * Math.PI.toFloat()
         val elevation = sin(sunAngle)
@@ -1474,19 +1908,18 @@ class EcosystemSimulation(
         val skyG = SimTypes.lerp(0.10f, 0.78f, daylight)
         val skyB = SimTypes.lerp(0.18f, 0.88f, daylight)
 
-        return DayTint(
-            lightDirX = lx / llen,
-            lightDirY = ly / llen,
-            lightDirZ = lz / llen,
-            lightColorR = lightR,
-            lightColorG = lightG,
-            lightColorB = lightB,
-            ambient = ambient,
-            dayPhase = phase,
-            skyTintR = skyR,
-            skyTintG = skyG,
-            skyTintB = skyB
-        )
+        val d = cachedDayTint
+        d.lightDirX = lx / llen
+        d.lightDirY = ly / llen
+        d.lightDirZ = lz / llen
+        d.lightColorR = lightR
+        d.lightColorG = lightG
+        d.lightColorB = lightB
+        d.ambient = ambient
+        d.dayPhase = phase
+        d.skyTintR = skyR
+        d.skyTintG = skyG
+        d.skyTintB = skyB
     }
 
     private fun nightFactor(phase: Float): Float {
@@ -1510,7 +1943,7 @@ class EcosystemSimulation(
      * [savedPaused] records the pre-save pause state so it survives loading.
      */
     fun writeStateTo(out: java.io.DataOutputStream, savedPaused: Boolean = isPaused) {
-        out.writeInt(1) // payload version
+        out.writeInt(3) // payload version (3 = staged trees + acorns + farm lifecycle)
         out.writeLong(seed)
         val w = gen.world
         out.writeInt(w.sizeX)
@@ -1560,7 +1993,16 @@ class EcosystemSimulation(
             out.writeInt(s.x); out.writeInt(s.z); out.writeInt(s.baseY)
             out.writeInt(s.style); out.writeInt(s.stage)
             out.writeFloat(s.age)
+            out.writeFloat(s.acornTimer)
             out.writeInt(s.node.id)
+        }
+        // Acorns
+        out.writeInt(acorns.size)
+        for (a in acorns) {
+            out.writeFloat(a.x); out.writeFloat(a.y); out.writeFloat(a.z)
+            out.writeFloat(a.vy); out.writeFloat(a.vx); out.writeFloat(a.vz)
+            out.writeBoolean(a.landed)
+            out.writeFloat(a.life)
         }
         // Campfires
         out.writeInt(campfires.size)
@@ -1606,7 +2048,7 @@ class EcosystemSimulation(
     /** Replace all current state with the save read from [inp]. */
     fun readStateFrom(inp: java.io.DataInputStream) {
         val version = inp.readInt()
-        if (version != 1) throw java.io.IOException("Unsupported save version $version")
+        if (version !in 1..3) throw java.io.IOException("Unsupported save version $version")
         val newSeed = inp.readLong()
         val sx = inp.readInt()
         val sy = inp.readInt()
@@ -1636,6 +2078,7 @@ class EcosystemSimulation(
         animals.clear()
         resources.clear()
         saplings.clear()
+        acorns.clear()
         campfires.clear()
         clouds.clear()
         fireflies.clear()
@@ -1644,6 +2087,8 @@ class EcosystemSimulation(
         activeWaterCells.clear()
         waterTickAccum = 0f
         waterFlowSteps = 0
+        waterGraceTimer = if (waterCells.size > 0) WATER_SETTLE_GRACE_SECONDS else 0f
+        waterRecheckAccum = 0f
         accumulator = 0f
         alpha = 1f
 
@@ -1662,7 +2107,7 @@ class EcosystemSimulation(
         repeat(vCount) { villagers += VillagerAI.readState(inp, seed) }
         // Animals
         val aCount = inp.readInt()
-        repeat(aCount) { animals += AnimalAI.readState(inp, seed) }
+        repeat(aCount) { animals += AnimalAI.readState(inp, seed, version) }
         // Resources
         val rCount = inp.readInt()
         val byId = HashMap<Int, ResourceNode>(rCount * 2 + 1)
@@ -1683,13 +2128,26 @@ class EcosystemSimulation(
             val x = inp.readInt(); val z = inp.readInt(); val baseY = inp.readInt()
             val style = inp.readInt(); val stage = inp.readInt()
             val age = inp.readFloat()
+            val acornTimer = if (version >= 2) inp.readFloat() else 0f
             val nodeId = inp.readInt()
             val node = byId[nodeId]
             if (node != null) {
                 val sp = Sapling(x, z, baseY, style, node)
                 sp.stage = stage
                 sp.age = age
+                sp.acornTimer = acornTimer
                 saplings += sp
+            }
+        }
+        // Acorns (v2+)
+        if (version >= 2) {
+            val acCount = inp.readInt()
+            repeat(acCount) {
+                val x = inp.readFloat(); val y = inp.readFloat(); val z = inp.readFloat()
+                val vy = inp.readFloat(); val vx = inp.readFloat(); val vz = inp.readFloat()
+                val landed = inp.readBoolean()
+                val life = inp.readFloat()
+                acorns += Acorn(x, y, z, vy, vx, vz, landed, life)
             }
         }
         // Campfires
@@ -1720,9 +2178,9 @@ class EcosystemSimulation(
         val ac = inp.readInt()
         repeat(ac) { activeWaterCells.add(inp.readInt()) }
 
+        gridsConfigured = false
+        updateDayTint(timeOfDay)
         captureSnapshot()
-        prevVillagers = nextVillagers
-        prevAnimals = nextAnimals
     }
 
     /** Convenience for HUD. */

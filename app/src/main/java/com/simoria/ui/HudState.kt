@@ -1,0 +1,23 @@
+package com.simoria.ui
+
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.setValue
+
+/**
+ * Compose snapshot holder for high-frequency HUD telemetry.
+ *
+ * Passed as a stable object reference so the root HUD composable never reads
+ * these values itself — only the leaf stats bar observes them (and derives
+ * its visible strings via derivedStateOf), isolating recomposition.
+ */
+class HudState {
+    var dayPhase by mutableFloatStateOf(0.28f)
+    var xp by mutableIntStateOf(0)
+    var level by mutableIntStateOf(1)
+    var villagerCount by mutableIntStateOf(0)
+    var animalCount by mutableIntStateOf(0)
+    var treesAlive by mutableIntStateOf(0)
+    var fps by mutableFloatStateOf(0f)
+}

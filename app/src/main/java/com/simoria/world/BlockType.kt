@@ -61,7 +61,13 @@ enum class BlockType(
     PLAZA(31, 0xFFC4B393.toInt(), isTerrain = true),
     KEEP_STONE(32, 0xFF5A616C.toInt()),
     KEEP_ROOF(33, 0xFF3F4C68.toInt()),
-    LEAVES_BUSH(34, 0xFF57A046.toInt(), isFoliage = true);
+    LEAVES_BUSH(34, 0xFF57A046.toInt(), isFoliage = true),
+
+    // Tree species leaf variants (used for richer two-tone canopies)
+    LEAVES_OAK(35, 0xFF3F8A3C.toInt(), isFoliage = true),
+    LEAVES_OAK_LIGHT(36, 0xFF66AC4C.toInt(), isFoliage = true),
+    LEAVES_OLIVE_LIGHT(37, 0xFF86BB63.toInt(), isFoliage = true),
+    LEAVES_AMBER_LIGHT(38, 0xFFE8B04A.toInt(), isFoliage = true);
 
     companion object {
         private val byId: Array<BlockType?> = arrayOfNulls<BlockType>(48).also { arr ->

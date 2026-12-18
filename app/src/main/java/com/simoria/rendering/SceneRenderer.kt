@@ -13,6 +13,8 @@ import com.simoria.ar.ARWorldController
 import com.simoria.audio.HarmonicSynth
 import com.simoria.simulation.CreateElement
 import com.simoria.simulation.EcosystemSimulation
+import com.simoria.simulation.SimTypes.AnimalKind
+import com.simoria.simulation.PerfPreset
 import com.simoria.simulation.TerrainTool
 import com.simoria.simulation.WaterQuality
 import com.simoria.world.TerrainWorld
@@ -69,17 +71,29 @@ class SceneRenderer(
         /** Camera background is the live feed only — never a skybox/mesh. */
         private const val DRAW_WORLD_ONLY_WHEN_PLACED = true
 
-        /** Terrain is meshed in XZ chunks so edits only rebuild a small region. */
-        private const val CHUNK_BLOCKS = 96
+        /** Fine terrain rebuild unit (XZ micro-voxel blocks). */
+        private const val FINE_CHUNK_BLOCKS = 96
 
-        /** Max chunk meshes rebuilt per frame — keeps edits hitch-free. */
+        /** Fine chunks per mega-chunk side: 4×4 = 384 blocks per draw call. */
+        private const val MEGA_FINE_FACTOR = 4
+
+        /** Max fine chunk meshes rebuilt per frame — keeps edits hitch-free. */
         private const val MAX_CHUNK_REBUILDS_PER_FRAME = 4
 
         /** Larger budget while the initial world mesh streams in. */
         private const val FULL_REBUILD_BUDGET = 8
 
-        /** Directional shadow map resolution (square). */
-        private const val SHADOW_MAP_SIZE = 1024
+        /** Hard per-frame time budget for edit mesh rebuilds (ns). */
+        private const val REBUILD_TIME_BUDGET_NS = 4_000_000L
+
+        /** Initial world streaming budget — allows faster first-fill. */
+        private const val FULL_REBUILD_TIME_BUDGET_NS = 12_000_000L
+
+        /** Minimum gap between lazy LOD mesh builds — avoids hitching on edits. */
+        private const val LOD_BUILD_MIN_INTERVAL_NS = 100_000_000L
+
+        /** Light-estimation samples are throttled — room lighting changes slowly. */
+        private const val LIGHT_SAMPLE_EVERY_N_FRAMES = 6
 
         /** How much of the direct sun is occluded inside cast shadows. */
         private const val SHADOW_STRENGTH = 0.80f
@@ -101,6 +115,9 @@ class SceneRenderer(
     // Water quality / debug tier (UI thread → GL thread)
     @Volatile
     private var waterQuality = WaterQuality.MEDIUM
+    // Runtime performance preset (UI thread → GL thread)
+    @Volatile
+    private var perfPreset = PerfPreset.BALANCED
     @Volatile
     var currentFps: Float = 0f
         private set
@@ -111,30 +128,48 @@ class SceneRenderer(
     private var waterFieldCols = 0
     private var waterFieldRows = 0
 
-    // Frame profiler (accumulated, logged every ~2 s; no per-frame GC)
+    // Frame profiler (rolling window, logged every ~2 s; no per-frame GC).
+    // Every stage tracks an average sum AND a spike max for the window.
     private var profFrames = 0
     private var profWindowStart = 0L
     private var profFrameNsSum = 0L
     private var profFrameNsMax = 0L
+    private var profArNsSum = 0L
+    private var profArNsMax = 0L
     private var profSimNs = 0L
+    private var profSimNsMax = 0L
     private var profMeshNs = 0L
+    private var profMeshNsMax = 0L
     private var profEntityNs = 0L
+    private var profEntityNsMax = 0L
     private var profShadowNs = 0L
+    private var profShadowNsMax = 0L
     private var profDrawNs = 0L
+    private var profDrawNsMax = 0L
+    private var profDrawCallsSum = 0
+    private var profDrawCallsMax = 0
+    private var drawCallsThisFrame = 0
     private var profWaterRebuilds = 0
     private var profShadowPasses = 0
     private var profWaterActiveMax = 0
     private var profDirtyOpaqueMax = 0
     private var profDirtyWaterMax = 0
+    private var profUiRecompsLast = 0
+    private var profLodBuilds = 0
+    private var profMegaCombines = 0
+    private var lastLodBuildNs = 0L
+    private var appliedLodStep = 0
 
-    // Shadow-map throttling: sun moves slowly; only re-render when the scene
-    // or light changed enough or the quality cadence arrives.
+    // Shadow-map throttling: only re-render when geometry, model/anchor pose
+    // or light direction actually changed (static shadows are cached).
     private var shadowCacheValid = false
     private var shadowDirty = true
     private var shadowFrameCounter = 0
     private var shadowLastDx = 0f
     private var shadowLastDy = 0f
     private var shadowLastDz = 0f
+    private val shadowLastModel = FloatArray(16)
+    private var shadowHasLastModel = false
 
     private var entityMesh: GLMesh? = null
     private var cloudMesh: GLMesh? = null
@@ -151,19 +186,51 @@ class SceneRenderer(
     private val cubeCorner = FloatArray(4)
     private val cornerVec = FloatArray(4)
 
-    // Chunked terrain meshes (opaque + water per XZ chunk).
+    // Fine chunk grid (CPU mesh data, rebuilt small on edits) batched into
+    // coarse mega-chunks for draw calls (few GL meshes = few draw calls).
     // Dirty tracking is split so water flow only rebuilds water meshes.
-    private var chunkCols = 0
-    private var chunkRows = 0
-    private var opaqueChunks: Array<GLMesh?> = emptyArray()
-    private var waterChunks: Array<GLMesh?> = emptyArray()
-    private var opaqueDirtyChunks: BooleanArray = BooleanArray(0)
-    private var waterDirtyChunks: BooleanArray = BooleanArray(0)
+    private var fineCols = 0
+    private var fineRows = 0
+    private var megaCols = 0
+    private var megaRows = 0
+    private var opaqueFineData: Array<VoxelMeshBuilder.MeshData?> = emptyArray()
+    private var waterFineData: Array<VoxelMeshBuilder.MeshData?> = emptyArray()
+    private var opaqueMegaMeshes: Array<GLMesh?> = emptyArray()
+    private var waterMegaMeshes: Array<GLMesh?> = emptyArray()
+    private var opaqueLodMeshes: Array<GLMesh?> = emptyArray()
+    private var opaqueDirtyFine: BooleanArray = BooleanArray(0)
+    private var waterDirtyFine: BooleanArray = BooleanArray(0)
+    private var opaqueMegaDirty: BooleanArray = BooleanArray(0)
+    private var waterMegaDirty: BooleanArray = BooleanArray(0)
+    private var lodDirty: BooleanArray = BooleanArray(0)
     @Volatile
     private var waterMeshFrameCounter = 0
     private var meshedWorld: TerrainWorld? = null
     private var pendingFullRebuild = true
     private var fullRebuildActive = false
+    private val meshCombiner = MeshCombiner()
+
+    // Frustum culling (6 planes extracted from MVP, tested in local space)
+    private val frustumPlanes = FloatArray(24)
+
+    // Camera position in island-local voxel space + island baseline distance,
+    // used for chunk/entity distance culling and LOD selection.
+    private val invModelScratch = FloatArray(16)
+    private val camWorldScratch = FloatArray(4)
+    private var camLocalX = 0f
+    private var camLocalY = 0f
+    private var camLocalZ = 0f
+    private var camBaseline = 1f
+
+    // Internal render-scale target (null-scale path renders straight to screen)
+    private var scaleFbo = 0
+    private var scaleColorTex = 0
+    private var scaleDepthRb = 0
+    private var scaleRTW = 0
+    private var scaleRTH = 0
+    private var renderTargetW = 1
+    private var renderTargetH = 1
+    private var renderScaled = false
 
     private var cameraTexId = -1
     private var cameraQuadVao = 0
@@ -188,6 +255,10 @@ class SceneRenderer(
         .asFloatBuffer()
 
     private var cameraUvDirty = true
+    private val cameraUvFallback = floatArrayOf(0f, 1f, 1f, 1f, 0f, 0f, 1f, 0f)
+    private val cameraUvSample = FloatArray(8)
+    private val lightColorScratch = FloatArray(16)
+    private var lightSampleCounter = 0
 
     private val projection = FloatArray(16)
     private val view = FloatArray(16)
@@ -206,7 +277,8 @@ class SceneRenderer(
     private val entityRenderer = VoxelEntityRenderer()
     private var entityFrame = 0
     private var cloudFrame = 1
-    private val cloudScratch = ArrayList<VoxelEntityRenderer.CloudPuff>(24)
+    private var lastEntityTick = -1L
+    private var entitiesEverBuilt = false
 
     // Pending tap in view space
     @Volatile
@@ -219,6 +291,8 @@ class SceneRenderer(
     private var createMode = false
     @Volatile
     private var createElement = CreateElement.SAND
+    @Volatile
+    private var createAnimalKind = AnimalKind.CHICKEN
     @Volatile
     private var brushLevel = CreateElement.DEFAULT_BRUSH
     @Volatile
@@ -246,6 +320,10 @@ class SceneRenderer(
     private val rayLFScratch = FloatArray(4)
     private val reticleTmp = FloatArray(16)
     private val reticleFull = FloatArray(16)
+    private val hitScratch = FloatArray(3)
+    private val slabOrigins = FloatArray(3)
+    private val slabDirs = FloatArray(3)
+    private val slabMaxs = FloatArray(3)
 
     // Terrain-edit input (written from UI thread, consumed on GL thread)
     @Volatile
@@ -287,6 +365,15 @@ class SceneRenderer(
 
     fun getWaterQuality(): WaterQuality = waterQuality
 
+    /** Runtime performance preset: shadow res, sim tick, entity LOD, render scale. */
+    fun setPerfPreset(preset: PerfPreset) {
+        perfPreset = preset
+        sim.tickHz = preset.simTickHz
+        shadowDirty = true
+    }
+
+    fun getPerfPreset(): PerfPreset = perfPreset
+
     fun enqueueTap(x: Float, y: Float) {
         pendingTapX = x
         pendingTapY = y
@@ -307,6 +394,11 @@ class SceneRenderer(
     fun setCreateElement(element: CreateElement) {
         createElement = element
         createSpawnAccum = 0f
+    }
+
+    /** Species placed when the ANIMAL create element is active. */
+    fun setCreateAnimalKind(kind: AnimalKind) {
+        createAnimalKind = kind
     }
 
     // --- Terrain-edit API (UI thread → GL thread) -----------------------
@@ -392,7 +484,9 @@ class SceneRenderer(
         shadowProgram = ShaderProgram(Shaders.SHADOW_VERTEX, Shaders.SHADOW_FRAGMENT)
         shadowCacheValid = false
         shadowDirty = true
-        ensureShadowMap()
+        shadowHasLastModel = false
+        ensureShadowMap(perfPreset)
+        deleteScaleTarget()
         ensureWaterFieldTexture()
         profWindowStart = SystemClock.elapsedRealtimeNanos()
 
@@ -445,15 +539,25 @@ class SceneRenderer(
         profFrames++
         profFrameNsSum += frameNs
         if (frameNs > profFrameNsMax) profFrameNsMax = frameNs
+        drawCallsThisFrame = 0
+        val preset = perfPreset
 
         if (freeMode) {
-            drawFreeFrame(dt)
-            finishProfileFrame(now)
+            drawFreeFrame(dt, preset)
+            endRenderTarget()
+            addDrawCallSample()
+            finishProfileFrame(now, preset)
             return
         }
 
-        // --- ARCore camera background (always first, opaque) ---------------
+        // --- ARCore frame acquisition ------------------------------------
+        val tAr = SystemClock.elapsedRealtimeNanos()
         val frame = ar.updateFrame(viewportW, viewportH)
+        val arDt = SystemClock.elapsedRealtimeNanos() - tAr
+        profArNsSum += arDt
+        if (arDt > profArNsMax) profArNsMax = arDt
+
+        beginRenderTarget(preset)
 
         // Full-screen opaque clear so we never expose a transparent layer.
         GLES30.glDisable(GLES30.GL_BLEND)
@@ -470,14 +574,17 @@ class SceneRenderer(
         if (frame != null && frame.camera.trackingState == TrackingState.TRACKING) {
             ar.consumePendingPlace(frame)
             consumeTap()
-            sampleLight(frame)
+            lightSampleCounter++
+            if (lightSampleCounter % LIGHT_SAMPLE_EVERY_N_FRAMES == 0) sampleLight(frame)
         }
 
         // --- Simulation --------------------------------------------------
         var t0 = SystemClock.elapsedRealtimeNanos()
         sim.update(dt)
         val snap = sim.snapshot()
-        profSimNs += SystemClock.elapsedRealtimeNanos() - t0
+        val simDt = SystemClock.elapsedRealtimeNanos() - t0
+        profSimNs += simDt
+        if (simDt > profSimNsMax) profSimNsMax = simDt
         val day = snap.dayTint
 
         // Blend ARCore ambient intensity with day cycle
@@ -512,6 +619,8 @@ class SceneRenderer(
 
         Matrix.multiplyMM(tmpA, 0, projection, 0, view, 0)
         Matrix.multiplyMM(mvp, 0, tmpA, 0, model, 0)
+        extractFrustum(mvp)
+        updateCameraLocal(view, model)
 
         // Create-mode taps / drags run before the mesh rebuild so fresh edits
         // show up in the same frame (within the chunk rebuild budget).
@@ -522,14 +631,18 @@ class SceneRenderer(
 
         // --- Geometry rebuild ---------------------------------------------
         t0 = SystemClock.elapsedRealtimeNanos()
-        updateTerrainMeshes()
+        updateTerrainMeshes(preset)
+        val meshDt = SystemClock.elapsedRealtimeNanos() - t0
+        profMeshNs += meshDt
+        if (meshDt > profMeshNsMax) profMeshNsMax = meshDt
         // Skip entity GPU rebuild while the island is hidden.
         if (ar.isPlaced) {
             val te = SystemClock.elapsedRealtimeNanos()
-            maybeRebuildEntities(snap)
-            profEntityNs += SystemClock.elapsedRealtimeNanos() - te
+            maybeRebuildEntities(snap, preset)
+            val edt = SystemClock.elapsedRealtimeNanos() - te
+            profEntityNs += edt
+            if (edt > profEntityNsMax) profEntityNsMax = edt
         }
-        profMeshNs += SystemClock.elapsedRealtimeNanos() - t0
 
         // --- Draw ----------------------------------------------------------
         GLES30.glDepthMask(true)
@@ -542,24 +655,32 @@ class SceneRenderer(
             drawReticle()
         } else if (ar.isPlaced) {
             val ts = SystemClock.elapsedRealtimeNanos()
-            val hasShadow = renderShadowMap(ldx, ldy, ldz)
-            profShadowNs += SystemClock.elapsedRealtimeNanos() - ts
+            val hasShadow = renderShadowMap(ldx, ldy, ldz, preset)
+            val shadowDt = SystemClock.elapsedRealtimeNanos() - ts
+            profShadowNs += shadowDt
+            if (shadowDt > profShadowNsMax) profShadowNsMax = shadowDt
             val td = SystemClock.elapsedRealtimeNanos()
             drawSceneMeshes(
                 snap, ldx, ldy, ldz, lr, lg, lb, amb,
-                day.skyTintR, day.skyTintG, day.skyTintB, hasShadow
+                day.skyTintR, day.skyTintG, day.skyTintB, hasShadow, preset
             )
-            profDrawNs += SystemClock.elapsedRealtimeNanos() - td
+            val drawDt = SystemClock.elapsedRealtimeNanos() - td
+            profDrawNs += drawDt
+            if (drawDt > profDrawNsMax) profDrawNsMax = drawDt
         }
-        finishProfileFrame(now)
+        endRenderTarget()
+        addDrawCallSample()
+        finishProfileFrame(now, preset)
     }
 
     /**
      * NON-AR frame: procedural skybox + island from the free orbit camera.
      * No camera feed, no plane placement — the island is always visible.
      */
-    private fun drawFreeFrame(dt: Float) {
+    private fun drawFreeFrame(dt: Float, preset: PerfPreset) {
         val cam = freeCam ?: return
+
+        beginRenderTarget(preset)
 
         GLES30.glDisable(GLES30.GL_BLEND)
         GLES30.glDepthMask(true)
@@ -569,7 +690,9 @@ class SceneRenderer(
         var t0 = SystemClock.elapsedRealtimeNanos()
         sim.update(dt)
         val snap = sim.snapshot()
-        profSimNs += SystemClock.elapsedRealtimeNanos() - t0
+        val simDt = SystemClock.elapsedRealtimeNanos() - t0
+        profSimNs += simDt
+        if (simDt > profSimNsMax) profSimNsMax = simDt
         val day = snap.dayTint
 
         // Day-cycle lighting only (no ARCore light estimate in free mode)
@@ -588,6 +711,8 @@ class SceneRenderer(
 
         Matrix.multiplyMM(tmpA, 0, projection, 0, view, 0)
         Matrix.multiplyMM(mvp, 0, tmpA, 0, model, 0)
+        extractFrustum(mvp)
+        updateCameraLocal(view, model)
 
         processCreateInput(dt)
         processTerrainInput(dt)
@@ -595,33 +720,46 @@ class SceneRenderer(
         drawSky(day, amb)
 
         t0 = SystemClock.elapsedRealtimeNanos()
-        updateTerrainMeshes()
+        updateTerrainMeshes(preset)
+        val meshDt = SystemClock.elapsedRealtimeNanos() - t0
+        profMeshNs += meshDt
+        if (meshDt > profMeshNsMax) profMeshNsMax = meshDt
         val te = SystemClock.elapsedRealtimeNanos()
-        maybeRebuildEntities(snap)
-        profEntityNs += SystemClock.elapsedRealtimeNanos() - te
-        profMeshNs += SystemClock.elapsedRealtimeNanos() - t0
+        maybeRebuildEntities(snap, preset)
+        val edt = SystemClock.elapsedRealtimeNanos() - te
+        profEntityNs += edt
+        if (edt > profEntityNsMax) profEntityNsMax = edt
 
         GLES30.glDepthMask(true)
         GLES30.glEnable(GLES30.GL_DEPTH_TEST)
         GLES30.glDisable(GLES30.GL_CULL_FACE)
         val ts = SystemClock.elapsedRealtimeNanos()
-        val hasShadow = renderShadowMap(ldx, ldy, ldz)
-        profShadowNs += SystemClock.elapsedRealtimeNanos() - ts
+        val hasShadow = renderShadowMap(ldx, ldy, ldz, preset)
+        val shadowDt = SystemClock.elapsedRealtimeNanos() - ts
+        profShadowNs += shadowDt
+        if (shadowDt > profShadowNsMax) profShadowNsMax = shadowDt
         val td = SystemClock.elapsedRealtimeNanos()
         drawSceneMeshes(
             snap, ldx, ldy, ldz, lr, lg, lb, amb,
-            day.skyTintR, day.skyTintG, day.skyTintB, hasShadow
+            day.skyTintR, day.skyTintG, day.skyTintB, hasShadow, preset
         )
-        profDrawNs += SystemClock.elapsedRealtimeNanos() - td
+        val drawDt = SystemClock.elapsedRealtimeNanos() - td
+        profDrawNs += drawDt
+        if (drawDt > profDrawNsMax) profDrawNsMax = drawDt
+    }
+
+    private fun addDrawCallSample() {
+        profDrawCallsSum += drawCallsThisFrame
+        if (drawCallsThisFrame > profDrawCallsMax) profDrawCallsMax = drawCallsThisFrame
     }
 
     /** Roll per-frame counters into a compact ~2 s log line. */
-    private fun finishProfileFrame(now: Long) {
+    private fun finishProfileFrame(now: Long, preset: PerfPreset) {
         val active = sim.activeWaterCount
         if (active > profWaterActiveMax) profWaterActiveMax = active
-        val dO = countDirty(opaqueDirtyChunks)
+        val dO = countDirty(opaqueDirtyFine)
         if (dO > profDirtyOpaqueMax) profDirtyOpaqueMax = dO
-        val dW = countDirty(waterDirtyChunks)
+        val dW = countDirty(waterDirtyFine)
         if (dW > profDirtyWaterMax) profDirtyWaterMax = dW
         val span = now - profWindowStart
         if (span < 2_000_000_000L || profFrames == 0) return
@@ -629,52 +767,270 @@ class SceneRenderer(
         val secs = span / 1_000_000_000f
         val fps = n / secs
         currentFps = fps
+
+        val uiNow = PerfCounters.hudRecompositions
+        val uiDelta = uiNow - profUiRecompsLast
+        profUiRecompsLast = uiNow
+        val uiGapMaxMs = PerfCounters.hudMaxRecomposeGapNs / 1e6f
+        PerfCounters.hudMaxRecomposeGapNs = 0L
+
+        val tickCount = sim.profTickCount
+        val tickAvgMs = if (tickCount > 0) sim.profTickNsSum / 1e6f / tickCount else 0f
+        val tickMaxMs = sim.profTickNsMax / 1e6f
+        val aiAvgMs = if (tickCount > 0) sim.profAiNsSum / 1e6f / tickCount else 0f
+        val waterAvgMs = if (tickCount > 0) sim.profWaterNsSum / 1e6f / tickCount else 0f
+        sim.resetProfileCounters()
+
         Log.i(
             TAG,
             String.format(
                 Locale.US,
-                "PROFILE q=%s fps=%.1f frameAvg=%.2fms frameMax=%.2fms | " +
-                    "sim=%.2f mesh=%.2f entity=%.2f shadow=%.2f draw=%.2f ms | " +
-                    "waterCells=%d activeMax=%d flowSteps=%d waterRebuilds=%d " +
-                    "dirtyOpaqueMax=%d dirtyWaterMax=%d shadowPasses=%d",
+                "PROFILE preset=%s q=%s fps=%.1f frameAvg=%.2fms frameMax=%.2fms | " +
+                    "ar=%.2f/%.2f sim=%.2f/%.2f mesh=%.2f/%.2f entity=%.2f/%.2f " +
+                    "shadow=%.2f/%.2f draw=%.2f/%.2f ms (avg/max) | " +
+                    "drawCalls=%.1f/%d simTicks=%d tickAvg=%.2f tickMax=%.2f " +
+                    "aiAvg=%.2f waterAvg=%.2f | " +
+                    "uiRecomp=%d uiRecompMaxGap=%.0fms | " +
+                    "shadowRes=%d shadowPasses=%d lodBuilds=%d megaCombines=%d " +
+                    "waterCells=%d activeMax=%d flowSteps=%d waterGrace=%.1f " +
+                    "waterRebuilds=%d dirtyOpaqueMax=%d dirtyWaterMax=%d",
+                preset.label,
                 waterQuality.label,
                 fps,
                 profFrameNsSum / 1e6f / n,
                 profFrameNsMax / 1e6f,
+                profArNsSum / 1e6f / n,
+                profArNsMax / 1e6f,
                 profSimNs / 1e6f / n,
+                profSimNsMax / 1e6f,
                 profMeshNs / 1e6f / n,
+                profMeshNsMax / 1e6f,
                 profEntityNs / 1e6f / n,
+                profEntityNsMax / 1e6f,
                 profShadowNs / 1e6f / n,
+                profShadowNsMax / 1e6f,
                 profDrawNs / 1e6f / n,
+                profDrawNsMax / 1e6f,
+                profDrawCallsSum.toFloat() / n,
+                profDrawCallsMax,
+                tickCount,
+                tickAvgMs,
+                tickMaxMs,
+                aiAvgMs,
+                waterAvgMs,
+                uiDelta,
+                uiGapMaxMs,
+                preset.shadowMapSize,
+                profShadowPasses,
+                profLodBuilds,
+                profMegaCombines,
                 sim.waterCellCount,
                 profWaterActiveMax,
                 sim.waterFlowStepCount,
+                sim.waterGraceRemaining,
                 profWaterRebuilds,
                 profDirtyOpaqueMax,
-                profDirtyWaterMax,
-                profShadowPasses
+                profDirtyWaterMax
             )
         )
         profFrames = 0
         profWindowStart = now
         profFrameNsSum = 0L
         profFrameNsMax = 0L
+        profArNsSum = 0L
+        profArNsMax = 0L
         profSimNs = 0L
+        profSimNsMax = 0L
         profMeshNs = 0L
+        profMeshNsMax = 0L
         profEntityNs = 0L
+        profEntityNsMax = 0L
         profShadowNs = 0L
+        profShadowNsMax = 0L
         profDrawNs = 0L
+        profDrawNsMax = 0L
+        profDrawCallsSum = 0
+        profDrawCallsMax = 0
         profWaterRebuilds = 0
         profShadowPasses = 0
         profWaterActiveMax = 0
         profDirtyOpaqueMax = 0
         profDirtyWaterMax = 0
+        profLodBuilds = 0
+        profMegaCombines = 0
     }
 
     private fun countDirty(flags: BooleanArray): Int {
         var c = 0
         for (b in flags) if (b) c++
         return c
+    }
+
+    // ------------------------------------------------------------------
+    // Frustum + local camera helpers
+    // ------------------------------------------------------------------
+
+    private fun extractFrustum(m: FloatArray) {
+        // Column-major MVP: rows r0=(m0,m4,m8,m12), r1=(m1,m5,m9,m13),
+        // r2=(m2,m6,m10,m14), r3=(m3,m7,m11,m15).
+        val p = frustumPlanes
+        var o = 0
+        // left = r3 + r0
+        p[o++] = m[3] + m[0]; p[o++] = m[7] + m[4]; p[o++] = m[11] + m[8]; p[o++] = m[15] + m[12]
+        // right = r3 - r0
+        p[o++] = m[3] - m[0]; p[o++] = m[7] - m[4]; p[o++] = m[11] - m[8]; p[o++] = m[15] - m[12]
+        // bottom = r3 + r1
+        p[o++] = m[3] + m[1]; p[o++] = m[7] + m[5]; p[o++] = m[11] + m[9]; p[o++] = m[15] + m[13]
+        // top = r3 - r1
+        p[o++] = m[3] - m[1]; p[o++] = m[7] - m[5]; p[o++] = m[11] - m[9]; p[o++] = m[15] - m[13]
+        // near = r3 + r2
+        p[o++] = m[3] + m[2]; p[o++] = m[7] + m[6]; p[o++] = m[11] + m[10]; p[o++] = m[15] + m[14]
+        // far = r3 - r2
+        p[o++] = m[3] - m[2]; p[o++] = m[7] - m[6]; p[o++] = m[11] - m[10]; p[o++] = m[15] - m[14]
+    }
+
+    private fun boxInFrustum(
+        minX: Float, minY: Float, minZ: Float,
+        maxX: Float, maxY: Float, maxZ: Float
+    ): Boolean {
+        val p = frustumPlanes
+        var i = 0
+        while (i < 24) {
+            val a = p[i]
+            val b = p[i + 1]
+            val c = p[i + 2]
+            val d = p[i + 3]
+            val x = if (a >= 0f) maxX else minX
+            val y = if (b >= 0f) maxY else minY
+            val z = if (c >= 0f) maxZ else minZ
+            if (a * x + b * y + c * z + d < 0f) return false
+            i += 4
+        }
+        return true
+    }
+
+    /** Camera position in island-local voxel space + distance to island centre. */
+    private fun updateCameraLocal(viewM: FloatArray, modelM: FloatArray) {
+        if (!Matrix.invertM(invModelScratch, 0, modelM, 0)) return
+        // eye = -R^T * T from the rigid view matrix (column-major)
+        val ex = -(viewM[0] * viewM[12] + viewM[1] * viewM[13] + viewM[2] * viewM[14])
+        val ey = -(viewM[4] * viewM[12] + viewM[5] * viewM[13] + viewM[6] * viewM[14])
+        val ez = -(viewM[8] * viewM[12] + viewM[9] * viewM[13] + viewM[10] * viewM[14])
+        val cw = camWorldScratch
+        cw[0] = ex; cw[1] = ey; cw[2] = ez; cw[3] = 1f
+        Matrix.multiplyMV(cw, 0, invModelScratch, 0, cw, 0)
+        val iw = if (abs(cw[3]) > 1e-6f) 1f / cw[3] else 1f
+        camLocalX = cw[0] * iw
+        camLocalY = cw[1] * iw
+        camLocalZ = cw[2] * iw
+        val w = sim.world
+        val dx = camLocalX - w.centerX
+        val dy = camLocalY - 2f
+        val dz = camLocalZ - w.centerZ
+        val span = maxOf(w.sizeX, w.sizeZ).toFloat().coerceAtLeast(1f)
+        camBaseline = sqrt(dx * dx + dy * dy + dz * dz).coerceAtLeast(span * 0.05f)
+    }
+
+    // ------------------------------------------------------------------
+    // Render-scale target (FBO upscale when preset scale < 1)
+    // ------------------------------------------------------------------
+
+    private fun beginRenderTarget(preset: PerfPreset) {
+        val scale = preset.renderScale.coerceIn(0.5f, 1f)
+        if (scale >= 0.999f) {
+            renderScaled = false
+            renderTargetW = viewportW
+            renderTargetH = viewportH
+            GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
+            GLES30.glViewport(0, 0, viewportW, viewportH)
+            return
+        }
+        val rw = (viewportW * scale).toInt().coerceAtLeast(1)
+        val rh = (viewportH * scale).toInt().coerceAtLeast(1)
+        if (scaleFbo == 0 || rw != scaleRTW || rh != scaleRTH) {
+            deleteScaleTarget()
+            val tex = IntArray(1)
+            GLES30.glGenTextures(1, tex, 0)
+            scaleColorTex = tex[0]
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, scaleColorTex)
+            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
+            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
+            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
+            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
+            GLES30.glTexImage2D(
+                GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA8,
+                rw, rh, 0, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, null
+            )
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0)
+            val rb = IntArray(1)
+            GLES30.glGenRenderbuffers(1, rb, 0)
+            scaleDepthRb = rb[0]
+            GLES30.glBindRenderbuffer(GLES30.GL_RENDERBUFFER, scaleDepthRb)
+            GLES30.glRenderbufferStorage(
+                GLES30.GL_RENDERBUFFER, GLES30.GL_DEPTH_COMPONENT24, rw, rh
+            )
+            GLES30.glBindRenderbuffer(GLES30.GL_RENDERBUFFER, 0)
+            val fboArr = IntArray(1)
+            GLES30.glGenFramebuffers(1, fboArr, 0)
+            scaleFbo = fboArr[0]
+            GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, scaleFbo)
+            GLES30.glFramebufferTexture2D(
+                GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT0,
+                GLES30.GL_TEXTURE_2D, scaleColorTex, 0
+            )
+            GLES30.glFramebufferRenderbuffer(
+                GLES30.GL_FRAMEBUFFER, GLES30.GL_DEPTH_ATTACHMENT,
+                GLES30.GL_RENDERBUFFER, scaleDepthRb
+            )
+            val status = GLES30.glCheckFramebufferStatus(GLES30.GL_FRAMEBUFFER)
+            if (status != GLES30.GL_FRAMEBUFFER_COMPLETE) {
+                Log.w(TAG, "render-scale FBO incomplete: 0x${Integer.toHexString(status)}")
+                GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
+                deleteScaleTarget()
+                renderScaled = false
+                renderTargetW = viewportW
+                renderTargetH = viewportH
+                GLES30.glViewport(0, 0, viewportW, viewportH)
+                return
+            }
+            scaleRTW = rw
+            scaleRTH = rh
+        }
+        renderScaled = true
+        renderTargetW = rw
+        renderTargetH = rh
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, scaleFbo)
+        GLES30.glViewport(0, 0, rw, rh)
+    }
+
+    private fun endRenderTarget() {
+        if (!renderScaled) return
+        GLES30.glBindFramebuffer(GLES30.GL_READ_FRAMEBUFFER, scaleFbo)
+        GLES30.glBindFramebuffer(GLES30.GL_DRAW_FRAMEBUFFER, 0)
+        GLES30.glBlitFramebuffer(
+            0, 0, scaleRTW, scaleRTH,
+            0, 0, viewportW, viewportH,
+            GLES30.GL_COLOR_BUFFER_BIT, GLES30.GL_LINEAR
+        )
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
+        GLES30.glViewport(0, 0, viewportW, viewportH)
+    }
+
+    private fun deleteScaleTarget() {
+        if (scaleFbo != 0) {
+            GLES30.glDeleteFramebuffers(1, intArrayOf(scaleFbo), 0)
+            scaleFbo = 0
+        }
+        if (scaleColorTex != 0) {
+            GLES30.glDeleteTextures(1, intArrayOf(scaleColorTex), 0)
+            scaleColorTex = 0
+        }
+        if (scaleDepthRb != 0) {
+            GLES30.glDeleteRenderbuffers(1, intArrayOf(scaleDepthRb), 0)
+            scaleDepthRb = 0
+        }
+        scaleRTW = 0
+        scaleRTH = 0
     }
 
     private fun buildIslandModel(out: FloatArray) {
@@ -769,6 +1125,7 @@ class SceneRenderer(
         GLES30.glBindVertexArray(skyQuadVao)
         GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
         GLES30.glBindVertexArray(0)
+        drawCallsThisFrame++
 
         GLES30.glDepthMask(true)
         GLES30.glEnable(GLES30.GL_DEPTH_TEST)
@@ -800,7 +1157,8 @@ class SceneRenderer(
         lr: Float, lg: Float, lb: Float,
         amb: Float,
         skyR: Float, skyG: Float, skyB: Float,
-        hasShadow: Boolean
+        hasShadow: Boolean,
+        preset: PerfPreset
     ) {
         val prog = sceneProgram ?: return
         prog.use()
@@ -833,15 +1191,17 @@ class SceneRenderer(
             GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, shadowTex)
         }
 
-        // 1) Opaque terrain first (depth pre-fills, no transparent overdraw).
-        for (i in opaqueChunks.indices) opaqueChunks[i]?.draw()
+        // 1) Opaque terrain: mega-chunk batches, frustum + distance culled,
+        //    far batches swap to the coarse LOD mesh.
+        drawTerrainBatches(preset, water = false)
 
         // 2) Entities with slight emissive lift at night (no terrain voxel grid)
         prog.setFloat("uVoxelTerrain", 0f)
         val nf = 1f - amb.coerceIn(0f, 1f)
         prog.setVec3("uEmissive", 0.15f * nf, 0.08f * nf, 0.02f * nf)
         prog.setFloat("uEmissiveBoost", nf * 0.4f)
-        entityMesh?.draw()
+        val em = entityMesh
+        if (em != null && em.draw()) drawCallsThisFrame++
 
         // 3) Soft clouds before water: depth-written, no shadow lookup
         prog.setFloat("uAlpha", 1f)
@@ -850,12 +1210,13 @@ class SceneRenderer(
         prog.setFloat("uHasShadow", 0f)
         prog.setFloat("uShadowStrength", 0f)
         GLES30.glDepthMask(true)
-        cloudMesh?.draw()
+        val cm = cloudMesh
+        if (cm != null && cm.draw()) drawCallsThisFrame++
 
         // 4) Transparent water last via its own lightweight mobile shader.
         //    Water never casts shadows (excluded from the shadow pass), does
         //    no reflection/refraction grab, and samples no shadow map.
-        drawWaterPass(ldx, ldy, ldz, lr, lg, lb, amb, skyR, skyG, skyB)
+        drawWaterPass(ldx, ldy, ldz, lr, lg, lb, amb, skyR, skyG, skyB, preset)
 
         if (hasShadow) {
             GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
@@ -863,11 +1224,47 @@ class SceneRenderer(
         }
     }
 
+    /**
+     * Draw the terrain mega-batch array (opaque or water). Batches outside the
+     * view frustum or beyond the preset's distance ratio are skipped; distant
+     * opaque batches use their coarse LOD mesh when available.
+     */
+    private fun drawTerrainBatches(preset: PerfPreset, water: Boolean) {
+        val w = meshedWorld ?: return
+        val meshes = if (water) waterMegaMeshes else opaqueMegaMeshes
+        if (meshes.isEmpty() || megaCols <= 0) return
+        val cullDist = camBaseline * preset.terrainCullDistanceRatio
+        val lodDist = camBaseline * preset.lodDistanceRatio
+        val sizeY = w.sizeY.toFloat()
+        val megaBlocks = (MEGA_FINE_FACTOR * FINE_CHUNK_BLOCKS).toFloat()
+        for (mi in meshes.indices) {
+            val full = meshes[mi]
+            if (full == null || full.isEmpty) continue
+            val mx = mi % megaCols
+            val mz = mi / megaCols
+            val minX = mx * megaBlocks
+            val minZ = mz * megaBlocks
+            val maxX = (minX + megaBlocks).coerceAtMost(w.sizeX.toFloat())
+            val maxZ = (minZ + megaBlocks).coerceAtMost(w.sizeZ.toFloat())
+            if (!boxInFrustum(minX, 0f, minZ, maxX, sizeY, maxZ)) continue
+            val cx = (minX + maxX) * 0.5f
+            val cz = (minZ + maxZ) * 0.5f
+            val dx = cx - camLocalX
+            val dz = cz - camLocalZ
+            val dist = sqrt(dx * dx + dz * dz)
+            if (dist > cullDist) continue
+            val lod = if (!water && dist > lodDist) opaqueLodMeshes[mi] else null
+            val chosen = lod ?: full
+            if (chosen.draw()) drawCallsThisFrame++
+        }
+    }
+
     private fun drawWaterPass(
         ldx: Float, ldy: Float, ldz: Float,
         lr: Float, lg: Float, lb: Float,
         amb: Float,
-        skyR: Float, skyG: Float, skyB: Float
+        skyR: Float, skyG: Float, skyB: Float,
+        preset: PerfPreset
     ) {
         if (sim.world.waterBlocks == 0) return
         ensureWaterFieldTexture()
@@ -897,7 +1294,7 @@ class SceneRenderer(
         } else {
             prog.setFloat("uFieldOn", 0f)
         }
-        for (i in waterChunks.indices) waterChunks[i]?.draw()
+        drawTerrainBatches(preset, water = true)
         if (waterFieldTex != 0) {
             GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
             GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0)
@@ -948,9 +1345,21 @@ class SceneRenderer(
     // Directional shadow map
     // ------------------------------------------------------------------
 
-    private fun ensureShadowMap() {
-        if (shadowFbo != 0) return
-        val size = SHADOW_MAP_SIZE
+    private fun ensureShadowMap(preset: PerfPreset): Boolean {
+        val wanted = preset.shadowMapSize.coerceAtLeast(256)
+        if (shadowFbo != 0 && shadowTex != 0 && shadowSize == wanted) return true
+        if (shadowFbo != 0) {
+            GLES30.glDeleteFramebuffers(1, intArrayOf(shadowFbo), 0)
+            shadowFbo = 0
+        }
+        if (shadowTex != 0) {
+            GLES30.glDeleteTextures(1, intArrayOf(shadowTex), 0)
+            shadowTex = 0
+        }
+        shadowSize = 0
+        shadowCacheValid = false
+        shadowHasLastModel = false
+        val size = wanted
         val tex = IntArray(1)
         GLES30.glGenTextures(1, tex, 0)
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, tex[0])
@@ -981,11 +1390,13 @@ class SceneRenderer(
             Log.w(TAG, "shadow FBO incomplete: 0x${Integer.toHexString(status)}")
             GLES30.glDeleteFramebuffers(1, fbo, 0)
             GLES30.glDeleteTextures(1, tex, 0)
-            return
+            return false
         }
         shadowTex = tex[0]
         shadowFbo = fbo[0]
         shadowSize = size
+        shadowDirty = true
+        return true
     }
 
     /**
@@ -993,18 +1404,24 @@ class SceneRenderer(
      * bounds along the sun direction, then render terrain + entities into the
      * depth-only shadow map. Returns false when no shadow map is available.
      */
-    private fun renderShadowMap(ldx: Float, ldy: Float, ldz: Float): Boolean {
+    private fun renderShadowMap(
+        ldx: Float, ldy: Float, ldz: Float,
+        preset: PerfPreset
+    ): Boolean {
         val prog = shadowProgram ?: return false
-        ensureShadowMap()
-        if (shadowFbo == 0) return false
+        if (!ensureShadowMap(preset)) return false
 
-        // Throttle the extra full-geometry depth pass: re-render when geometry
-        // changed, the sun moved noticeably, or the quality cadence ticks.
+        // Skip the extra depth pass entirely when nothing moved: geometry
+        // dirty flag, sun direction, and island model/anchor pose are checked.
         shadowFrameCounter++
-        val q = waterQuality
         val lightDelta = abs(ldx - shadowLastDx) + abs(ldy - shadowLastDy) + abs(ldz - shadowLastDz)
-        val cadenceDue = shadowFrameCounter % q.shadowEveryNFrames == 0
-        if (shadowCacheValid && !shadowDirty && lightDelta < 0.02f && !cadenceDue) {
+        var modelDelta = 0f
+        if (shadowHasLastModel) {
+            for (i in 0 until 16) modelDelta += abs(model[i] - shadowLastModel[i])
+        } else {
+            modelDelta = 1f
+        }
+        if (shadowCacheValid && !shadowDirty && lightDelta < 0.02f && modelDelta < 1e-4f) {
             return true
         }
         shadowDirty = false
@@ -1028,18 +1445,24 @@ class SceneRenderer(
         Matrix.multiplyMM(shadowMvp, 0, lightVP, 0, model, 0)
         prog.setMat4("uMvp", shadowMvp)
 
-        for (i in opaqueChunks.indices) opaqueChunks[i]?.draw()
-        entityMesh?.draw()
-        // Water is intentionally excluded from the shadow pass (no water
-        // shadow casters = one less full transparent-geometry pass).
+        // Only the coarse/full opaque mega-batches + entities cast shadows.
+        // Water is excluded (no transparent shadow casters).
+        for (i in opaqueMegaMeshes.indices) {
+            val m = opaqueMegaMeshes[i]
+            if (m != null && m.draw()) drawCallsThisFrame++
+        }
+        val em = entityMesh
+        if (em != null && em.draw()) drawCallsThisFrame++
 
         GLES30.glDisable(GLES30.GL_POLYGON_OFFSET_FILL)
-        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
-        GLES30.glViewport(0, 0, viewportW, viewportH)
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, if (renderScaled) scaleFbo else 0)
+        GLES30.glViewport(0, 0, renderTargetW, renderTargetH)
         shadowCacheValid = true
         shadowLastDx = ldx
         shadowLastDy = ldy
         shadowLastDz = ldz
+        System.arraycopy(model, 0, shadowLastModel, 0, 16)
+        shadowHasLastModel = true
         return true
     }
 
@@ -1127,186 +1550,388 @@ class SceneRenderer(
         prog.setFloat("uHasShadow", 0f)
         prog.setFloat("uShadowStrength", 0f)
         prog.setFloat("uVoxelTerrain", 0f)
-        mesh.draw()
+        if (mesh.draw()) drawCallsThisFrame++
     }
 
     // ------------------------------------------------------------------
-    // Chunked terrain mesh build
+    // Chunked terrain mesh build (fine rebuild + mega-batch draw)
     // ------------------------------------------------------------------
 
-    /** Flag a terrain edit chunk (opaque + water) plus edge neighbours. */
     private fun markChunkDirty(x: Int, z: Int) {
-        if (chunkCols <= 0 || opaqueDirtyChunks.isEmpty()) {
+        if (fineCols <= 0 || opaqueDirtyFine.isEmpty()) {
             pendingFullRebuild = true
             return
         }
-        val cx = (x / CHUNK_BLOCKS).coerceIn(0, chunkCols - 1)
-        val cz = (z / CHUNK_BLOCKS).coerceIn(0, chunkRows - 1)
-        opaqueDirtyChunks[cz * chunkCols + cx] = true
-        waterDirtyChunks[cz * chunkCols + cx] = true
+        val cx = (x / FINE_CHUNK_BLOCKS).coerceIn(0, fineCols - 1)
+        val cz = (z / FINE_CHUNK_BLOCKS).coerceIn(0, fineRows - 1)
+        val i = cz * fineCols + cx
+        opaqueDirtyFine[i] = true
+        waterDirtyFine[i] = true
         // Cluster edits reach ±RESOLUTION blocks past the mutating call site.
         val margin = VoxelTerrainGenerator.RESOLUTION + 1
-        val lx = x - cx * CHUNK_BLOCKS
-        val lz = z - cz * CHUNK_BLOCKS
-        if (lx < margin && cx > 0) markBoth(cz, cx - 1)
-        if (lx >= CHUNK_BLOCKS - margin && cx < chunkCols - 1) markBoth(cz, cx + 1)
-        if (lz < margin && cz > 0) markBoth(cz - 1, cx)
-        if (lz >= CHUNK_BLOCKS - margin && cz < chunkRows - 1) markBoth(cz + 1, cx)
+        val lx = x - cx * FINE_CHUNK_BLOCKS
+        val lz = z - cz * FINE_CHUNK_BLOCKS
+        if (lx < margin && cx > 0) markFineBoth(cz, cx - 1)
+        if (lx >= FINE_CHUNK_BLOCKS - margin && cx < fineCols - 1) markFineBoth(cz, cx + 1)
+        if (lz < margin && cz > 0) markFineBoth(cz - 1, cx)
+        if (lz >= FINE_CHUNK_BLOCKS - margin && cz < fineRows - 1) markFineBoth(cz + 1, cx)
     }
 
-    private fun markBoth(cz: Int, cx: Int) {
-        val i = cz * chunkCols + cx
-        opaqueDirtyChunks[i] = true
-        waterDirtyChunks[i] = true
+    private fun markFineBoth(cz: Int, cx: Int) {
+        val i = cz * fineCols + cx
+        opaqueDirtyFine[i] = true
+        waterDirtyFine[i] = true
     }
 
     /** Water-only dirty: flow ticks never touch opaque terrain meshes. */
     private fun markWaterChunkDirty(x: Int, z: Int) {
-        if (chunkCols <= 0 || waterDirtyChunks.isEmpty()) {
+        if (fineCols <= 0 || waterDirtyFine.isEmpty()) {
             pendingFullRebuild = true
             return
         }
-        val cx = (x / CHUNK_BLOCKS).coerceIn(0, chunkCols - 1)
-        val cz = (z / CHUNK_BLOCKS).coerceIn(0, chunkRows - 1)
-        waterDirtyChunks[cz * chunkCols + cx] = true
+        val cx = (x / FINE_CHUNK_BLOCKS).coerceIn(0, fineCols - 1)
+        val cz = (z / FINE_CHUNK_BLOCKS).coerceIn(0, fineRows - 1)
+        waterDirtyFine[cz * fineCols + cx] = true
         // Face culling across chunk borders depends on the adjacent cell.
-        val lx = x - cx * CHUNK_BLOCKS
-        val lz = z - cz * CHUNK_BLOCKS
-        if (lx == 0 && cx > 0) waterDirtyChunks[cz * chunkCols + cx - 1] = true
-        if (lx == CHUNK_BLOCKS - 1 && cx < chunkCols - 1) waterDirtyChunks[cz * chunkCols + cx + 1] = true
-        if (lz == 0 && cz > 0) waterDirtyChunks[(cz - 1) * chunkCols + cx] = true
-        if (lz == CHUNK_BLOCKS - 1 && cz < chunkRows - 1) waterDirtyChunks[(cz + 1) * chunkCols + cx] = true
+        val lx = x - cx * FINE_CHUNK_BLOCKS
+        val lz = z - cz * FINE_CHUNK_BLOCKS
+        if (lx == 0 && cx > 0) waterDirtyFine[cz * fineCols + cx - 1] = true
+        if (lx == FINE_CHUNK_BLOCKS - 1 && cx < fineCols - 1) waterDirtyFine[cz * fineCols + cx + 1] = true
+        if (lz == 0 && cz > 0) waterDirtyFine[(cz - 1) * fineCols + cx] = true
+        if (lz == FINE_CHUNK_BLOCKS - 1 && cz < fineRows - 1) waterDirtyFine[(cz + 1) * fineCols + cx] = true
     }
 
-    /**
-     * Rebuild dirty chunks on the GL thread:
-     *  - opaque terrain: bounded per-frame budget (edits stay hitch-free)
-     *  - water: coalesced + throttled to the quality tier's cadence, reusing
-     *    each chunk's GL buffers instead of allocating new ones
-     */
-    private fun updateTerrainMeshes() {
-        val w = sim.world
-        val cols = (w.sizeX + CHUNK_BLOCKS - 1) / CHUNK_BLOCKS
-        val rows = (w.sizeZ + CHUNK_BLOCKS - 1) / CHUNK_BLOCKS
-        if (pendingFullRebuild || meshedWorld !== w || cols != chunkCols || rows != chunkRows) {
-            deleteChunkMeshes()
-            chunkCols = cols
-            chunkRows = rows
-            opaqueChunks = arrayOfNulls(cols * rows)
-            waterChunks = arrayOfNulls(cols * rows)
-            opaqueDirtyChunks = BooleanArray(cols * rows) { true }
-            waterDirtyChunks = BooleanArray(cols * rows) { true }
-            meshedWorld = w
-            pendingFullRebuild = false
-            fullRebuildActive = true
-            shadowCacheValid = false
-            shadowDirty = true
-        }
-
-        // --- Opaque pass -------------------------------------------------
-        var budget = if (fullRebuildActive) FULL_REBUILD_BUDGET else MAX_CHUNK_REBUILDS_PER_FRAME
-        var i = 0
-        while (i < opaqueDirtyChunks.size && budget > 0) {
-            if (opaqueDirtyChunks[i]) {
-                rebuildOpaqueChunk(i)
-                opaqueDirtyChunks[i] = false
-                budget--
-            }
-            i++
-        }
-        if (fullRebuildActive && budget > 0) fullRebuildActive = false
-
-        // --- Water pass (throttled by quality tier) ----------------------
-        if (w.waterBlocks == 0) {
-            // No water anywhere: skip empty chunk builds entirely.
-            java.util.Arrays.fill(waterDirtyChunks, false)
-            return
-        }
-        val q = waterQuality
-        waterMeshFrameCounter++
-        val interval = q.meshRebuildIntervalFrames.coerceAtLeast(1)
-        if (waterMeshFrameCounter % interval != 0) return
-        var waterBudget = q.meshRebuildBudget
-        var wi = 0
-        while (wi < waterDirtyChunks.size && waterBudget > 0) {
-            if (waterDirtyChunks[wi]) {
-                rebuildWaterChunk(wi)
-                waterDirtyChunks[wi] = false
-                waterBudget--
-            }
-            wi++
-        }
+    private fun megaIndexOfFine(fineIndex: Int): Int {
+        val fx = fineIndex % fineCols
+        val fz = fineIndex / fineCols
+        return (fz / MEGA_FINE_FACTOR) * megaCols + (fx / MEGA_FINE_FACTOR)
     }
 
-    private fun rebuildOpaqueChunk(index: Int) {
-        val w = meshedWorld ?: return
-        val cx = index % chunkCols
-        val cz = index / chunkCols
-        val minX = cx * CHUNK_BLOCKS
-        val minZ = cz * CHUNK_BLOCKS
-        val maxX = (minX + CHUNK_BLOCKS).coerceAtMost(w.sizeX)
-        val maxZ = (minZ + CHUNK_BLOCKS).coerceAtMost(w.sizeZ)
-        val mesh = VoxelMeshBuilder.buildOpaqueRegion(w, minX, minZ, maxX, maxZ)
-        opaqueChunks[index] = updateChunkMesh(opaqueChunks[index], mesh)
+    private fun setupFreshMeshGrid(w: TerrainWorld, cols: Int, rows: Int) {
+        deleteChunkMeshes()
+        fineCols = cols
+        fineRows = rows
+        megaCols = (cols + MEGA_FINE_FACTOR - 1) / MEGA_FINE_FACTOR
+        megaRows = (rows + MEGA_FINE_FACTOR - 1) / MEGA_FINE_FACTOR
+        val fineCount = cols * rows
+        val megaCount = megaCols * megaRows
+        opaqueFineData = arrayOfNulls(fineCount)
+        waterFineData = arrayOfNulls(fineCount)
+        opaqueMegaMeshes = arrayOfNulls(megaCount)
+        waterMegaMeshes = arrayOfNulls(megaCount)
+        opaqueLodMeshes = arrayOfNulls(megaCount)
+        opaqueDirtyFine = BooleanArray(fineCount) { true }
+        waterDirtyFine = BooleanArray(fineCount) { true }
+        opaqueMegaDirty = BooleanArray(megaCount) { true }
+        waterMegaDirty = BooleanArray(megaCount) { true }
+        lodDirty = BooleanArray(megaCount) { true }
+        meshedWorld = w
+        pendingFullRebuild = false
+        fullRebuildActive = true
+        shadowCacheValid = false
         shadowDirty = true
     }
 
-    private fun rebuildWaterChunk(index: Int) {
+    /**
+     * Rebuild dirty fine chunks (time + count budgeted), then re-combine only
+     * the affected mega-batches and refresh at most one dirty LOD mesh.
+     */
+    private fun updateTerrainMeshes(preset: PerfPreset) {
+        val w = sim.world
+        val cols = (w.sizeX + FINE_CHUNK_BLOCKS - 1) / FINE_CHUNK_BLOCKS
+        val rows = (w.sizeZ + FINE_CHUNK_BLOCKS - 1) / FINE_CHUNK_BLOCKS
+        if (pendingFullRebuild || meshedWorld !== w || cols != fineCols || rows != fineRows) {
+            setupFreshMeshGrid(w, cols, rows)
+        }
+        val frameStart = SystemClock.elapsedRealtimeNanos()
+        if (appliedLodStep != preset.lodStep) {
+            appliedLodStep = preset.lodStep
+            java.util.Arrays.fill(lodDirty, true)
+        }
+
+        // --- Opaque fine pass -------------------------------------------
+        val fullActive = fullRebuildActive
+        var budget = if (fullActive) FULL_REBUILD_BUDGET else MAX_CHUNK_REBUILDS_PER_FRAME
+        val timeBudget = if (fullActive) FULL_REBUILD_TIME_BUDGET_NS else REBUILD_TIME_BUDGET_NS
+        var done = 0
+        var i = 0
+        while (i < opaqueDirtyFine.size && budget > 0) {
+            if (opaqueDirtyFine[i]) {
+                rebuildOpaqueFine(i)
+                opaqueDirtyFine[i] = false
+                budget--
+                done++
+                if (done >= 1 &&
+                    SystemClock.elapsedRealtimeNanos() - frameStart > timeBudget
+                ) break
+            }
+            i++
+        }
+        if (fullRebuildActive && !anyDirty(opaqueDirtyFine)) fullRebuildActive = false
+
+        // --- Water fine pass (throttled by quality tier) -----------------
+        if (w.waterBlocks == 0) {
+            if (hasAnyMesh(waterMegaMeshes) || hasAnyData(waterFineData)) {
+                clearWaterMeshes()
+            }
+            java.util.Arrays.fill(waterDirtyFine, false)
+        } else {
+            val q = waterQuality
+            waterMeshFrameCounter++
+            val interval = q.meshRebuildIntervalFrames.coerceAtLeast(1)
+            if (waterMeshFrameCounter % interval == 0) {
+                var waterBudget = q.meshRebuildBudget
+                var wi = 0
+                while (wi < waterDirtyFine.size && waterBudget > 0) {
+                    if (waterDirtyFine[wi]) {
+                        rebuildWaterFine(wi)
+                        waterDirtyFine[wi] = false
+                        waterBudget--
+                        if (SystemClock.elapsedRealtimeNanos() - frameStart > REBUILD_TIME_BUDGET_NS) break
+                    }
+                    wi++
+                }
+            }
+        }
+
+        // --- Mega-batch combine (few draw calls) ------------------------
+        var megaBudget = 2
+        for (mi in opaqueMegaDirty.indices) {
+            if (!opaqueMegaDirty[mi]) continue
+            if (megaStillHasDirtyFine(mi, opaqueDirtyFine)) continue
+            combineMega(mi, water = false)
+            opaqueMegaDirty[mi] = false
+            megaBudget--
+            if (megaBudget <= 0) break
+        }
+        if (sim.world.waterBlocks > 0) {
+            var wBudget = 2
+            for (mi in waterMegaDirty.indices) {
+                if (!waterMegaDirty[mi]) continue
+                if (megaStillHasDirtyFine(mi, waterDirtyFine)) continue
+                combineMega(mi, water = true)
+                waterMegaDirty[mi] = false
+                wBudget--
+                if (wBudget <= 0) break
+            }
+        }
+
+        // --- Distant LOD mesh refresh (at most one per frame) -----------
+        val step = preset.lodStep.coerceAtLeast(1)
+        val nowLod = SystemClock.elapsedRealtimeNanos()
+        if (nowLod - lastLodBuildNs >= LOD_BUILD_MIN_INTERVAL_NS) {
+            for (mi in lodDirty.indices) {
+                if (!lodDirty[mi]) continue
+                if (opaqueMegaDirty[mi] || megaStillHasDirtyFine(mi, opaqueDirtyFine)) continue
+                if (nowLod - frameStart > REBUILD_TIME_BUDGET_NS) break
+                buildLodMega(mi, w, step)
+                lodDirty[mi] = false
+                lastLodBuildNs = nowLod
+                break
+            }
+        }
+    }
+
+    private fun anyDirty(flags: BooleanArray): Boolean {
+        for (f in flags) if (f) return true
+        return false
+    }
+
+    private fun hasAnyMesh(meshes: Array<GLMesh?>): Boolean {
+        for (m in meshes) if (m != null) return true
+        return false
+    }
+
+    private fun hasAnyData(data: Array<VoxelMeshBuilder.MeshData?>): Boolean {
+        for (d in data) if (d != null) return true
+        return false
+    }
+
+    private fun megaStillHasDirtyFine(megaIndex: Int, dirty: BooleanArray): Boolean {
+        val mx = megaIndex % megaCols
+        val mz = megaIndex / megaCols
+        val fx0 = mx * MEGA_FINE_FACTOR
+        val fz0 = mz * MEGA_FINE_FACTOR
+        val fx1 = minOf(fx0 + MEGA_FINE_FACTOR, fineCols)
+        val fz1 = minOf(fz0 + MEGA_FINE_FACTOR, fineRows)
+        for (fz in fz0 until fz1) {
+            val row = fz * fineCols
+            for (fx in fx0 until fx1) {
+                if (dirty[row + fx]) return true
+            }
+        }
+        return false
+    }
+
+    private fun rebuildOpaqueFine(index: Int) {
         val w = meshedWorld ?: return
-        val cx = index % chunkCols
-        val cz = index / chunkCols
-        val minX = cx * CHUNK_BLOCKS
-        val minZ = cz * CHUNK_BLOCKS
-        val maxX = (minX + CHUNK_BLOCKS).coerceAtMost(w.sizeX)
-        val maxZ = (minZ + CHUNK_BLOCKS).coerceAtMost(w.sizeZ)
+        val cx = index % fineCols
+        val cz = index / fineCols
+        val minX = cx * FINE_CHUNK_BLOCKS
+        val minZ = cz * FINE_CHUNK_BLOCKS
+        val maxX = (minX + FINE_CHUNK_BLOCKS).coerceAtMost(w.sizeX)
+        val maxZ = (minZ + FINE_CHUNK_BLOCKS).coerceAtMost(w.sizeZ)
+        val mesh = VoxelMeshBuilder.buildOpaqueRegion(w, minX, minZ, maxX, maxZ)
+        opaqueFineData[index] = if (mesh.vertexCount > 0 && mesh.indexCount > 0) mesh else null
+        val mi = megaIndexOfFine(index)
+        opaqueMegaDirty[mi] = true
+        lodDirty[mi] = true
+        shadowDirty = true
+    }
+
+    private fun rebuildWaterFine(index: Int) {
+        val w = meshedWorld ?: return
+        val cx = index % fineCols
+        val cz = index / fineCols
+        val minX = cx * FINE_CHUNK_BLOCKS
+        val minZ = cz * FINE_CHUNK_BLOCKS
+        val maxX = (minX + FINE_CHUNK_BLOCKS).coerceAtMost(w.sizeX)
+        val maxZ = (minZ + FINE_CHUNK_BLOCKS).coerceAtMost(w.sizeZ)
         val mesh = VoxelMeshBuilder.buildWaterRegion(w, minX, minZ, maxX, maxZ)
-        waterChunks[index] = updateChunkMesh(waterChunks[index], mesh)
+        waterFineData[index] = if (mesh.vertexCount > 0 && mesh.indexCount > 0) mesh else null
+        waterMegaDirty[megaIndexOfFine(index)] = true
         profWaterRebuilds++
     }
 
-    private fun updateChunkMesh(existing: GLMesh?, mesh: VoxelMeshBuilder.MeshData): GLMesh? {
-        if (existing == null) {
-            return if (mesh.vertexCount > 0) GLMesh(mesh, dynamic = true) else null
+    private fun combineMega(megaIndex: Int, water: Boolean) {
+        val data = if (water) waterFineData else opaqueFineData
+        val meshes = if (water) waterMegaMeshes else opaqueMegaMeshes
+        val mx = megaIndex % megaCols
+        val mz = megaIndex / megaCols
+        val fx0 = mx * MEGA_FINE_FACTOR
+        val fz0 = mz * MEGA_FINE_FACTOR
+        val fx1 = minOf(fx0 + MEGA_FINE_FACTOR, fineCols)
+        val fz1 = minOf(fz0 + MEGA_FINE_FACTOR, fineRows)
+        val combiner = meshCombiner
+        combiner.reset()
+        for (fz in fz0 until fz1) {
+            val row = fz * fineCols
+            for (fx in fx0 until fx1) {
+                val chunk = data[row + fx] ?: continue
+                combiner.append(chunk)
+            }
         }
-        existing.update(mesh)
-        return existing
+        val existing = meshes[megaIndex]
+        if (combiner.isEmpty()) {
+            if (existing != null) {
+                existing.delete()
+                meshes[megaIndex] = null
+            }
+        } else {
+            val mesh = combiner.toMesh()
+            if (existing == null) {
+                meshes[megaIndex] = GLMesh(mesh, dynamic = true)
+            } else {
+                existing.update(mesh)
+            }
+        }
+        profMegaCombines++
+        if (!water) shadowDirty = true
+    }
+
+    private fun buildLodMega(megaIndex: Int, w: TerrainWorld, step: Int) {
+        val mx = megaIndex % megaCols
+        val mz = megaIndex / megaCols
+        val blocks = MEGA_FINE_FACTOR * FINE_CHUNK_BLOCKS
+        val minX = mx * blocks
+        val minZ = mz * blocks
+        val maxX = (minX + blocks).coerceAtMost(w.sizeX)
+        val maxZ = (minZ + blocks).coerceAtMost(w.sizeZ)
+        val mesh = VoxelMeshBuilder.buildLodRegion(w, minX, minZ, maxX, maxZ, step)
+        val existing = opaqueLodMeshes[megaIndex]
+        if (mesh.vertexCount <= 0 || mesh.indexCount <= 0) {
+            if (existing != null) {
+                existing.delete()
+                opaqueLodMeshes[megaIndex] = null
+            }
+        } else if (existing == null) {
+            opaqueLodMeshes[megaIndex] = GLMesh(mesh, dynamic = true)
+        } else {
+            existing.update(mesh)
+        }
+        profLodBuilds++
+    }
+
+    private fun clearWaterMeshes() {
+        for (i in waterMegaMeshes.indices) {
+            waterMegaMeshes[i]?.delete()
+            waterMegaMeshes[i] = null
+        }
+        for (i in waterFineData.indices) waterFineData[i] = null
+        java.util.Arrays.fill(waterMegaDirty, false)
     }
 
     private fun deleteChunkMeshes() {
-        opaqueChunks.forEach { it?.delete() }
-        waterChunks.forEach { it?.delete() }
-        opaqueChunks = emptyArray()
-        waterChunks = emptyArray()
-        opaqueDirtyChunks = BooleanArray(0)
-        waterDirtyChunks = BooleanArray(0)
-        chunkCols = 0
-        chunkRows = 0
+        for (m in opaqueMegaMeshes) m?.delete()
+        for (m in waterMegaMeshes) m?.delete()
+        for (m in opaqueLodMeshes) m?.delete()
+        opaqueMegaMeshes = emptyArray()
+        waterMegaMeshes = emptyArray()
+        opaqueLodMeshes = emptyArray()
+        opaqueFineData = emptyArray()
+        waterFineData = emptyArray()
+        opaqueDirtyFine = BooleanArray(0)
+        waterDirtyFine = BooleanArray(0)
+        opaqueMegaDirty = BooleanArray(0)
+        waterMegaDirty = BooleanArray(0)
+        lodDirty = BooleanArray(0)
+        fineCols = 0
+        fineRows = 0
+        megaCols = 0
+        megaRows = 0
         meshedWorld = null
     }
 
-    /** Entities animate at half rate — halves per-frame GPU upload for the bigger fauna. */
-    private fun maybeRebuildEntities(snap: com.simoria.simulation.SimTypes.SimSnapshot) {
-        entityFrame = (entityFrame + 1) and 1
-        if (entityFrame == 0) rebuildEntities(snap)
+    /**
+     * Entities rebuild at the preset cadence; skipped entirely when nothing is
+     * alive/animating (paused + no particles + unchanged tick). Entity mesh
+     * changes dirtify the cached shadow map.
+     */
+    private fun maybeRebuildEntities(snap: com.simoria.simulation.SimTypes.SimSnapshot, preset: PerfPreset) {
+        entityFrame++
+        val dynamicParticles = snap.particles.isNotEmpty()
+        if (sim.isPaused && !dynamicParticles && entitiesEverBuilt && lastEntityTick == snap.tick) {
+            return
+        }
+        val interval = preset.entityRebuildEveryNFrames.coerceAtLeast(1)
+        if (entityFrame % interval != 0) return
+        rebuildEntities(snap, preset)
     }
 
-    private fun rebuildEntities(snap: com.simoria.simulation.SimTypes.SimSnapshot) {
-        val mesh = entityRenderer.buildEntityMesh(
-            villagers = snap.villagers,
-            animals = snap.animals,
-            particles = snap.particles,
-            campfires = snap.campfires
-        )
-        entityMesh = updateEntityMesh(entityMesh, mesh)
+    private fun rebuildEntities(snap: com.simoria.simulation.SimTypes.SimSnapshot, preset: PerfPreset) {
+        val hasEntities = snap.villagers.isNotEmpty() || snap.animals.isNotEmpty() ||
+            snap.particles.isNotEmpty() || snap.campfires.isNotEmpty()
+        if (hasEntities) {
+            val maxDist = camBaseline * preset.entityCullDistanceRatio
+            val mesh = entityRenderer.buildEntityMesh(
+                villagers = snap.villagers,
+                animals = snap.animals,
+                particles = snap.particles,
+                campfires = snap.campfires,
+                camX = camLocalX,
+                camY = camLocalY,
+                camZ = camLocalZ,
+                maxDist = maxDist,
+                coarse = preset.entityCoarseGeometry
+            )
+            entityMesh = updateEntityMesh(entityMesh, mesh)
+            entitiesEverBuilt = true
+            lastEntityTick = snap.tick
+            shadowDirty = true
+        } else if (entitiesEverBuilt) {
+            entityMesh?.delete()
+            entityMesh = null
+            entitiesEverBuilt = false
+            lastEntityTick = snap.tick
+            shadowDirty = true
+        }
 
         // Clouds drift slowly — refresh their voxel mesh at half the entity rate
         cloudFrame = (cloudFrame + 1) and 1
-        if (cloudFrame == 0 || cloudMesh == null) {
-            cloudScratch.clear()
-            for (c in sim.cloudList()) {
-                cloudScratch.add(VoxelEntityRenderer.CloudPuff(c.x, c.y, c.z, c.scale, c.seed))
-            }
-            cloudMesh = updateEntityMesh(cloudMesh, entityRenderer.buildCloudMesh(cloudScratch))
+        if (!sim.isPaused && (cloudFrame == 0 || cloudMesh == null)) {
+            cloudMesh = updateEntityMesh(cloudMesh, entityRenderer.buildCloudMesh(sim))
+        } else if (cloudMesh == null) {
+            cloudMesh = updateEntityMesh(cloudMesh, entityRenderer.buildCloudMesh(sim))
         }
     }
 
@@ -1317,6 +1942,44 @@ class SceneRenderer(
         }
         existing.update(mesh)
         return existing
+    }
+
+    /** Growable scratch buffer that concatenates fine chunk meshes into one batch. */
+    private class MeshCombiner {
+        private var verts = FloatArray(16 * 1024)
+        private var idx = IntArray(6 * 1024)
+        private var vertCount = 0
+        private var idxCount = 0
+
+        fun reset() {
+            vertCount = 0
+            idxCount = 0
+        }
+
+        fun isEmpty(): Boolean = vertCount == 0 || idxCount == 0
+
+        fun append(mesh: VoxelMeshBuilder.MeshData) {
+            val addVerts = mesh.vertexCount * VoxelMeshBuilder.FLOATS_PER_VERTEX
+            var addIdx = mesh.indexCount
+            if (addVerts == 0 || addIdx == 0) return
+            if (vertCount + addVerts > verts.size) {
+                verts = verts.copyOf(maxOf(vertCount + addVerts, verts.size * 2))
+            }
+            if (idxCount + addIdx > idx.size) {
+                idx = idx.copyOf(maxOf(idxCount + addIdx, idx.size * 2))
+            }
+            System.arraycopy(mesh.vertices, 0, verts, vertCount, addVerts)
+            val baseVertex = vertCount / VoxelMeshBuilder.FLOATS_PER_VERTEX
+            for (i in 0 until addIdx) {
+                idx[idxCount + i] = mesh.indices[i] + baseVertex
+            }
+            vertCount += addVerts
+            idxCount += addIdx
+        }
+
+        fun toMesh(): VoxelMeshBuilder.MeshData = VoxelMeshBuilder.MeshData(
+            verts, idx, vertCount / VoxelMeshBuilder.FLOATS_PER_VERTEX, idxCount
+        )
     }
 
     // ------------------------------------------------------------------
@@ -1354,7 +2017,7 @@ class SceneRenderer(
 
     private fun updateCameraUv(frame: Frame) {
         // Keep safe full-quad UVs unless ARCore gives us valid ones.
-        val fallback = floatArrayOf(0f, 1f, 1f, 1f, 0f, 0f, 1f, 0f)
+        val fallback = cameraUvFallback
         try {
             cameraDisplayUv.position(0)
             cameraDisplayUv.rewind()
@@ -1372,7 +2035,7 @@ class SceneRenderer(
             // Validate — a zeroed/stale transform samples one texel (flat fog).
             var ok = true
             var sum = 0f
-            val sample = FloatArray(8)
+            val sample = cameraUvSample
             cameraTexUv.get(sample)
             cameraTexUv.rewind()
             for (v in sample) {
@@ -1420,6 +2083,7 @@ class SceneRenderer(
         GLES30.glBindVertexArray(cameraQuadVao)
         GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
         GLES30.glBindVertexArray(0)
+        drawCallsThisFrame++
         GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, 0)
 
         GLES30.glDepthMask(true)
@@ -1459,7 +2123,7 @@ class SceneRenderer(
             } catch (_: Throwable) {
             }
             try {
-                val color = FloatArray(16)
+                val color = lightColorScratch
                 light.getColorCorrection(color, 0)
                 lightColor[0] = color[0].coerceIn(0.7f, 1.35f)
                 lightColor[1] = color[5].coerceIn(0.7f, 1.35f)
@@ -1546,7 +2210,7 @@ class SceneRenderer(
                         sim.spawnElementParticle(elem, hit[0], hit[2], hit[1], spread, brush)
                     }
                 } else {
-                    sim.placeCreateObject(elem, hit[0], hit[2], hit[1])
+                    sim.placeCreateObject(elem, hit[0], hit[2], hit[1], createAnimalKind)
                 }
                 synth.playTone(
                     if (elem.isParticle) 330f else 523.25f,
@@ -1708,21 +2372,19 @@ class SceneRenderer(
         // upper bound must be effectively unbounded.
         var tMin = 0f
         var tMax = 1e9f
-        val origins = floatArrayOf(ox, oy, oz)
-        val dirs = floatArrayOf(dx, dy, dz)
-        val maxs = floatArrayOf(
-            world.sizeX.toFloat(),
-            world.sizeY.toFloat(),
-            world.sizeZ.toFloat()
-        )
+        slabOrigins[0] = ox; slabOrigins[1] = oy; slabOrigins[2] = oz
+        slabDirs[0] = dx; slabDirs[1] = dy; slabDirs[2] = dz
+        slabMaxs[0] = world.sizeX.toFloat()
+        slabMaxs[1] = world.sizeY.toFloat()
+        slabMaxs[2] = world.sizeZ.toFloat()
         for (axis in 0..2) {
-            val o = origins[axis]
-            val d = dirs[axis]
+            val o = slabOrigins[axis]
+            val d = slabDirs[axis]
             if (abs(d) < 1e-6f) {
-                if (o < 0f || o > maxs[axis]) return null
+                if (o < 0f || o > slabMaxs[axis]) return null
             } else {
                 var t1 = (0f - o) / d
-                var t2 = (maxs[axis] - o) / d
+                var t2 = (slabMaxs[axis] - o) / d
                 if (t1 > t2) {
                     val tmp = t1
                     t1 = t2
@@ -1747,7 +2409,10 @@ class SceneRenderer(
                 val iz = pz.toInt()
                 val surf = world.surfaceY(ix, iz)
                 if (surf >= 0 && py <= surf + 1f) {
-                    return floatArrayOf(px, (surf + 1).toFloat(), pz)
+                    hitScratch[0] = px
+                    hitScratch[1] = (surf + 1).toFloat()
+                    hitScratch[2] = pz
+                    return hitScratch
                 }
             }
             t += 1.0f
@@ -1764,7 +2429,10 @@ class SceneRenderer(
                 if (px >= 0f && px < world.sizeX && pz >= 0f && pz < world.sizeZ) {
                     val surf = world.surfaceY(px.toInt(), pz.toInt())
                     val gy = if (surf >= 0) (surf + 1).toFloat() else planeY
-                    return floatArrayOf(px, gy, pz)
+                    hitScratch[0] = px
+                    hitScratch[1] = gy
+                    hitScratch[2] = pz
+                    return hitScratch
                 }
             }
         }
@@ -1778,65 +2446,31 @@ class SceneRenderer(
      * @return true when the ray hit terrain in front of the camera
      */
     private fun interactAtScreenPoint(sx: Float, sy: Float): Boolean {
-        val invVp = FloatArray(16)
-        val vp = FloatArray(16)
-        Matrix.multiplyMM(vp, 0, projection, 0, view, 0)
-        if (!Matrix.invertM(invVp, 0, vp, 0)) return false
-
-        val nx = 2f * sx / viewportW - 1f
-        val ny = 1f - 2f * sy / viewportH
-        val near = floatArrayOf(nx, ny, -1f, 1f)
-        val far = floatArrayOf(nx, ny, 1f, 1f)
-        val pN = FloatArray(4)
-        val pF = FloatArray(4)
-        Matrix.multiplyMV(pN, 0, invVp, 0, near, 0)
-        Matrix.multiplyMV(pF, 0, invVp, 0, far, 0)
-        if (abs(pN[3]) < 1e-6f || abs(pF[3]) < 1e-6f) return false
-        for (i in 0..3) {
-            pN[i] /= pN[3]
-            pF[i] /= pF[3]
-        }
-
-        // World → island-local (voxel) space
-        val invModel = FloatArray(16)
-        if (!Matrix.invertM(invModel, 0, model, 0)) return false
-        val lN = FloatArray(4)
-        val lF = FloatArray(4)
-        Matrix.multiplyMV(lN, 0, invModel, 0, pN, 0)
-        Matrix.multiplyMV(lF, 0, invModel, 0, pF, 0)
-        if (abs(lN[3]) < 1e-6f || abs(lF[3]) < 1e-6f) return false
-        for (i in 0..3) {
-            lN[i] /= lN[3]
-            lF[i] /= lF[3]
-        }
-
+        if (!unprojectRay(sx, sy, createOrigin, createDir)) return false
         val world = sim.world
-        val ox = lN[0]
-        val oy = lN[1]
-        val oz = lN[2]
-        var dx = lF[0] - lN[0]
-        var dy = lF[1] - lN[1]
-        var dz = lF[2] - lN[2]
-        val len = kotlin.math.sqrt(dx * dx + dy * dy + dz * dz)
-        if (len < 1e-5f) return false
-        dx /= len
-        dy /= len
-        dz /= len
+        val ox = createOrigin[0]
+        val oy = createOrigin[1]
+        val oz = createOrigin[2]
+        val dx = createDir[0]
+        val dy = createDir[1]
+        val dz = createDir[2]
 
         // Slab test against the world AABB so we skip empty space
         var tMin = 0f
-        var tMax = len
-        val origins = floatArrayOf(ox, oy, oz)
-        val dirs = floatArrayOf(dx, dy, dz)
-        val maxs = floatArrayOf(world.sizeX.toFloat(), world.sizeY.toFloat(), world.sizeZ.toFloat())
+        var tMax = 1e9f
+        slabOrigins[0] = ox; slabOrigins[1] = oy; slabOrigins[2] = oz
+        slabDirs[0] = dx; slabDirs[1] = dy; slabDirs[2] = dz
+        slabMaxs[0] = world.sizeX.toFloat()
+        slabMaxs[1] = world.sizeY.toFloat()
+        slabMaxs[2] = world.sizeZ.toFloat()
         for (axis in 0..2) {
-            val o = origins[axis]
-            val d = dirs[axis]
+            val o = slabOrigins[axis]
+            val d = slabDirs[axis]
             if (abs(d) < 1e-6f) {
-                if (o < 0f || o > maxs[axis]) return false
+                if (o < 0f || o > slabMaxs[axis]) return false
             } else {
                 var t1 = (0f - o) / d
-                var t2 = (maxs[axis] - o) / d
+                var t2 = (slabMaxs[axis] - o) / d
                 if (t1 > t2) {
                     val tmp = t1
                     t1 = t2
@@ -1848,9 +2482,10 @@ class SceneRenderer(
             }
         }
 
-        // March until the ray dips under the column surface
+        // March until the ray dips under the column surface (bounded)
         var t = tMin
-        while (t <= tMax) {
+        var steps = 0
+        while (t <= tMax && steps < 8000) {
             val px = ox + dx * t
             val py = oy + dy * t
             val pz = oz + dz * t
@@ -1863,6 +2498,7 @@ class SceneRenderer(
                 }
             }
             t += 0.5f
+            steps++
         }
         return false
     }
@@ -1910,6 +2546,7 @@ class SceneRenderer(
 
     fun surfaceDestroyed() {
         deleteChunkMeshes()
+        deleteScaleTarget()
         pendingFullRebuild = true
         entityMesh?.delete()
         cloudMesh?.delete()

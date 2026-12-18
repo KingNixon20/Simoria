@@ -41,6 +41,15 @@ class VillagerAI(
 
     val isAlive: Boolean get() = health > 0f
 
+    /**
+     * Deferred side-effect requests written during [update] and consumed by
+     * the simulation loop — avoids allocating per-tick capture lambdas.
+     */
+    var harvestRequest: ResourceNode? = null
+    var harvestKind: ResourceKind = ResourceKind.BERRY
+    var hutRequestX: Int = Int.MIN_VALUE
+    var hutRequestZ: Int = 0
+
     fun update(
         dt: Float,
         worldBounds: Float,
@@ -51,8 +60,8 @@ class VillagerAI(
         predatorsNearby: Boolean,
         campfireX: Float?,
         campfireZ: Float?,
-        onHarvest: (ResourceNode, ResourceKind) -> Unit,
-        onPlaceBlock: (x: Int, z: Int) -> Unit
+        foodGrid: SpatialGrid,
+        treeGrid: SpatialGrid
     ) {
         if (!isAlive) return
 
@@ -136,13 +145,15 @@ class VillagerAI(
                 }
             }
             VillagerState.GATHER_FOOD -> {
-                val food = nearestResource(resources, listOf(ResourceKind.BERRY, ResourceKind.CROP))
+                val foodIdx = foodGrid.nearest(x, z, Float.MAX_VALUE)
+                val food = if (foodIdx >= 0 && foodIdx < resources.size) resources[foodIdx] else null
                 if (food != null && food.alive) {
                     targetX = food.x
                     targetZ = food.z
                     if (reached(food.x, food.z, 13.2f)) {
                         if (gatherTimer <= 0f) {
-                            onHarvest(food, food.kind)
+                            harvestRequest = food
+                            harvestKind = food.kind
                             hunger = (hunger - 0.22f).coerceAtLeast(0f)
                             energy = (energy + 0.05f).coerceAtMost(1f)
                             gatherTimer = 0.8f
@@ -153,13 +164,15 @@ class VillagerAI(
                 }
             }
             VillagerState.CHOP_WOOD -> {
-                val tree = nearestResource(resources, listOf(ResourceKind.TREE))
+                val treeIdx = treeGrid.nearest(x, z, Float.MAX_VALUE)
+                val tree = if (treeIdx >= 0 && treeIdx < resources.size) resources[treeIdx] else null
                 if (tree != null && tree.alive) {
                     targetX = tree.x
                     targetZ = tree.z
                     if (reached(tree.x, tree.z, 14.4f)) {
                         if (gatherTimer <= 0f) {
-                            onHarvest(tree, ResourceKind.TREE)
+                            harvestRequest = tree
+                            harvestKind = ResourceKind.TREE
                             preferredWood += 1f
                             gatherTimer = 1.1f
                         }
@@ -175,9 +188,8 @@ class VillagerAI(
                 targetX = hx + (rng.nextFloat() - 0.5f) * 36f
                 targetZ = hz + (rng.nextFloat() - 0.5f) * 36f
                 if (gatherTimer <= 0f && reached(targetX, targetZ, 19.2f)) {
-                    val bx = (targetX).toInt()
-                    val bz = (targetZ).toInt()
-                    onPlaceBlock(bx, bz)
+                    hutRequestX = targetX.toInt()
+                    hutRequestZ = targetZ.toInt()
                     gatherTimer = 1.4f
                 }
             }
@@ -239,25 +251,6 @@ class VillagerAI(
         val rad = (0.25f + rng.nextFloat() * 0.7f) * bounds
         targetX = cx + kotlin.math.cos(ang) * rad
         targetZ = cz + kotlin.math.sin(ang) * rad
-    }
-
-    private fun nearestResource(
-        resources: List<ResourceNode>,
-        kinds: List<ResourceKind>
-    ): ResourceNode? {
-        var best: ResourceNode? = null
-        var bestD = Float.MAX_VALUE
-        for (r in resources) {
-            if (!r.alive || r.kind !in kinds) continue
-            val dx = r.x - x
-            val dz = r.z - z
-            val d = dx * dx + dz * dz
-            if (d < bestD) {
-                bestD = d
-                best = r
-            }
-        }
-        return best
     }
 
     private fun reached(tx: Float, tz: Float, eps: Float = 0.7f): Boolean {

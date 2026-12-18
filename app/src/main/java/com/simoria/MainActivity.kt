@@ -37,9 +37,12 @@ import com.simoria.rendering.SceneRenderer
 import com.simoria.save.WorldStore
 import com.simoria.simulation.CreateElement
 import com.simoria.simulation.EcosystemSimulation
+import com.simoria.simulation.PerfPreset
+import com.simoria.simulation.SimTypes.AnimalKind
 import com.simoria.simulation.TerrainTool
 import com.simoria.simulation.WaterQuality
 import com.simoria.ui.HudOverlay
+import com.simoria.ui.HudState
 import com.simoria.ui.ModeSelectScreen
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -80,24 +83,21 @@ class MainActivity : ComponentActivity() {
     /** True once the user picked NON-AR (skybox + free orbit camera). */
     private var freeMode = false
 
-    // HUD state (Compose snapshot state drives recomposition)
+    // Structural HUD state (low-frequency changes only; high-frequency
+    // telemetry lives in HudState so the root HUD never recomposes for it).
     private var isPlaced by mutableStateOf(false)
     private var statusHint by mutableStateOf("Tap a surface to place the island")
     private var statusHintLockedUntil = 0L
-    private var dayPhase by mutableFloatStateOf(0.28f)
-    private var villagerCount by mutableIntStateOf(0)
-    private var animalCount by mutableIntStateOf(0)
-    private var treesAlive by mutableIntStateOf(0)
-    private var xp by mutableIntStateOf(0)
-    private var level by mutableIntStateOf(1)
     private var speedIndex by mutableIntStateOf(SPEED_1X)
     private var createMode by mutableStateOf(false)
     private var selectedElement by mutableStateOf(CreateElement.SAND)
+    private var selectedAnimalKind by mutableStateOf(AnimalKind.CHICKEN)
     private var terrainMode by mutableStateOf(false)
     private var selectedTerrainTool by mutableStateOf(TerrainTool.SMOOTH)
     private var brushSize by mutableIntStateOf(CreateElement.DEFAULT_BRUSH)
     private var waterQuality by mutableStateOf(WaterQuality.MEDIUM)
-    private var currentFps by mutableFloatStateOf(0f)
+    private var perfPreset by mutableStateOf(PerfPreset.BALANCED)
+    private val hudState = HudState()
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -196,9 +196,11 @@ class MainActivity : ComponentActivity() {
         }
 
         renderer.setCreateMode(createMode, selectedElement)
+        renderer.setCreateAnimalKind(selectedAnimalKind)
         renderer.setTerrainMode(terrainMode, selectedTerrainTool)
         renderer.setBrushSize(brushSize)
         renderer.setWaterQuality(waterQuality)
+        renderer.setPerfPreset(perfPreset)
         simulation.waterQuality = waterQuality
 
         val root = FrameLayout(this)
@@ -399,20 +401,32 @@ class MainActivity : ComponentActivity() {
                                 SPEED_2X -> "2×"
                                 else -> "1×"
                             },
-                            dayPhase = dayPhase,
-                            xp = xp,
-                            level = level,
                             tickSpeedLabel = when (speedIndex) {
                                 SPEED_PAUSE -> "0/S"
-                                SPEED_2X -> "32/S"
-                                else -> "16/S"
+                                SPEED_2X -> "2X RATE"
+                                else -> "${perfPreset.simTickHz.toInt()}/S"
                             },
-                            villagerCount = villagerCount,
-                            animalCount = animalCount,
-                            treesAlive = treesAlive,
                             waterQualityLabel = waterQuality.label,
-                            fps = currentFps,
+                            perfPresetLabel = perfPreset.label,
+                            hudState = hudState,
                             statusHint = statusHint,
+                            onCyclePerfPreset = {
+                                val next = perfPreset.next()
+                                perfPreset = next
+                                renderer.setPerfPreset(next)
+                                val msg = "PERF ${next.label} · shadow ${next.shadowMapSize} · " +
+                                    "${next.simTickHz.toInt()}Hz tick · " +
+                                    "scale ${(next.renderScale * 100).toInt()}%"
+                                statusHint = msg
+                                statusHintLockedUntil = SystemClock.elapsedRealtime() + 2_000L
+                                Log.i(TAG, "perf preset -> $msg")
+                                synth.playTone(
+                                    340f + next.ordinal * 70f,
+                                    durationMs = 160,
+                                    gain = 0.08f,
+                                    partials = 2
+                                )
+                            },
                             onSaveWorld = {
                                 val saveName = WorldStore.defaultName(System.currentTimeMillis())
                                 glView?.queueEvent {
@@ -443,6 +457,7 @@ class MainActivity : ComponentActivity() {
                             createMode = createMode,
                             terrainMode = terrainMode,
                             selectedElement = selectedElement,
+                            selectedAnimalKind = selectedAnimalKind,
                             selectedTerrainTool = selectedTerrainTool,
                             brushSize = brushSize,
                             onBrushSizeChange = { level ->
@@ -480,7 +495,24 @@ class MainActivity : ComponentActivity() {
                             onSelectElement = { element ->
                                 selectedElement = element
                                 renderer.setCreateElement(element)
+                                if (element == CreateElement.ANIMAL) {
+                                    renderer.setCreateAnimalKind(selectedAnimalKind)
+                                }
                                 synth.playTone(330f, durationMs = 120, gain = 0.05f, partials = 2)
+                            },
+                            onSelectAnimalKind = { kind ->
+                                selectedAnimalKind = kind
+                                selectedElement = CreateElement.ANIMAL
+                                renderer.setCreateElement(CreateElement.ANIMAL)
+                                renderer.setCreateAnimalKind(kind)
+                                statusHint = "PLACING ${kind.label}"
+                                statusHintLockedUntil = SystemClock.elapsedRealtime() + 1_500L
+                                synth.playTone(
+                                    360f + kind.ordinal * 22f,
+                                    durationMs = 120,
+                                    gain = 0.05f,
+                                    partials = 2
+                                )
                             },
                             onSelectTerrainTool = { tool ->
                                 selectedTerrainTool = tool
@@ -589,14 +621,15 @@ class MainActivity : ComponentActivity() {
         uiScope.launch {
             while (true) {
                 // Read published scalar stats only — never touch the live
-                // simulation lists from the UI thread.
-                dayPhase = simulation.hudTimeOfDay
-                villagerCount = simulation.hudVillagers
-                animalCount = simulation.hudAnimals
-                treesAlive = simulation.hudTrees
-                xp = simulation.hudXp
-                level = simulation.hudLevel
-                currentFps = renderer.currentFps
+                // simulation lists from the UI thread. Throttled to ~4 Hz and
+                // written into HudState (leaf-scoped recomposition only).
+                hudState.dayPhase = simulation.hudTimeOfDay
+                hudState.villagerCount = simulation.hudVillagers
+                hudState.animalCount = simulation.hudAnimals
+                hudState.treesAlive = simulation.hudTrees
+                hudState.xp = simulation.hudXp
+                hudState.level = simulation.hudLevel
+                hudState.fps = renderer.currentFps
                 if (!freeMode) {
                     val ar = arController
                     isPlaced = ar?.isPlaced == true
@@ -610,7 +643,7 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                 }
-                delay(160)
+                delay(250)
             }
         }
     }

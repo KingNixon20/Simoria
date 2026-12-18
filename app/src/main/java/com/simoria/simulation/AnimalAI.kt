@@ -19,8 +19,7 @@ class AnimalAI(
     private val rng: RngLite
 ) {
     val isHerbivore: Boolean
-        get() = kind == AnimalKind.DEER || kind == AnimalKind.SHEEP ||
-            kind == AnimalKind.RABBIT || kind == AnimalKind.CAMEL
+        get() = kind.isHerbivore
 
     var state: AnimalState = if (isHerbivore) AnimalState.GRAZE else AnimalState.WANDER
 
@@ -29,6 +28,36 @@ class AnimalAI(
     var yaw: Float = rng.nextFloat() * 360f
     var moving: Boolean = false
     var hopPhase: Float = rng.nextFloat() * 6.28f
+
+    // --- Farm lifecycle state (persisted in save v3) -------------------
+    /** Age in simulation seconds. Wild kinds keep 0 (lifecycle disabled). */
+    var age: Float = if (kind.isFarm) kind.maturitySeconds else 0f
+    /** Remaining gestation/hatching seconds; > 0 means expecting. */
+    var gestation: Float = 0f
+    /** Seconds until this adult may breed again. */
+    var breedCooldown: Float = 0f
+    /** Farmstead home anchor (blocks); farm animals roam around it. */
+    internal var homeX: Float = x
+    internal var homeZ: Float = z
+    /** Transient: set when gestation completes; simulation spawns the baby. */
+    var birthRequest: Boolean = false
+
+    val isAdult: Boolean
+        get() = !kind.isFarm || age >= kind.maturitySeconds
+    val isExpecting: Boolean
+        get() = gestation > 0f
+    /** 0.45 (newborn) → 1.0 (adult) for farm kinds; 1.0 for wild. */
+    val growth: Float
+        get() = if (!kind.isFarm) 1f else {
+            val m = kind.maturitySeconds
+            if (m <= 0f) 1f else (0.45f + 0.55f * (age / m).coerceIn(0f, 1f))
+        }
+
+    /** Begin gestation on this adult (called by the simulation's matchmaker). */
+    fun startGestation() {
+        gestation = kind.gestationSeconds
+        breedCooldown = kind.breedCooldownSeconds
+    }
 
     private var targetX: Float = x
     private var targetZ: Float = z
@@ -43,19 +72,43 @@ class AnimalAI(
         centerX: Float,
         centerZ: Float,
         worldBounds: Float,
-        herdMates: List<AnimalAI>,
-        threatsXZ: List<Pair<Float, Float>>,
-        prey: List<AnimalAI>,
-        onAttack: (AnimalAI) -> Unit
+        herdCenterX: Float,
+        herdCenterZ: Float,
+        herdCount: Int,
+        threatGrid: SpatialGrid,
+        preyGrid: SpatialGrid,
+        animals: List<AnimalAI>
     ) {
         if (!isAlive) return
 
         hunger = (hunger + dt * (if (isHerbivore) 0.014f else 0.02f)).coerceAtMost(1f)
         stateTimer -= dt
 
-        // --- Threat evaluation ------------------------------------------
-        val nearestThreat = nearest(threatsXZ, x, z)
-        val threatDist = nearestThreat?.let { dist(x, z, it.first, it.second) } ?: Float.MAX_VALUE
+        // --- Farm lifecycle: aging, gestation, old age ------------------
+        if (kind.isFarm) {
+            age += dt
+            if (breedCooldown > 0f) breedCooldown = (breedCooldown - dt).coerceAtLeast(0f)
+            if (gestation > 0f) {
+                // Expecting mothers eat a little more.
+                hunger = (hunger + dt * 0.010f).coerceAtMost(1f)
+                gestation -= dt
+                if (gestation <= 0f) {
+                    gestation = 0f
+                    birthRequest = true
+                    state = AnimalState.REST
+                    stateTimer = 3f + rng.nextFloat() * 2f
+                }
+            }
+            if (age >= kind.lifespanSeconds) {
+                health = 0f
+                return
+            }
+        }
+
+        // --- Threat evaluation (grid nearest, allocation-free) ----------
+        val threatHandle = threatGrid.nearest(x, z, 150f)
+        val hasThreat = threatHandle >= 0
+        val threatDist = if (hasThreat) sqrt(threatGrid.bestDist2) else Float.MAX_VALUE
 
         if (isHerbivore && threatDist < 66f) {
             if (state != AnimalState.FLEE) {
@@ -69,9 +122,9 @@ class AnimalAI(
                 if (threatDist > 102f && stateTimer <= 0f) {
                     state = if (isHerbivore) AnimalState.GRAZE else AnimalState.WANDER
                     stateTimer = 2f + rng.nextFloat() * 3f
-                } else if (nearestThreat != null) {
-                    val dx = x - nearestThreat.first
-                    val dz = z - nearestThreat.second
+                } else if (hasThreat) {
+                    val dx = x - threatGrid.bestX
+                    val dz = z - threatGrid.bestZ
                     val len = sqrt(dx * dx + dz * dz).coerceAtLeast(0.01f)
                     targetX = x + (dx / len) * 48f
                     targetZ = z + (dz / len) * 48f
@@ -86,20 +139,28 @@ class AnimalAI(
                     // Slow graze in place / tiny steps
                     hunger = (hunger - dt * 0.03f).coerceAtLeast(0f)
                     if (!moving && rng.nextFloat() < 0.02f) {
-                        targetX = x + (rng.nextFloat() - 0.5f) * 14.4f
-                        targetZ = z + (rng.nextFloat() - 0.5f) * 14.4f
+                        if (kind.isFarm) {
+                            val hx = (homeX - x).coerceIn(-kFarmStep, kFarmStep)
+                            val hz = (homeZ - z).coerceIn(-kFarmStep, kFarmStep)
+                            targetX = x + hx * 0.35f + (rng.nextFloat() - 0.5f) * 14.4f
+                            targetZ = z + hz * 0.35f + (rng.nextFloat() - 0.5f) * 14.4f
+                        } else {
+                            targetX = x + (rng.nextFloat() - 0.5f) * 14.4f
+                            targetZ = z + (rng.nextFloat() - 0.5f) * 14.4f
+                        }
                     }
                 }
             }
             AnimalState.WANDER -> {
                 if (reached(targetX, targetZ) || stateTimer <= 0f) {
                     if (isHerbivore) {
-                        // Loosely follow herd centroid
-                        if (herdMates.size > 1) {
-                            val hx = herdMates.map { it.x }.average().toFloat()
-                            val hz = herdMates.map { it.z }.average().toFloat()
-                            targetX = hx + (rng.nextFloat() - 0.5f) * 36f
-                            targetZ = hz + (rng.nextFloat() - 0.5f) * 36f
+                        // Loosely follow the precomputed herd centroid; farm
+                        // animals stay near their farmstead home instead.
+                        if (kind.isFarm) {
+                            pickWander(homeX, homeZ, kind.farmRange)
+                        } else if (herdCount > 1) {
+                            targetX = herdCenterX + (rng.nextFloat() - 0.5f) * 36f
+                            targetZ = herdCenterZ + (rng.nextFloat() - 0.5f) * 36f
                         } else {
                             pickWander(centerX, centerZ, worldBounds * 0.8f)
                         }
@@ -113,11 +174,11 @@ class AnimalAI(
                     stateTimer = 2.5f + rng.nextFloat() * 4f
                 }
 
-                // Predators hunt when hungry
+                // Predators hunt when hungry (grid query within 84 units)
                 if (!isHerbivore && hunger > 0.45f) {
-                    val target = prey.filter { it.isAlive && dist(x, z, it.x, it.z) < 84f }
-                        .minByOrNull { dist(x, z, it.x, it.z) }
-                    if (target != null) {
+                    val pi = preyGrid.nearest(x, z, 84f)
+                    if (pi >= 0 && pi < animals.size) {
+                        val target = animals[pi]
                         state = AnimalState.HUNT
                         stateTimer = 4f
                         targetX = target.x
@@ -131,16 +192,16 @@ class AnimalAI(
                 }
             }
             AnimalState.HUNT -> {
-                val target = prey.filter { it.isAlive }
-                    .minByOrNull { dist(x, z, it.x, it.z) }
-                if (target == null || stateTimer <= 0f || hunger < 0.15f) {
+                val pi = preyGrid.nearest(x, z, Float.MAX_VALUE)
+                val target = if (pi >= 0 && pi < animals.size) animals[pi] else null
+                if (target == null || !target.isAlive || stateTimer <= 0f || hunger < 0.15f) {
                     state = AnimalState.WANDER
                     stateTimer = 2f + rng.nextFloat() * 3f
                 } else {
                     targetX = target.x
                     targetZ = target.z
                     if (dist(x, z, target.x, target.z) < 12.0f) {
-                        onAttack(target)
+                        target.health = (target.health - 0.45f).coerceAtLeast(0f)
                         hunger = (hunger - 0.55f).coerceAtLeast(0f)
                         state = AnimalState.REST
                         stateTimer = 2.5f + rng.nextFloat() * 2f
@@ -157,10 +218,11 @@ class AnimalAI(
         }
 
         // --- Movement ----------------------------------------------------
-        val speed = when (state) {
+        val baseSpeed = when (state) {
             AnimalState.FLEE -> when (kind) {
                 AnimalKind.RABBIT -> 55.2f
                 AnimalKind.CAMEL -> 36.0f
+                AnimalKind.CHICKEN -> 30.0f
                 else -> if (isHerbivore) 45.6f else 38.4f
             }
             AnimalState.HUNT -> 37.2f
@@ -169,9 +231,13 @@ class AnimalAI(
             AnimalState.WANDER -> when (kind) {
                 AnimalKind.RABBIT -> 20.4f
                 AnimalKind.CAMEL -> 12.6f
+                AnimalKind.CHICKEN -> 12.0f
+                AnimalKind.COW -> 13.8f
                 else -> if (isHerbivore) 16.2f else 20.4f
             }
         }
+        // Juveniles move slower until they grow to adult size.
+        val speed = if (kind.isFarm) baseSpeed * (0.55f + 0.45f * growth) else baseSpeed
 
         val dx = targetX - x
         val dz = targetZ - z
@@ -195,6 +261,17 @@ class AnimalAI(
         if (r > worldBounds) {
             x = centerX + ox / r * worldBounds
             z = centerZ + oz / r * worldBounds
+        }
+        // Farm animals stay inside a soft home range.
+        if (kind.isFarm) {
+            val hdx = x - homeX
+            val hdz = z - homeZ
+            val hr = sqrt(hdx * hdx + hdz * hdz)
+            val lim = kind.farmRange * 1.25f
+            if (hr > lim) {
+                x = homeX + hdx / hr * lim
+                z = homeZ + hdz / hr * lim
+            }
         }
     }
 
@@ -230,10 +307,18 @@ class AnimalAI(
         out.writeFloat(stateTimer)
         out.writeFloat(packX); out.writeFloat(packZ)
         out.writeLong(rng.exportState())
+        // v3 lifecycle fields
+        out.writeFloat(age)
+        out.writeFloat(gestation)
+        out.writeFloat(breedCooldown)
+        out.writeFloat(homeX)
+        out.writeFloat(homeZ)
     }
 
     companion object {
-        fun readState(inp: java.io.DataInputStream, seed: Long): AnimalAI {
+        private const val kFarmStep = 14.4f
+
+        fun readState(inp: java.io.DataInputStream, seed: Long, version: Int = 3): AnimalAI {
             val id = inp.readInt()
             val kindOrd = inp.readInt()
             val x = inp.readFloat(); val y = inp.readFloat(); val z = inp.readFloat()
@@ -257,6 +342,13 @@ class AnimalAI(
             a.targetX = targetX; a.targetZ = targetZ
             a.stateTimer = stateTimer
             a.packX = packX; a.packZ = packZ
+            if (version >= 3) {
+                a.age = inp.readFloat()
+                a.gestation = inp.readFloat()
+                a.breedCooldown = inp.readFloat()
+                a.homeX = inp.readFloat()
+                a.homeZ = inp.readFloat()
+            }
             return a
         }
 
@@ -266,21 +358,5 @@ class AnimalAI(
             return sqrt(dx * dx + dz * dz)
         }
 
-        private fun nearest(
-            points: List<Pair<Float, Float>>,
-            x: Float,
-            z: Float
-        ): Pair<Float, Float>? {
-            var best: Pair<Float, Float>? = null
-            var bestD = Float.MAX_VALUE
-            for (p in points) {
-                val d = dist(x, z, p.first, p.second)
-                if (d < bestD) {
-                    bestD = d
-                    best = p
-                }
-            }
-            return best
-        }
     }
 }
