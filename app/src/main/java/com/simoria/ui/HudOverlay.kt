@@ -1,10 +1,7 @@
 package com.simoria.ui
 
-import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
@@ -12,58 +9,231 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.Path
-import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.simoria.simulation.CreateElement
 
-private val Cyan = Color(0xFF4FA8B8)
-private val Sage = Color(0xFF8FB369)
-private val Amber = Color(0xFFE0A060)
-private val SandTint = Color(0xFFE8C98A)
-private val DirtTint = Color(0xFFB07A4A)
-private val WaterTint = Color(0xFF5CA8E8)
-private val SoftWhite = Color(0xFFF0F4F8)
-private val Obsidian = Color(0x88_0B0D10)
+// --- Retro 16-bit palette ------------------------------------------------
+private val RetroBlack = Color(0xFF05060A)
+private val RetroPanel = Color(0xFF1D2438)
+private val RetroPanelDark = Color(0xFF121728)
+private val RetroHi = Color(0xFF7E8EC4)
+private val RetroShadow = Color(0xFF0B0E1A)
+private val Cream = Color(0xFFF7E8C8)
+private val Gold = Color(0xFFF6BE44)
+private val Cyan = Color(0xFF55C8E0)
+private val Sage = Color(0xFF8CD867)
+private val Amber = Color(0xFFFFB24C)
+private val SandTint = Color(0xFFF2D48A)
+
+private val SandPalette = mapOf('A' to Color(0xFFF2D48A), 'B' to Color(0xFFC99A4E))
+private val DirtPalette = mapOf('A' to Color(0xFFB97A45), 'B' to Color(0xFF7A4A29))
+private val WaterPalette = mapOf('A' to Color(0xFF6BC4F5), 'B' to Color(0xFF2F7FBF))
+private val SaplingPalette = mapOf(
+    'A' to Color(0xFF7ED957), 'B' to Color(0xFF3F8F3A), 'T' to Color(0xFF8C5A32)
+)
+private val AnimalPalette = mapOf(
+    'A' to Color(0xFFEDE3C8), 'B' to Color(0xFFB8A47E), 'T' to Color(0xFF7A6A50)
+)
+private val HumanPalette = mapOf(
+    'A' to Color(0xFFF2C79A), 'B' to Color(0xFFE8A052), 'C' to Color(0xFFC97F3E)
+)
+private val SunPalette = mapOf('A' to Gold)
+private val MoonPalette = mapOf('A' to Color(0xFFBFD8FF))
+private val StarPalette = mapOf('A' to Gold, 'B' to Cream)
+private val CrownPalette = mapOf('A' to Gold, 'B' to Color(0xFFC98A22))
+private val BoltPalette = mapOf('A' to Sage, 'B' to Cream)
+
+// --- 8×8 pixel-art sprites ----------------------------------------------
+private val SPR_SAND = listOf(
+    "........",
+    "...AA...",
+    "..AAAA..",
+    ".AABAAA.",
+    ".AAAAAA.",
+    "AAAAAAAA",
+    ".BBBBBB.",
+    "........"
+)
+private val SPR_DIRT = listOf(
+    "........",
+    ".AAAAAA.",
+    ".ABAABA.",
+    ".AAAAAA.",
+    ".ABAAAB.",
+    ".AAAAAA.",
+    ".BBBBBB.",
+    "........"
+)
+private val SPR_WATER = listOf(
+    "...AA...",
+    "...AA...",
+    "..ABAA..",
+    ".AABAAA.",
+    ".AAAAAA.",
+    ".ABAAAA.",
+    "..AAAA..",
+    "...BB..."
+)
+private val SPR_SAPLING = listOf(
+    "...AA...",
+    "..AAAA..",
+    ".AAAAAA.",
+    "..BAAB..",
+    "...TT...",
+    "...TT...",
+    "..TTTT..",
+    "........"
+)
+private val SPR_ANIMAL = listOf(
+    "........",
+    ".AAAAAA.",
+    "AAAAAAAA",
+    "AAAABBBB",
+    ".AAAAAA.",
+    "..T..T..",
+    "..T..T..",
+    "........"
+)
+private val SPR_HUMAN = listOf(
+    "...AA...",
+    "...AA...",
+    "..BBBB..",
+    ".BBBBBB.",
+    "..BBBB..",
+    "..BBBB..",
+    "..CC.CC.",
+    "..CC.CC."
+)
+private val SPR_PLAY = listOf(
+    "........",
+    "..AA....",
+    "..AAA...",
+    "..AAAA..",
+    "..AAAAA.",
+    "..AAAA..",
+    "..AAA...",
+    "..AA...."
+)
+private val SPR_PAUSE = listOf(
+    "........",
+    ".AA..AA.",
+    ".AA..AA.",
+    ".AA..AA.",
+    ".AA..AA.",
+    ".AA..AA.",
+    ".AA..AA.",
+    "........"
+)
+private val SPR_FAST = listOf(
+    "........",
+    ".A...A..",
+    ".AA..AA.",
+    ".AAA.AAA",
+    ".AAA.AAA",
+    ".AA..AA.",
+    ".A...A..",
+    "........"
+)
+private val SPR_STAR = listOf(
+    "...AA...",
+    "...AA...",
+    "..ABBA..",
+    "AABBBBAA",
+    "AABBBBAA",
+    "..ABBA..",
+    "...AA...",
+    "...AA..."
+)
+private val SPR_CROSSHAIR = listOf(
+    "...AA...",
+    "...AA...",
+    ".AAAAAA.",
+    ".A....A.",
+    ".A....A.",
+    ".AAAAAA.",
+    "...AA...",
+    "...AA..."
+)
+private val SPR_SUN = listOf(
+    "...AA...",
+    ".A.AA.A.",
+    "..AAAA..",
+    "AAAAAAAA",
+    "AAAAAAAA",
+    "..AAAA..",
+    ".A.AA.A.",
+    "...AA..."
+)
+private val SPR_MOON = listOf(
+    "..AAAA..",
+    ".AAA....",
+    "AAA.....",
+    "AAA.....",
+    "AAA.....",
+    "AAA.....",
+    ".AAA....",
+    "..AAAA.."
+)
+private val SPR_CROWN = listOf(
+    "........",
+    "A..AA..A",
+    "AA.AA.AA",
+    "AAAAAAAA",
+    "ABBBBBBA",
+    "ABBBBBBA",
+    ".BBBBBB.",
+    "........"
+)
+private val SPR_BOLT = listOf(
+    "....AA..",
+    "...AA...",
+    "..AA....",
+    ".AAAAA..",
+    "...AA...",
+    "..AA....",
+    ".AA.....",
+    "........"
+)
+
+private enum class HudIcon { CREATE, PLAY, PAUSE, FAST, NEW, RESET }
 
 /**
- * Minimal HUD:
- *  - top: day meter + population counts
- *  - bottom-start: sand-icon CREATE toggle
- *  - bottom-center (create mode): element tray (sand, dirt, water, sapling,
- *    animals, humans)
- *  - bottom-end: speed / new world / reset
- *
- * All controls stay small and corner/edge anchored so they never cover the
- * diorama or drifting clouds.
+ * Retro 16-bit HUD:
+ *  - top bar: TIME · XP · LEVEL · TICK speed with a pixel XP meter
+ *  - bottom dock: square pixel-art control tiles (CREATE, speed, NEW,
+ *    VIEW/RESET) in a chunky beveled panel
+ *  - create mode: a pixel panel above the dock with a horizontally
+ *    scrollable element tray and a segmented brush bar
  */
 @Composable
 fun HudOverlay(
@@ -71,6 +241,9 @@ fun HudOverlay(
     freeMode: Boolean,
     simSpeedLabel: String,
     dayPhase: Float,
+    xp: Int,
+    level: Int,
+    tickSpeedLabel: String,
     villagerCount: Int,
     animalCount: Int,
     treesAlive: Int,
@@ -88,177 +261,311 @@ fun HudOverlay(
 ) {
     Box(modifier = modifier.fillMaxSize()) {
 
-        // --- Top: quiet day meter + counts --------------------------------
-        Column(
+        // --- Top stats bar ------------------------------------------------
+        TopStatsBar(
             modifier = Modifier
                 .align(Alignment.TopCenter)
-                .padding(top = 14.dp),
-            horizontalAlignment = Alignment.CenterHorizontally
-        ) {
-            DayMeter(
-                phase = dayPhase,
-                modifier = Modifier
-                    .width(64.dp)
-                    .height(2.dp)
-            )
-            Spacer(Modifier.height(5.dp))
-            Text(
-                text = if (isPlaced || freeMode) "V$villagerCount  ·  A$animalCount  ·  T$treesAlive" else "SURFACE",
-                color = SoftWhite.copy(alpha = 0.50f),
-                fontSize = 8.sp,
-                letterSpacing = 2.0.sp,
-                fontWeight = FontWeight.Light
-            )
-        }
+                .fillMaxWidth()
+                .padding(horizontal = 6.dp, vertical = 6.dp),
+            isPlaced = isPlaced,
+            freeMode = freeMode,
+            dayPhase = dayPhase,
+            xp = xp,
+            level = level,
+            tickSpeedLabel = tickSpeedLabel,
+            villagerCount = villagerCount,
+            animalCount = animalCount,
+            treesAlive = treesAlive
+        )
 
-        // --- Hint (create / pre-placement / free mode) ---------------------
-        if (createMode) {
-            Text(
-                text = if (selectedElement.isParticle) {
-                    "Tap or drag to pour ${selectedElement.label.lowercase()} from above"
-                } else {
-                    "Tap the terrain to place ${selectedElement.label.lowercase()}"
-                },
-                color = SoftWhite.copy(alpha = 0.42f),
-                fontSize = 8.sp,
-                letterSpacing = 1.0.sp,
-                textAlign = TextAlign.Center,
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .padding(bottom = 156.dp)
-                    .fillMaxWidth(0.80f)
-            )
-        } else if (freeMode) {
-            Text(
-                text = "Swipe to orbit · Pinch to zoom · Tap the island",
-                color = SoftWhite.copy(alpha = 0.28f),
-                fontSize = 8.sp,
-                letterSpacing = 1.0.sp,
-                textAlign = TextAlign.Center,
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .padding(bottom = 18.dp)
-                    .fillMaxWidth(0.78f)
-            )
-        } else if (!isPlaced) {
-            Text(
-                text = statusHint,
-                color = SoftWhite.copy(alpha = 0.42f),
-                fontSize = 10.sp,
-                letterSpacing = 1.1.sp,
-                textAlign = TextAlign.Center,
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .padding(bottom = 104.dp)
-                    .fillMaxWidth(0.78f)
-            )
-        } else {
-            Text(
-                text = "Pinch to scale · Twist to rotate · Tap to nudge",
-                color = SoftWhite.copy(alpha = 0.26f),
-                fontSize = 8.sp,
-                letterSpacing = 1.0.sp,
-                textAlign = TextAlign.Center,
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .padding(bottom = 18.dp)
-                    .fillMaxWidth(0.78f)
-            )
-        }
-
-        // --- Create mode toggle: sand icon button at bottom-start ----------
+        // --- Bottom stack: hint → create tray → control dock --------------
         Column(
             modifier = Modifier
-                .align(Alignment.BottomStart)
-                .padding(12.dp),
+                .align(Alignment.BottomCenter)
+                .fillMaxWidth()
+                .padding(horizontal = 8.dp, vertical = 8.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(3.dp)
+            verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            val interaction = remember { MutableInteractionSource() }
-            val activeTint = if (createMode) SandTint else SoftWhite
             Box(
                 modifier = Modifier
-                    .size(44.dp)
-                    .clip(CircleShape)
-                    .background(if (createMode) Color(0xB0_1A1510) else Obsidian)
-                    .border(
-                        if (createMode) 1.dp else 0.5.dp,
-                        activeTint.copy(alpha = if (createMode) 0.85f else 0.30f),
-                        CircleShape
+                    .fillMaxWidth(0.9f)
+                    .pixelPanel(
+                        bg = Color(0xF00E1220),
+                        hi = RetroHi,
+                        shadow = RetroShadow,
+                        borderWidth = 2.dp
                     )
-                    .clickable(
-                        interactionSource = interaction,
-                        indication = null,
-                        onClick = onCreateToggle
-                    ),
-                contentAlignment = Alignment.Center
+                    .padding(horizontal = 10.dp, vertical = 4.dp)
             ) {
-                SandDuneIcon(Modifier.size(24.dp))
+                PixelText(
+                    text = when {
+                        createMode -> if (selectedElement.isParticle) {
+                            "TAP OR DRAG TO POUR ${selectedElement.label} FROM ABOVE"
+                        } else {
+                            "TAP THE TERRAIN TO PLACE ${selectedElement.label}"
+                        }
+                        freeMode -> "DRAG: ORBIT  ·  2-FINGER: PAN  ·  PINCH: ZOOM"
+                        !isPlaced -> statusHint.uppercase()
+                        else -> "PINCH: SCALE  ·  TWIST: ROTATE  ·  TAP: NUDGE"
+                    },
+                    color = Cream.copy(alpha = 0.86f),
+                    fontSize = 7.5.sp,
+                    letterSpacing = 0.6.sp,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.fillMaxWidth()
+                )
             }
-            Text(
-                text = if (createMode) "DONE" else "CREATE",
-                color = activeTint.copy(alpha = if (createMode) 0.80f else 0.36f),
-                fontSize = 6.5.sp,
+
+            if (createMode) {
+                CreateTrayPanel(
+                    selectedElement = selectedElement,
+                    brushSize = brushSize,
+                    onBrushSizeChange = onBrushSizeChange,
+                    onSelectElement = onSelectElement
+                )
+            }
+
+            BottomControlBar(
+                freeMode = freeMode,
+                createMode = createMode,
+                simSpeedLabel = simSpeedLabel,
+                onCreateToggle = onCreateToggle,
+                onCycleSpeed = onCycleSpeed,
+                onRegenerate = onRegenerate,
+                onResetAnchor = onResetAnchor
+            )
+        }
+    }
+}
+
+@Composable
+private fun TopStatsBar(
+    modifier: Modifier,
+    isPlaced: Boolean,
+    freeMode: Boolean,
+    dayPhase: Float,
+    xp: Int,
+    level: Int,
+    tickSpeedLabel: String,
+    villagerCount: Int,
+    animalCount: Int,
+    treesAlive: Int
+) {
+    val safePhase = ((dayPhase % 1f) + 1f) % 1f
+    val totalMinutes = (safePhase * 1440f).toInt()
+    val hh = (totalMinutes / 60) % 24
+    val mm = totalMinutes % 60
+    val clock = "${hh.toString().padStart(2, '0')}:${mm.toString().padStart(2, '0')}"
+    val isDay = safePhase in 0.22f..0.78f
+
+    val prevThreshold = 100 * level * (level - 1) / 2
+    val nextThreshold = 100 * level * (level + 1) / 2
+    val xpProgress = ((xp - prevThreshold).toFloat() /
+        (nextThreshold - prevThreshold).coerceAtLeast(1)).coerceIn(0f, 1f)
+
+    Column(modifier = modifier, horizontalAlignment = Alignment.CenterHorizontally) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .pixelPanel(bg = RetroPanel, hi = RetroHi, shadow = RetroShadow, borderWidth = 3.dp)
+                .padding(horizontal = 6.dp, vertical = 6.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                StatCell(
+                    modifier = Modifier.weight(1f),
+                    sprite = if (isDay) SPR_SUN else SPR_MOON,
+                    palette = if (isDay) SunPalette else MoonPalette,
+                    label = "TIME",
+                    value = clock,
+                    accent = if (isDay) Gold else Color(0xFFBFD8FF)
+                )
+                CellDivider()
+                StatCell(
+                    modifier = Modifier.weight(1f),
+                    sprite = SPR_STAR,
+                    palette = StarPalette,
+                    label = "XP",
+                    value = xp.toString(),
+                    accent = Cyan
+                )
+                CellDivider()
+                StatCell(
+                    modifier = Modifier.weight(1f),
+                    sprite = SPR_CROWN,
+                    palette = CrownPalette,
+                    label = "LEVEL",
+                    value = level.toString(),
+                    accent = Gold
+                )
+                CellDivider()
+                StatCell(
+                    modifier = Modifier.weight(1f),
+                    sprite = SPR_BOLT,
+                    palette = BoltPalette,
+                    label = "TICK",
+                    value = tickSpeedLabel,
+                    accent = Sage
+                )
+            }
+            Spacer(Modifier.height(5.dp))
+            PixelProgressBar(
+                fraction = xpProgress,
+                color = Cyan,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(6.dp)
+            )
+        }
+        Spacer(Modifier.height(4.dp))
+        Box(
+            modifier = Modifier
+                .pixelPanel(
+                    bg = RetroPanelDark,
+                    hi = RetroHi.copy(alpha = 0.7f),
+                    shadow = RetroShadow,
+                    borderWidth = 2.dp
+                )
+                .padding(horizontal = 12.dp, vertical = 2.dp)
+        ) {
+            PixelText(
+                text = if (isPlaced || freeMode) {
+                    "V$villagerCount  A$animalCount  T$treesAlive"
+                } else {
+                    "SURFACE"
+                },
+                color = Cream.copy(alpha = 0.82f),
+                fontSize = 7.5.sp,
                 letterSpacing = 1.2.sp
             )
         }
+    }
+}
 
-        // --- Element tray (create mode) ------------------------------------
-        if (createMode) {
-            Row(
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .padding(bottom = 76.dp),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalAlignment = Alignment.Bottom
-            ) {
-                CreateElement.entries.forEach { element ->
-                    ElementButton(
-                        element = element,
-                        selected = element == selectedElement,
-                        onClick = { onSelectElement(element) }
-                    )
-                }
-            }
-        }
-
-        // --- Brush size slider (right edge, create mode only) --------------
-        if (createMode) {
-            VerticalBrushSlider(
-                value = brushSize,
-                min = CreateElement.MIN_BRUSH,
-                max = CreateElement.MAX_BRUSH,
-                onValueChange = onBrushSizeChange,
-                modifier = Modifier
-                    .align(Alignment.CenterEnd)
-                    .padding(end = 8.dp)
+@Composable
+private fun StatCell(
+    modifier: Modifier,
+    sprite: List<String>,
+    palette: Map<Char, Color>,
+    label: String,
+    value: String,
+    accent: Color
+) {
+    Column(modifier = modifier, horizontalAlignment = Alignment.CenterHorizontally) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(3.dp)
+        ) {
+            Canvas(modifier = Modifier.size(13.dp)) { drawSprite(sprite, palette) }
+            PixelText(
+                text = label,
+                color = accent,
+                fontSize = 6.5.sp,
+                letterSpacing = 0.8.sp
             )
         }
+        Spacer(Modifier.height(2.dp))
+        PixelText(
+            text = value,
+            color = Cream,
+            fontSize = 11.sp,
+            letterSpacing = 0.8.sp
+        )
+    }
+}
 
-        // --- Bottom-end controls -------------------------------------------
+@Composable
+private fun CellDivider() {
+    Box(
+        modifier = Modifier
+            .width(2.dp)
+            .height(26.dp)
+            .background(RetroBlack)
+    )
+}
+
+@Composable
+private fun PixelProgressBar(
+    fraction: Float,
+    color: Color,
+    modifier: Modifier = Modifier
+) {
+    val f = fraction.coerceIn(0f, 1f)
+    Canvas(modifier = modifier) {
+        val segments = 24
+        val px = 1.dp.toPx()
+        val gap = 1.5.dp.toPx()
+        val cellW = ((size.width - gap * (segments - 1)) / segments).coerceAtLeast(1f)
+        val filled = kotlin.math.round(f * segments).toInt()
+        val innerH = (size.height - px * 2f).coerceAtLeast(1f)
+        drawRect(RetroBlack, size = size)
+        for (i in 0 until segments) {
+            val x = i * (cellW + gap)
+            val c = if (i < filled) color else Color(0xFF2A3250)
+            drawRect(
+                color = c,
+                topLeft = Offset(x + px, px),
+                size = Size((cellW - px * 2f).coerceAtLeast(1f), innerH)
+            )
+        }
+    }
+}
+
+@Composable
+private fun BottomControlBar(
+    freeMode: Boolean,
+    createMode: Boolean,
+    simSpeedLabel: String,
+    onCreateToggle: () -> Unit,
+    onCycleSpeed: () -> Unit,
+    onRegenerate: () -> Unit,
+    onResetAnchor: () -> Unit
+) {
+    val speedIcon = when (simSpeedLabel) {
+        "PAUSE" -> HudIcon.PAUSE
+        "2×" -> HudIcon.FAST
+        else -> HudIcon.PLAY
+    }
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .pixelPanel(bg = RetroPanel, hi = RetroHi, shadow = RetroShadow, borderWidth = 3.dp)
+            .padding(horizontal = 8.dp, vertical = 8.dp)
+    ) {
         Row(
-            modifier = Modifier
-                .align(Alignment.BottomEnd)
-                .padding(12.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceEvenly,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            MinimalButton(
-                glyph = "×2",
+            SquareTileButton(
+                icon = HudIcon.CREATE,
+                label = if (createMode) "DONE" else "CREATE",
+                tint = SandTint,
+                active = createMode,
+                onClick = onCreateToggle
+            )
+            SquareTileButton(
+                icon = speedIcon,
                 label = simSpeedLabel,
                 tint = Amber,
+                active = simSpeedLabel != "1×",
                 onClick = onCycleSpeed
             )
-            MinimalButton(
-                glyph = "◈",
+            SquareTileButton(
+                icon = HudIcon.NEW,
                 label = "NEW",
                 tint = Sage,
+                active = false,
                 onClick = onRegenerate
             )
-            MinimalButton(
-                glyph = "⟲",
+            SquareTileButton(
+                icon = HudIcon.RESET,
                 label = if (freeMode) "VIEW" else "RESET",
                 tint = Cyan,
+                active = false,
                 onClick = onResetAnchor
             )
         }
@@ -266,99 +573,116 @@ fun HudOverlay(
 }
 
 @Composable
-private fun VerticalBrushSlider(
-    value: Int,
-    min: Int,
-    max: Int,
-    onValueChange: (Int) -> Unit,
-    modifier: Modifier = Modifier
+private fun CreateTrayPanel(
+    selectedElement: CreateElement,
+    brushSize: Int,
+    onBrushSizeChange: (Int) -> Unit,
+    onSelectElement: (CreateElement) -> Unit
 ) {
-    val range = (max - min).coerceAtLeast(1)
-    val fraction = ((value - min).toFloat() / range).coerceIn(0f, 1f)
-    Column(
-        modifier = modifier
-            .width(38.dp)
-            .height(196.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.SpaceBetween
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .pixelPanel(bg = RetroPanelDark, hi = RetroHi, shadow = RetroShadow, borderWidth = 3.dp)
+            .padding(vertical = 8.dp)
     ) {
-        Text(
-            text = "BRUSH",
-            color = SoftWhite.copy(alpha = 0.34f),
-            fontSize = 5.5.sp,
-            letterSpacing = 1.0.sp
-        )
-        Box(
-            modifier = Modifier
-                .weight(1f)
-                .fillMaxWidth()
-                .padding(vertical = 4.dp)
-                .pointerInput(min, max) {
-                    val trackHeight = size.height.toFloat().coerceAtLeast(1f)
-                    fun update(y: Float) {
-                        val f = (1f - y / trackHeight).coerceIn(0f, 1f)
-                        val v = min + kotlin.math.round(f * (max - min)).toInt()
-                        onValueChange(v.coerceIn(min, max))
-                    }
-                    awaitEachGesture {
-                        val down = awaitFirstDown(requireUnconsumed = false)
-                        update(down.position.y)
-                        down.consume()
-                        while (true) {
-                            val event = awaitPointerEvent()
-                            val change = event.changes
-                                .firstOrNull { it.id == down.id } ?: break
-                            if (!change.pressed) break
-                            update(change.position.y)
-                            change.consume()
-                        }
-                    }
-                },
-            contentAlignment = Alignment.Center
-        ) {
-            Canvas(modifier = Modifier.fillMaxSize()) {
-                val cx = size.width / 2f
-                val inset = 10.dp.toPx()
-                val top = inset
-                val bottom = size.height - inset
-                val trackW = 2.dp.toPx()
-                val thumbY = bottom - fraction * (bottom - top)
-                drawRoundRect(
-                    color = SoftWhite.copy(alpha = 0.16f),
-                    topLeft = Offset(cx - trackW / 2f, top),
-                    size = Size(trackW, (bottom - top).coerceAtLeast(1f)),
-                    cornerRadius = CornerRadius(trackW / 2f)
+        Column(modifier = Modifier.fillMaxWidth()) {
+            LazyRow(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(66.dp),
+                contentPadding = PaddingValues(horizontal = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                items(CreateElement.entries) { element ->
+                    ElementSquareButton(
+                        element = element,
+                        selected = element == selectedElement,
+                        onClick = { onSelectElement(element) }
+                    )
+                }
+            }
+            Spacer(Modifier.height(6.dp))
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 10.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                PixelText(
+                    text = "BRUSH",
+                    color = Cream.copy(alpha = 0.75f),
+                    fontSize = 7.sp,
+                    letterSpacing = 1.2.sp
                 )
-                drawRoundRect(
-                    color = SandTint.copy(alpha = 0.85f),
-                    topLeft = Offset(cx - trackW / 2f, thumbY),
-                    size = Size(trackW, (bottom - thumbY).coerceAtLeast(1f)),
-                    cornerRadius = CornerRadius(trackW / 2f)
+                Spacer(Modifier.width(8.dp))
+                PixelBrushSlider(
+                    value = brushSize,
+                    min = CreateElement.MIN_BRUSH,
+                    max = CreateElement.MAX_BRUSH,
+                    onValueChange = onBrushSizeChange,
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(22.dp)
                 )
-                val thumbR = 3.2.dp.toPx() + fraction * 3.6.dp.toPx()
-                drawCircle(
-                    color = SandTint,
-                    radius = thumbR,
-                    center = Offset(cx, thumbY)
-                )
-                drawCircle(
-                    color = Color(0x880B0D10),
-                    radius = thumbR * 0.42f,
-                    center = Offset(cx, thumbY)
+                Spacer(Modifier.width(8.dp))
+                PixelText(
+                    text = brushSize.toString(),
+                    color = Gold,
+                    fontSize = 10.sp,
+                    letterSpacing = 0.5.sp,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.width(20.dp)
                 )
             }
         }
-        Text(
-            text = value.toString(),
-            color = SandTint.copy(alpha = 0.80f),
+    }
+}
+
+@Composable
+private fun SquareTileButton(
+    icon: HudIcon,
+    label: String,
+    tint: Color,
+    active: Boolean,
+    onClick: () -> Unit
+) {
+    val interaction = remember { MutableInteractionSource() }
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(3.dp)
+    ) {
+        Box(
+            modifier = Modifier
+                .size(54.dp)
+                .pixelPanel(
+                    bg = if (active) tint.scale(0.30f) else RetroPanel,
+                    hi = if (active) Gold else RetroHi,
+                    shadow = RetroShadow,
+                    borderWidth = 2.dp
+                )
+                .clickable(
+                    interactionSource = interaction,
+                    indication = null,
+                    onClick = onClick
+                ),
+            contentAlignment = Alignment.Center
+        ) {
+            Canvas(modifier = Modifier.size(28.dp)) {
+                drawHudIcon(icon, tint)
+            }
+        }
+        PixelText(
+            text = label,
+            color = if (active) Gold else Cream.copy(alpha = 0.82f),
             fontSize = 7.sp,
-            fontWeight = FontWeight.Medium
+            letterSpacing = 0.9.sp
         )
     }
 }
 
 @Composable
-private fun ElementButton(
+private fun ElementSquareButton(
     element: CreateElement,
     selected: Boolean,
     onClick: () -> Unit
@@ -367,17 +691,16 @@ private fun ElementButton(
     val tint = elementTint(element)
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(3.dp)
+        verticalArrangement = Arrangement.spacedBy(2.dp)
     ) {
         Box(
             modifier = Modifier
-                .size(40.dp)
-                .clip(CircleShape)
-                .background(if (selected) tint.copy(alpha = 0.26f) else Obsidian)
-                .border(
-                    if (selected) 1.2.dp else 0.5.dp,
-                    if (selected) tint.copy(alpha = 0.95f) else SoftWhite.copy(alpha = 0.18f),
-                    CircleShape
+                .size(48.dp)
+                .pixelPanel(
+                    bg = if (selected) tint.scale(0.30f) else RetroPanel,
+                    hi = if (selected) Gold else RetroHi,
+                    shadow = RetroShadow,
+                    borderWidth = 2.dp
                 )
                 .clickable(
                     interactionSource = interaction,
@@ -386,216 +709,202 @@ private fun ElementButton(
                 ),
             contentAlignment = Alignment.Center
         ) {
-            ElementIcon(element, Modifier.size(22.dp))
+            Canvas(modifier = Modifier.size(26.dp)) {
+                drawElementSprite(element, this)
+            }
         }
-        Text(
+        PixelText(
             text = element.label,
-            color = if (selected) tint.copy(alpha = 0.95f) else SoftWhite.copy(alpha = 0.38f),
+            color = if (selected) Gold else Cream.copy(alpha = 0.78f),
             fontSize = 5.5.sp,
-            letterSpacing = 0.7.sp
+            letterSpacing = 0.5.sp
         )
+    }
+}
+
+@Composable
+private fun PixelBrushSlider(
+    value: Int,
+    min: Int,
+    max: Int,
+    onValueChange: (Int) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Box(
+        modifier = modifier.pointerInput(min, max) {
+            val trackWidth = size.width.toFloat().coerceAtLeast(1f)
+            fun update(x: Float) {
+                val f = (x / trackWidth).coerceIn(0f, 1f)
+                val v = min + kotlin.math.round(f * (max - min)).toInt()
+                onValueChange(v.coerceIn(min, max))
+            }
+            awaitEachGesture {
+                val down = awaitFirstDown(requireUnconsumed = false)
+                update(down.position.x)
+                down.consume()
+                while (true) {
+                    val event = awaitPointerEvent()
+                    val change = event.changes
+                        .firstOrNull { it.id == down.id } ?: break
+                    if (!change.pressed) break
+                    update(change.position.x)
+                    change.consume()
+                }
+            }
+        },
+        contentAlignment = Alignment.Center
+    ) {
+        Canvas(modifier = Modifier.fillMaxSize()) {
+            val cells = max - min + 1
+            val gap = 2.dp.toPx()
+            val cellW = ((size.width - gap * (cells - 1)) / cells).coerceAtLeast(1f)
+            val padY = 4.dp.toPx()
+            val cellH = (size.height - padY * 2f).coerceAtLeast(1f)
+            val lit = value - min + 1
+            for (i in 0 until cells) {
+                val x = i * (cellW + gap)
+                drawRect(
+                    color = RetroBlack,
+                    topLeft = Offset(x, padY),
+                    size = Size(cellW, cellH)
+                )
+                val fill = if (i < lit) SandTint else RetroPanel
+                drawRect(
+                    color = fill,
+                    topLeft = Offset(x + 1.5.dp.toPx(), padY + 1.5.dp.toPx()),
+                    size = Size(
+                        (cellW - 3.dp.toPx()).coerceAtLeast(1f),
+                        (cellH - 3.dp.toPx()).coerceAtLeast(1f)
+                    )
+                )
+                if (i < lit) {
+                    drawRect(
+                        color = Cream.copy(alpha = 0.55f),
+                        topLeft = Offset(x + 1.5.dp.toPx(), padY + 1.5.dp.toPx()),
+                        size = Size((cellW - 3.dp.toPx()).coerceAtLeast(1f), 1.5.dp.toPx())
+                    )
+                }
+            }
+        }
+    }
+}
+
+// --- Pixel text + panel helpers -----------------------------------------
+
+@Composable
+private fun PixelText(
+    text: String,
+    color: Color,
+    modifier: Modifier = Modifier,
+    fontSize: TextUnit = 8.sp,
+    letterSpacing: TextUnit = 1.sp,
+    fontWeight: FontWeight = FontWeight.Bold,
+    textAlign: TextAlign = TextAlign.Start
+) {
+    Text(
+        text = text,
+        modifier = modifier,
+        color = color,
+        fontSize = fontSize,
+        letterSpacing = letterSpacing,
+        fontWeight = fontWeight,
+        textAlign = textAlign,
+        maxLines = 2,
+        style = TextStyle(
+            fontFamily = FontFamily.Monospace,
+            shadow = Shadow(
+                color = Color(0xFF04050A),
+                offset = Offset(1.5f, 1.5f),
+                blurRadius = 0f
+            )
+        )
+    )
+}
+
+/** Hard-edged beveled panel — square corners, black border, pixel highlight. */
+private fun Modifier.pixelPanel(
+    bg: Color = RetroPanel,
+    hi: Color = RetroHi,
+    shadow: Color = RetroShadow,
+    border: Color = RetroBlack,
+    borderWidth: Dp = 2.dp
+): Modifier = this.drawBehind {
+    val b = borderWidth.toPx()
+    val e = 1.5.dp.toPx()
+    drawRect(color = border, topLeft = Offset.Zero, size = size)
+    if (size.width <= b * 2f || size.height <= b * 2f) return@drawBehind
+    drawRect(
+        color = bg,
+        topLeft = Offset(b, b),
+        size = Size(size.width - b * 2f, size.height - b * 2f)
+    )
+    drawRect(hi, topLeft = Offset(b, b), size = Size(size.width - b * 2f, e))
+    drawRect(hi, topLeft = Offset(b, b), size = Size(e, size.height - b * 2f))
+    drawRect(
+        shadow,
+        topLeft = Offset(b, size.height - b - e),
+        size = Size(size.width - b * 2f, e)
+    )
+    drawRect(
+        shadow,
+        topLeft = Offset(size.width - b - e, b),
+        size = Size(e, size.height - b * 2f)
+    )
+}
+
+private fun Color.scale(f: Float): Color =
+    Color(red * f, green * f, blue * f, alpha)
+
+private fun DrawScope.drawSprite(rows: List<String>, palette: Map<Char, Color>) {
+    if (rows.isEmpty()) return
+    val cols = rows.maxOf { it.length }
+    val cell = kotlin.math.min(
+        size.width / cols.coerceAtLeast(1),
+        size.height / rows.size.coerceAtLeast(1)
+    )
+    val ox = (size.width - cols * cell) * 0.5f
+    val oy = (size.height - rows.size * cell) * 0.5f
+    val grow = 0.35f
+    rows.forEachIndexed { r, row ->
+        row.forEachIndexed { c, ch ->
+            val col = palette[ch] ?: return@forEachIndexed
+            drawRect(
+                color = col,
+                topLeft = Offset(ox + c * cell, oy + r * cell),
+                size = Size(cell + grow, cell + grow)
+            )
+        }
     }
 }
 
 private fun elementTint(element: CreateElement): Color = when (element) {
-    CreateElement.SAND -> SandTint
-    CreateElement.DIRT -> DirtTint
-    CreateElement.WATER -> WaterTint
-    CreateElement.SAPLING -> Color(0xFF7FC262)
-    CreateElement.ANIMAL -> Color(0xFFE8D9B8)
-    CreateElement.HUMAN -> Color(0xFFE8A96A)
+    CreateElement.SAND -> Color(0xFFF2D48A)
+    CreateElement.DIRT -> Color(0xFFB97A45)
+    CreateElement.WATER -> Color(0xFF6BC4F5)
+    CreateElement.SAPLING -> Color(0xFF7ED957)
+    CreateElement.ANIMAL -> Color(0xFFEDE3C8)
+    CreateElement.HUMAN -> Color(0xFFE8A052)
 }
 
-@Composable
-private fun SandDuneIcon(modifier: Modifier = Modifier) {
-    Canvas(modifier = modifier) { drawSand(this) }
-}
-
-@Composable
-private fun ElementIcon(element: CreateElement, modifier: Modifier = Modifier) {
-    Canvas(modifier = modifier) {
-        when (element) {
-            CreateElement.SAND -> drawSand(this)
-            CreateElement.DIRT -> drawDirt(this)
-            CreateElement.WATER -> drawWater(this)
-            CreateElement.SAPLING -> drawSapling(this)
-            CreateElement.ANIMAL -> drawAnimal(this)
-            CreateElement.HUMAN -> drawHuman(this)
-        }
+private fun drawElementSprite(element: CreateElement, scope: DrawScope) = with(scope) {
+    when (element) {
+        CreateElement.SAND -> drawSprite(SPR_SAND, SandPalette)
+        CreateElement.DIRT -> drawSprite(SPR_DIRT, DirtPalette)
+        CreateElement.WATER -> drawSprite(SPR_WATER, WaterPalette)
+        CreateElement.SAPLING -> drawSprite(SPR_SAPLING, SaplingPalette)
+        CreateElement.ANIMAL -> drawSprite(SPR_ANIMAL, AnimalPalette)
+        CreateElement.HUMAN -> drawSprite(SPR_HUMAN, HumanPalette)
     }
 }
 
-private fun drawSand(scope: DrawScope) = with(scope) {
-    val w = size.width
-    val h = size.height
-    val m = size.minDimension
-    drawCircle(SandTint, radius = m * 0.22f, center = Offset(w * 0.5f, h * 0.66f))
-    drawCircle(SandTint.copy(alpha = 0.86f), radius = m * 0.15f, center = Offset(w * 0.27f, h * 0.78f))
-    drawCircle(SandTint.copy(alpha = 0.86f), radius = m * 0.15f, center = Offset(w * 0.73f, h * 0.78f))
-    drawCircle(SandTint.copy(alpha = 0.92f), radius = m * 0.12f, center = Offset(w * 0.5f, h * 0.32f))
-}
-
-private fun drawDirt(scope: DrawScope) = with(scope) {
-    val w = size.width
-    val h = size.height
-    val m = size.minDimension
-    drawCircle(DirtTint, radius = m * 0.24f, center = Offset(w * 0.5f, h * 0.64f))
-    drawCircle(DirtTint.copy(alpha = 0.85f), radius = m * 0.16f, center = Offset(w * 0.28f, h * 0.77f))
-    drawCircle(DirtTint.copy(alpha = 0.85f), radius = m * 0.16f, center = Offset(w * 0.72f, h * 0.77f))
-    drawCircle(Color(0xFF6E4A2E), radius = m * 0.06f, center = Offset(w * 0.44f, h * 0.60f))
-    drawCircle(Color(0xFF6E4A2E), radius = m * 0.045f, center = Offset(w * 0.60f, h * 0.70f))
-}
-
-private fun drawWater(scope: DrawScope) = with(scope) {
-    val w = size.width
-    val h = size.height
-    val m = size.minDimension
-    val drop = Path().apply {
-        moveTo(w * 0.5f, h * 0.08f)
-        lineTo(w * 0.82f, h * 0.58f)
-        lineTo(w * 0.18f, h * 0.58f)
-        close()
-    }
-    drawPath(drop, WaterTint)
-    drawCircle(WaterTint, radius = m * 0.31f, center = Offset(w * 0.5f, h * 0.62f))
-    drawCircle(WaterTint.copy(alpha = 0.55f), radius = m * 0.09f, center = Offset(w * 0.42f, h * 0.58f))
-}
-
-private fun drawSapling(scope: DrawScope) = with(scope) {
-    val w = size.width
-    val h = size.height
-    val m = size.minDimension
-    drawLine(
-        Color(0xFF8B5A3C),
-        start = Offset(w * 0.5f, h * 0.88f),
-        end = Offset(w * 0.5f, h * 0.44f),
-        strokeWidth = w * 0.09f,
-        cap = StrokeCap.Round
-    )
-    drawCircle(Color(0xFF7FC262), radius = m * 0.24f, center = Offset(w * 0.5f, h * 0.34f))
-    drawCircle(Color(0xFF6AAE52), radius = m * 0.16f, center = Offset(w * 0.27f, h * 0.52f))
-    drawCircle(Color(0xFF6AAE52), radius = m * 0.16f, center = Offset(w * 0.73f, h * 0.52f))
-}
-
-private fun drawAnimal(scope: DrawScope) = with(scope) {
-    val w = size.width
-    val h = size.height
-    val m = size.minDimension
-    drawCircle(Color(0xFFE8D9B8), radius = m * 0.24f, center = Offset(w * 0.44f, h * 0.52f))
-    drawCircle(Color(0xFFB8A47E), radius = m * 0.13f, center = Offset(w * 0.76f, h * 0.38f))
-    drawLine(
-        Color(0xFF7A6A50),
-        start = Offset(w * 0.32f, h * 0.70f),
-        end = Offset(w * 0.32f, h * 0.88f),
-        strokeWidth = w * 0.07f,
-        cap = StrokeCap.Round
-    )
-    drawLine(
-        Color(0xFF7A6A50),
-        start = Offset(w * 0.58f, h * 0.70f),
-        end = Offset(w * 0.58f, h * 0.88f),
-        strokeWidth = w * 0.07f,
-        cap = StrokeCap.Round
-    )
-}
-
-private fun drawHuman(scope: DrawScope) = with(scope) {
-    val w = size.width
-    val h = size.height
-    val m = size.minDimension
-    drawCircle(Color(0xFFF0C69A), radius = m * 0.14f, center = Offset(w * 0.5f, h * 0.24f))
-    val torso = Path().apply {
-        moveTo(w * 0.30f, h * 0.44f)
-        lineTo(w * 0.70f, h * 0.44f)
-        lineTo(w * 0.63f, h * 0.74f)
-        lineTo(w * 0.37f, h * 0.74f)
-        close()
-    }
-    drawPath(torso, Color(0xFFE8A96A))
-    drawLine(
-        Color(0xFFC98A52),
-        start = Offset(w * 0.42f, h * 0.74f),
-        end = Offset(w * 0.42f, h * 0.90f),
-        strokeWidth = w * 0.08f,
-        cap = StrokeCap.Round
-    )
-    drawLine(
-        Color(0xFFC98A52),
-        start = Offset(w * 0.58f, h * 0.74f),
-        end = Offset(w * 0.58f, h * 0.90f),
-        strokeWidth = w * 0.08f,
-        cap = StrokeCap.Round
-    )
-}
-
-@Composable
-private fun DayMeter(phase: Float, modifier: Modifier = Modifier) {
-    val animated by animateFloatAsState(
-        targetValue = phase.coerceIn(0f, 1f),
-        animationSpec = tween(durationMillis = 320),
-        label = "day"
-    )
-    Box(
-        modifier = modifier
-            .clip(RoundedCornerShape(2.dp))
-            .background(SoftWhite.copy(alpha = 0.12f))
-    ) {
-        Box(
-            modifier = Modifier
-                .fillMaxHeight()
-                .fillMaxWidth(animated.coerceIn(0.02f, 1f))
-                .clip(RoundedCornerShape(2.dp))
-                .background(
-                    Brush.horizontalGradient(
-                        colors = listOf(
-                            Color(0xFF5C636B),
-                            Color(0xFFF0D8A0),
-                            Color(0xFF4FA8B8),
-                            Color(0xFF2A3040)
-                        )
-                    )
-                )
-        )
-    }
-}
-
-@Composable
-private fun MinimalButton(
-    glyph: String,
-    label: String,
-    tint: Color,
-    onClick: () -> Unit
-) {
-    val interaction = remember { MutableInteractionSource() }
-    Column(
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(3.dp)
-    ) {
-        Box(
-            modifier = Modifier
-                .size(38.dp)
-                .clip(CircleShape)
-                .background(Obsidian)
-                .border(0.5.dp, tint.copy(alpha = 0.4f), CircleShape)
-                .clickable(
-                    interactionSource = interaction,
-                    indication = null,
-                    onClick = onClick
-                ),
-            contentAlignment = Alignment.Center
-        ) {
-            Text(
-                text = glyph,
-                color = tint.copy(alpha = 0.92f),
-                fontSize = 12.sp,
-                fontWeight = FontWeight.Medium
-            )
-        }
-        Text(
-            text = label,
-            color = SoftWhite.copy(alpha = 0.34f),
-            fontSize = 6.5.sp,
-            letterSpacing = 1.2.sp
-        )
+private fun DrawScope.drawHudIcon(icon: HudIcon, tint: Color) {
+    val palette = mapOf('A' to tint, 'B' to tint.scale(0.62f))
+    when (icon) {
+        HudIcon.CREATE -> drawSprite(SPR_SAND, SandPalette)
+        HudIcon.PLAY -> drawSprite(SPR_PLAY, palette)
+        HudIcon.PAUSE -> drawSprite(SPR_PAUSE, palette)
+        HudIcon.FAST -> drawSprite(SPR_FAST, palette)
+        HudIcon.NEW -> drawSprite(SPR_STAR, StarPalette)
+        HudIcon.RESET -> drawSprite(SPR_CROSSHAIR, palette)
     }
 }

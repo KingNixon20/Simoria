@@ -81,6 +81,8 @@ class MainActivity : ComponentActivity() {
     private var villagerCount by mutableIntStateOf(0)
     private var animalCount by mutableIntStateOf(0)
     private var treesAlive by mutableIntStateOf(0)
+    private var xp by mutableIntStateOf(0)
+    private var level by mutableIntStateOf(1)
     private var speedIndex by mutableIntStateOf(SPEED_1X)
     private var createMode by mutableStateOf(false)
     private var selectedElement by mutableStateOf(CreateElement.SAND)
@@ -246,9 +248,83 @@ class MainActivity : ComponentActivity() {
                                     // Create-mode gestures are handled by the combined
                                     // tap/drag pointerInput above.
                                 } else if (freeMode) {
-                                    detectTransformGestures { _, pan, zoom, _ ->
-                                        freeCamera?.orbitBy(pan.x, pan.y)
-                                        if (zoom != 1f) freeCamera?.zoomBy(zoom)
+                                    val cam = freeCamera
+                                    if (cam != null) {
+                                        awaitEachGesture {
+                                            val down = awaitFirstDown(requireUnconsumed = false)
+                                            var lastX = down.position.x
+                                            var lastY = down.position.y
+                                            var lastCX = lastX
+                                            var lastCY = lastY
+                                            var lastSpan = 0f
+                                            var singleTravel = 0f
+                                            // 1 = one-finger orbit, 2 = two-finger pan + pinch
+                                            var mode = 1
+                                            val slop = viewConfiguration.touchSlop
+                                            while (true) {
+                                                val event = awaitPointerEvent()
+                                                val pressed = event.changes.filter { it.pressed }
+                                                if (pressed.isEmpty()) break
+                                                if (pressed.size >= 2) {
+                                                    val p0 = pressed[0].position
+                                                    val p1 = pressed[1].position
+                                                    val cx = (p0.x + p1.x) * 0.5f
+                                                    val cy = (p0.y + p1.y) * 0.5f
+                                                    val sdx = p1.x - p0.x
+                                                    val sdy = p1.y - p0.y
+                                                    val span = kotlin.math.sqrt(sdx * sdx + sdy * sdy)
+                                                    if (pressed.any { it.isConsumed }) {
+                                                        // A child control (tray / slider) owns this stream
+                                                        mode = 2
+                                                        lastCX = cx; lastCY = cy
+                                                        lastSpan = span
+                                                        continue
+                                                    }
+                                                    if (mode != 2) {
+                                                        mode = 2
+                                                        lastCX = cx; lastCY = cy
+                                                        lastSpan = span
+                                                    } else {
+                                                        val panX = cx - lastCX
+                                                        val panY = cy - lastCY
+                                                        if (panX != 0f || panY != 0f) {
+                                                            cam.panBy(panX, panY)
+                                                        }
+                                                        if (lastSpan > 1f && span > 1f) {
+                                                            val factor = span / lastSpan
+                                                            if (factor != 1f) cam.zoomBy(factor)
+                                                        }
+                                                        lastCX = cx; lastCY = cy
+                                                        lastSpan = span
+                                                    }
+                                                    for (ch in pressed) ch.consume()
+                                                } else {
+                                                    val ch = pressed[0]
+                                                    val px = ch.position.x
+                                                    val py = ch.position.y
+                                                    if (ch.isConsumed) {
+                                                        // Child control (scrollable tray / brush slider / button)
+                                                        lastX = px; lastY = py
+                                                        singleTravel = 0f
+                                                        continue
+                                                    }
+                                                    if (mode != 1) {
+                                                        mode = 1
+                                                        lastX = px; lastY = py
+                                                        singleTravel = 0f
+                                                    } else {
+                                                        val dx = px - lastX
+                                                        val dy = py - lastY
+                                                        singleTravel += kotlin.math.sqrt(dx * dx + dy * dy)
+                                                        if (singleTravel > slop) {
+                                                            cam.orbitBy(dx, dy)
+                                                            ch.consume()
+                                                        }
+                                                        lastX = px; lastY = py
+                                                    }
+                                                }
+                                            }
+                                        }
                                     }
                                 } else if (isPlaced) {
                                     detectTransformGestures { _, _, zoom, rotation ->
@@ -267,6 +343,13 @@ class MainActivity : ComponentActivity() {
                                 else -> "1×"
                             },
                             dayPhase = dayPhase,
+                            xp = xp,
+                            level = level,
+                            tickSpeedLabel = when (speedIndex) {
+                                SPEED_PAUSE -> "0/S"
+                                SPEED_2X -> "32/S"
+                                else -> "16/S"
+                            },
                             villagerCount = villagerCount,
                             animalCount = animalCount,
                             treesAlive = treesAlive,
@@ -312,6 +395,19 @@ class MainActivity : ComponentActivity() {
                             },
                             onCycleSpeed = {
                                 speedIndex = (speedIndex + 1) % 3
+                                when (speedIndex) {
+                                    SPEED_PAUSE -> {
+                                        simulation.isPaused = true
+                                    }
+                                    SPEED_2X -> {
+                                        simulation.isPaused = false
+                                        simulation.simSpeed = 2f
+                                    }
+                                    else -> {
+                                        simulation.isPaused = false
+                                        simulation.simSpeed = 1f
+                                    }
+                                }
                                 synth.playTone(392.0f, durationMs = 180, gain = 0.08f, partials = 2)
                             }
                         )
@@ -336,7 +432,7 @@ class MainActivity : ComponentActivity() {
         } else {
             // NON-AR: island is always visible, no placement step.
             isPlaced = true
-            statusHint = "Swipe to orbit · Pinch to zoom · Tap the island"
+            statusHint = "Swipe to orbit · Two-finger drag to pan · Pinch to zoom"
         }
 
         Log.i(TAG, "enterMode: GLSurfaceView + HUD installed (freeMode=$freeMode)")
@@ -378,6 +474,8 @@ class MainActivity : ComponentActivity() {
                 villagerCount = simulation.hudVillagers
                 animalCount = simulation.hudAnimals
                 treesAlive = simulation.hudTrees
+                xp = simulation.hudXp
+                level = simulation.hudLevel
                 if (!freeMode) {
                     val ar = arController
                     isPlaced = ar?.isPlaced == true

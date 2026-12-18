@@ -54,8 +54,8 @@ class EcosystemSimulation(
 
     data class TerrainMutated(val x: Int, val y: Int, val z: Int, val block: BlockType)
 
-    var simSpeed: Float = 1f
-    var isPaused: Boolean = false
+    @Volatile var simSpeed: Float = 1f
+    @Volatile var isPaused: Boolean = false
 
     private val generator = VoxelTerrainGenerator(seed)
     var seed: Long = seed
@@ -76,6 +76,7 @@ class EcosystemSimulation(
     private val saplings = ArrayList<Sapling>()
     private val elementParticles = ArrayList<ElementParticle>()
     private val waterCells = HashSet<Int>()
+    private val activeWaterCells = HashSet<Int>()
 
     private val terrainListeners = ArrayList<(TerrainMutated) -> Unit>()
 
@@ -86,6 +87,10 @@ class EcosystemSimulation(
     @Volatile private var hudVillagersValue: Int = 0
     @Volatile private var hudAnimalsValue: Int = 0
     @Volatile private var hudTreesValue: Int = 0
+    @Volatile private var hudXpValue: Int = 0
+    @Volatile private var hudLevelValue: Int = 1
+    private var xpValue: Int = 0
+    private var levelValue: Int = 1
     private var accumulator: Float = 0f
     private var waterFlowAccum: Float = 0f
     private var ambienceSpawned: Boolean = false
@@ -169,11 +174,16 @@ class EcosystemSimulation(
         saplings.clear()
         elementParticles.clear()
         waterCells.clear()
+        activeWaterCells.clear()
         ambienceSpawned = false
         nextVillagerId = 0
         nextAnimalId = 0
         nextResourceId = 100
         waterFlowAccum = 0f
+        xpValue = 0
+        levelValue = 1
+        hudXpValue = 0
+        hudLevelValue = 1
         populateFromGeneration()
         spawnAmbience()
         ambienceSpawned = true
@@ -289,6 +299,7 @@ class EcosystemSimulation(
                 resources += node
                 saplings += Sapling(ix, iz, baseY, style, node)
                 notifyRegion(ix - 14, iz - 14, ix + 14, iz + 14, baseY, BlockType.WOOD)
+                awardXp(20)
                 ensureAmbience()
                 captureSnapshot()
             }
@@ -305,6 +316,7 @@ class EcosystemSimulation(
                     id, kind, ix + 0.5f, iz + 0.5f, by.toFloat(),
                     RngLite(seed + 9000L + id * 31L)
                 )
+                awardXp(25)
                 captureSnapshot()
             }
             CreateElement.HUMAN -> {
@@ -317,6 +329,7 @@ class EcosystemSimulation(
                     id, ix + 0.5f, iz + 0.5f, by.toFloat(),
                     RngLite(seed + 5000L + id * 97L)
                 )
+                awardXp(30)
                 captureSnapshot()
             }
             else -> {}
@@ -360,8 +373,12 @@ class EcosystemSimulation(
                     if (y >= w.sizeY - 1) break
                     val cell = w.getBlock(x, y, z)
                     if (cell == BlockType.AIR || cell.isLiquid) {
-                        if (cell.isLiquid) waterCells.remove(w.index(x, y, z))
+                        if (cell.isLiquid) {
+                            waterCells.remove(w.index(x, y, z))
+                            activeWaterCells.remove(w.index(x, y, z))
+                        }
                         w.setBlock(x, y, z, type)
+                        wakeWaterAround(x, y, z)
                         if (y > maxY) maxY = y
                         y++
                     } else {
@@ -407,7 +424,9 @@ class EcosystemSimulation(
                     when (w.getBlock(x, y, z)) {
                         BlockType.AIR -> {
                             w.setBlock(x, y, z, BlockType.WATER)
-                            waterCells.add(w.index(x, y, z))
+                            val idx = w.index(x, y, z)
+                            waterCells.add(idx)
+                            activeWaterCells.add(idx)
                             if (y > maxY) maxY = y
                             placed++
                             y++
@@ -491,19 +510,17 @@ class EcosystemSimulation(
                 val surf = w.surfaceY(x, z)
                 if (surf > padTop) {
                     for (y in padTop + 1..surf) {
-                        if (w.inBounds(x, y, z)) w.setBlock(x, y, z, BlockType.AIR)
+                        setBlockTracked(w, x, y, z, BlockType.AIR)
                     }
                 } else if (surf < padTop) {
                     for (y in (surf + 1)..padTop) {
-                        if (w.inBounds(x, y, z)) w.setBlock(x, y, z, BlockType.DIRT)
+                        setBlockTracked(w, x, y, z, BlockType.DIRT)
                     }
                 }
-                if (w.inBounds(x, padTop, z)) {
-                    w.setBlock(
-                        x, padTop, z,
-                        if (d2 <= innerR2) BlockType.GRASS else BlockType.DIRT
-                    )
-                }
+                setBlockTracked(
+                    w, x, padTop, z,
+                    if (d2 <= innerR2) BlockType.GRASS else BlockType.DIRT
+                )
                 changed = true
             }
         }
@@ -512,16 +529,16 @@ class EcosystemSimulation(
         val fx = (cx + 5).coerceIn(cx - r + 2, cx + r - 2)
         val fz = cz
         if (w.inBounds(fx, baseY, fz) && w.inBounds(fx, baseY + 1, fz)) {
-            w.setBlock(fx, baseY, fz, BlockType.CAMPFIRE)
-            w.setBlock(fx, baseY + 1, fz, BlockType.EMBER)
+            setBlockTracked(w, fx, baseY, fz, BlockType.CAMPFIRE)
+            setBlockTracked(w, fx, baseY + 1, fz, BlockType.EMBER)
             for (dx in -2..2) {
                 for (dz in -2..2) {
                     val d = dx * dx + dz * dz
                     if (d in 4..5) {
                         val x = fx + dx
                         val z = fz + dz
-                        if (w.inBounds(x, baseY, z) && w.isAir(x, baseY, z)) {
-                            w.setBlock(x, baseY, z, BlockType.STONE_DARK)
+                        if (w.isAir(x, baseY, z)) {
+                            setBlockTracked(w, x, baseY, z, BlockType.STONE_DARK)
                         }
                     }
                 }
@@ -583,8 +600,8 @@ class EcosystemSimulation(
                 }
             }
         }
-        // Water flow ticks while any water exists
-        if (waterCells.isNotEmpty()) {
+        // Water flow only ticks while some water cell is unsettled
+        if (activeWaterCells.isNotEmpty()) {
             waterFlowAccum += dt
             var steps = 0
             while (waterFlowAccum >= WATER_FLOW_STEP && steps < 2) {
@@ -610,6 +627,7 @@ class EcosystemSimulation(
         val y = (top + 1).coerceAtLeast(1)
         if (y >= w.sizeY - 1) return
         val b = brush.coerceIn(CreateElement.MIN_BRUSH, CreateElement.MAX_BRUSH)
+        awardXp(1 + b / 4)
         when (kind) {
             CreateElement.SAND -> {
                 // Steep dune: taller, narrower pile
@@ -630,11 +648,35 @@ class EcosystemSimulation(
         }
     }
 
-    /** One falling-sand style water pass: fall down, else spread sideways. */
+    /** Write a block while keeping the water sets and wakeups consistent. */
+    private fun setBlockTracked(w: TerrainWorld, x: Int, y: Int, z: Int, type: BlockType) {
+        if (!w.inBounds(x, y, z)) return
+        val old = w.getBlock(x, y, z)
+        if (old == type) return
+        if (old.isLiquid) {
+            val idx = w.index(x, y, z)
+            waterCells.remove(idx)
+            activeWaterCells.remove(idx)
+        }
+        w.setBlock(x, y, z, type)
+        wakeWaterAround(x, y, z)
+    }
+
+    /**
+     * One falling-sand water pass over the active (unsettled) cells only:
+     * fall down, else spread sideways over a drop or under pressure. Cells
+     * that fail to move go to sleep; any move wakes its neighbourhood so
+     * water keeps simulating exactly until it is sitting still.
+     */
     private fun stepWaterFlow() {
-        if (waterCells.isEmpty()) return
+        if (waterCells.isEmpty()) {
+            activeWaterCells.clear()
+            return
+        }
+        if (activeWaterCells.isEmpty()) return
         val w = gen.world
-        val snapshot = waterCells.toIntArray()
+        val snapshot = activeWaterCells.toIntArray()
+        activeWaterCells.clear()
         val sx = w.sizeX
         val sy = w.sizeY
         val sz = w.sizeZ
@@ -642,7 +684,10 @@ class EcosystemSimulation(
         var processed = 0
 
         for (idx in snapshot) {
-            if (processed >= WATER_FLOW_BUDGET) break
+            if (processed >= WATER_FLOW_BUDGET) {
+                activeWaterCells.add(idx)
+                continue
+            }
             processed++
             val x = idx % sx
             val rest = idx / sx
@@ -657,9 +702,9 @@ class EcosystemSimulation(
                 moveWater(w, x, y, z, x, y - 1, z)
                 continue
             }
-            // Only spreads sideways under pressure (water stacked above it)
+            // Spread sideways: over an edge it can fall off, or under
+            // pressure from water stacked above it.
             val hasAbove = y + 1 < sy && w.getBlock(x, y + 1, z) == BlockType.WATER
-            if (!hasAbove) continue
             val start = rng.nextInt(4)
             for (k in 0 until 4) {
                 val d = (start + k) and 3
@@ -667,10 +712,22 @@ class EcosystemSimulation(
                 val nz = z + dirs[d * 2 + 1]
                 if (nx < 1 || nx >= sx - 1 || nz < 1 || nz >= sz - 1) continue
                 if (w.getBlock(nx, y, nz) != BlockType.AIR) continue
+                val canFallOff = y > 0 && w.getBlock(nx, y - 1, nz) == BlockType.AIR
+                if (!hasAbove && !canFallOff) continue
                 moveWater(w, x, y, z, nx, y, nz)
                 break
             }
         }
+    }
+
+    private fun wakeWaterAround(x: Int, y: Int, z: Int) {
+        val w = gen.world
+        if (w.getBlock(x, y - 1, z) == BlockType.WATER) activeWaterCells.add(w.index(x, y - 1, z))
+        if (w.getBlock(x, y + 1, z) == BlockType.WATER) activeWaterCells.add(w.index(x, y + 1, z))
+        if (w.getBlock(x - 1, y, z) == BlockType.WATER) activeWaterCells.add(w.index(x - 1, y, z))
+        if (w.getBlock(x + 1, y, z) == BlockType.WATER) activeWaterCells.add(w.index(x + 1, y, z))
+        if (w.getBlock(x, y, z - 1) == BlockType.WATER) activeWaterCells.add(w.index(x, y, z - 1))
+        if (w.getBlock(x, y, z + 1) == BlockType.WATER) activeWaterCells.add(w.index(x, y, z + 1))
     }
 
     private fun moveWater(
@@ -683,6 +740,8 @@ class EcosystemSimulation(
         w.setBlock(nx, ny, nz, BlockType.WATER)
         waterCells.remove(oldIdx)
         waterCells.add(w.index(nx, ny, nz))
+        wakeWaterAround(x, y, z)
+        wakeWaterAround(nx, ny, nz)
         notifyTerrain(x, y, z, BlockType.AIR)
         notifyTerrain(nx, ny, nz, BlockType.WATER)
     }
@@ -837,6 +896,7 @@ class EcosystemSimulation(
                     sp.node.amount =
                         VoxelTerrainGenerator.saplingTrunkHeight(sp.stage).toFloat()
                 }
+                awardXp(15)
             }
         }
 
@@ -926,6 +986,18 @@ class EcosystemSimulation(
         if (!VoxelTerrainGenerator.canPlaceHut(w, hx, baseY, hz)) return
         VoxelTerrainGenerator.placeHut(w, hx, baseY, hz)
         notifyRegion(hx - r, hz - r, hx + r, hz + r, baseY, BlockType.HUT_WALL)
+        awardXp(25)
+    }
+
+    /** Award experience; level grows with sqrt-style thresholds (100·L(L-1)/2). */
+    private fun awardXp(amount: Int) {
+        if (amount <= 0) return
+        xpValue += amount
+        val lvl = ((1.0 + kotlin.math.sqrt(1.0 + 8.0 * xpValue / 100.0)) / 2.0)
+            .toInt().coerceAtLeast(1)
+        levelValue = lvl
+        hudXpValue = xpValue
+        hudLevelValue = levelValue
     }
 
     /** Tap interaction (non-create mode): nudge nearest entity or drop a berry bush. */
@@ -991,6 +1063,8 @@ class EcosystemSimulation(
         hudVillagersValue = villagers.count { it.isAlive }
         hudAnimalsValue = animals.count { it.isAlive }
         hudTreesValue = resources.count { it.kind == ResourceKind.TREE && it.alive }
+        hudXpValue = xpValue
+        hudLevelValue = levelValue
 
         nextVillagers = villagers.map {
             VillagerSnapshot(
@@ -1204,4 +1278,6 @@ class EcosystemSimulation(
     val hudVillagers: Int get() = hudVillagersValue
     val hudAnimals: Int get() = hudAnimalsValue
     val hudTrees: Int get() = hudTreesValue
+    val hudXp: Int get() = hudXpValue
+    val hudLevel: Int get() = hudLevelValue
 }

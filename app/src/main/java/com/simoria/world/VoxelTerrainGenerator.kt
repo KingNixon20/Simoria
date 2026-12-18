@@ -11,8 +11,8 @@ import kotlin.math.ceil
  * Everything on top of it (sand, dirt, water, saplings, animals, people) is
  * added by the player in create mode.
  *
- * The grid is 1056×96×1056 micro-voxels. Props and entities are scaled by
- * [OBJECT_SCALE] to keep their physical size readable.
+ * The grid is 2112×96×2112 micro-voxels (4× the land area). Props and
+ * entities are scaled by [OBJECT_SCALE] to keep their physical size readable.
  */
 class VoxelTerrainGenerator(
     val seed: Long = System.nanoTime()
@@ -41,8 +41,8 @@ class VoxelTerrainGenerator(
         /** Fine-voxel multiplier per axis over the coarse grid. */
         const val RESOLUTION = 2
 
-        /** Coarse grid per axis — 528 × 2 = 1056 micro-voxels. */
-        const val COARSE_SIZE = 528
+        /** Coarse grid per axis — 1056 × 2 = 2112 micro-voxels (4× land). */
+        const val COARSE_SIZE = 1056
         const val COARSE_HEIGHT = 48
 
         const val DEFAULT_SIZE = COARSE_SIZE * RESOLUTION

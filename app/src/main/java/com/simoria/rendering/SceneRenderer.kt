@@ -66,10 +66,10 @@ class SceneRenderer(
         private const val DRAW_WORLD_ONLY_WHEN_PLACED = true
 
         /** Terrain is meshed in XZ chunks so edits only rebuild a small region. */
-        private const val CHUNK_BLOCKS = 48
+        private const val CHUNK_BLOCKS = 96
 
         /** Max chunk meshes rebuilt per frame — keeps edits hitch-free. */
-        private const val MAX_CHUNK_REBUILDS_PER_FRAME = 6
+        private const val MAX_CHUNK_REBUILDS_PER_FRAME = 4
 
         /** Larger budget while the initial world mesh streams in. */
         private const val FULL_REBUILD_BUDGET = 8
@@ -419,6 +419,7 @@ class SceneRenderer(
         val ldy = day.lightDirY
         val ldz = day.lightDirZ
 
+        followFreeCameraTarget(cam)
         cam.projectionMatrix(projection, viewportW.toFloat() / viewportH)
         cam.viewMatrix(view)
         buildFreeIslandModel(model)
@@ -474,6 +475,29 @@ class SceneRenderer(
     private fun islandVoxelScale(): Float {
         val span = maxOf(sim.world.sizeX, sim.world.sizeZ).toFloat().coerceAtLeast(1f)
         return ISLAND_PHYSICAL_SIZE / span
+    }
+
+    /**
+     * Keep the free camera's orbit target at the terrain surface under its
+     * XZ position, so zooming in focuses on the landscape instead of air.
+     * Props (trees, huts, entities) are skipped to avoid vertical pops.
+     */
+    private fun followFreeCameraTarget(cam: FreeCameraController) {
+        val w = sim.world
+        val span = maxOf(w.sizeX, w.sizeZ).toFloat().coerceAtLeast(1f)
+        val s = FREE_ISLAND_SIZE / span
+        val ix = (w.centerX + cam.targetX / s).toInt().coerceIn(0, w.sizeX - 1)
+        val iz = (w.centerZ + cam.targetZ / s).toInt().coerceIn(0, w.sizeZ - 1)
+        var surfaceY = w.waterLevel * s
+        var y = w.topAnyY(ix, iz)
+        while (y >= 0) {
+            if (w.getBlock(ix, y, iz).isTerrain) {
+                surfaceY = (y + 1) * s
+                break
+            }
+            y--
+        }
+        cam.followSurfaceHeight(surfaceY)
     }
 
     /**

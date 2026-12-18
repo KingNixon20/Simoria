@@ -40,10 +40,10 @@ class TerrainWorld(
         private set
 
     /** Highest non-air, non-liquid block per column (for placement / AI). */
-    private val heightMap: IntArray = IntArray(sizeX * sizeZ) { -1 }
+    private val heightMap: ShortArray = ShortArray(sizeX * sizeZ) { -1 }
 
     /** Highest non-air block per column, liquids included (for meshing bounds). */
-    private val topAnyMap: IntArray = IntArray(sizeX * sizeZ) { -1 }
+    private val topAnyMap: ShortArray = ShortArray(sizeX * sizeZ) { -1 }
 
     val volume: Int get() = sizeX * sizeY * sizeZ
 
@@ -102,26 +102,26 @@ class TerrainWorld(
         val solid = nonAir && !type.isLiquid
 
         if (solid) {
-            if (y > heightMap[col]) heightMap[col] = y
-        } else if (y == heightMap[col]) {
+            if (y > heightMap[col]) heightMap[col] = y.toShort()
+        } else if (y == heightMap[col].toInt()) {
             var ny = y
             while (ny >= 0) {
                 val id = getBlockId(x, ny, z)
                 if (id != 0 && !BlockType.fromId(id).isLiquid) break
                 ny--
             }
-            heightMap[col] = ny
+            heightMap[col] = ny.toShort()
         }
 
         if (nonAir) {
-            if (y > topAnyMap[col]) topAnyMap[col] = y
-        } else if (y == topAnyMap[col]) {
+            if (y > topAnyMap[col]) topAnyMap[col] = y.toShort()
+        } else if (y == topAnyMap[col].toInt()) {
             var ny = y
             while (ny >= 0) {
                 if (getBlockId(x, ny, z) != 0) break
                 ny--
             }
-            topAnyMap[col] = ny
+            topAnyMap[col] = ny.toShort()
         }
     }
 
@@ -187,7 +187,7 @@ class TerrainWorld(
                 }
             }
         }
-        val top = n - 1
+        val top = (n - 1).toShort()
         for (i in heightMap.indices) {
             heightMap[i] = top
             topAnyMap[i] = top
@@ -209,8 +209,8 @@ class TerrainWorld(
                         break
                     }
                 }
-                heightMap[z * sizeX + x] = h
-                topAnyMap[z * sizeX + x] = any
+                heightMap[z * sizeX + x] = h.toShort()
+                topAnyMap[z * sizeX + x] = any.toShort()
             }
         }
     }
@@ -218,13 +218,13 @@ class TerrainWorld(
     /** Surface height (top solid y) at column, or -1 if empty. */
     fun surfaceY(x: Int, z: Int): Int {
         if (x !in 0 until sizeX || z !in 0 until sizeZ) return -1
-        return heightMap[z * sizeX + x]
+        return heightMap[z * sizeX + x].toInt()
     }
 
     /** Highest non-air block (including liquids) at column, or -1 if empty. */
     fun topAnyY(x: Int, z: Int): Int {
         if (x !in 0 until sizeX || z !in 0 until sizeZ) return -1
-        return topAnyMap[z * sizeX + x]
+        return topAnyMap[z * sizeX + x].toInt()
     }
 
     /** Walkable surface world Y (top of block + 1) at column. */
