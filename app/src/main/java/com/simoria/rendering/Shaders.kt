@@ -1,7 +1,7 @@
 package com.simoria.rendering
 
 /**
- * GLSL ES 3.00 sources for the Theoria-style voxel diorama.
+ * GLSL ES 3.00 sources for the sunlit tabletop diorama.
  * All materials are generated in code — no external shader assets.
  */
 object Shaders {
@@ -22,7 +22,7 @@ out vec3 vWorldPos;
 void main() {
     vec4 world = uModel * vec4(aPos, 1.0);
     vWorldPos = world.xyz;
-    vNormal = mat3(uModel) * aNormal;
+    vNormal = normalize(mat3(uModel) * aNormal);
     vColor = aColor;
     gl_Position = uMvp * vec4(aPos, 1.0);
 }
@@ -30,7 +30,7 @@ void main() {
 
     val SCENE_FRAGMENT = """
 #version 300 es
-precision mediump float;
+precision highp float;
 
 in vec3 vNormal;
 in vec4 vColor;
@@ -46,37 +46,85 @@ uniform float uAlpha;
 uniform float uTime;
 uniform float uWaterPass;
 
+uniform sampler2D uShadowMap;
+uniform mat4 uLightVP;
+uniform float uShadowStrength;
+uniform float uShadowTexel;
+uniform float uHasShadow;
+
 out vec4 fragColor;
+
+float shadowTap(vec3 proj, float bias) {
+    float depth = texture(uShadowMap, proj.xy).r;
+    return proj.z - bias > depth ? 0.0 : 1.0;
+}
 
 void main() {
     vec3 n = normalize(vNormal);
     vec3 l = normalize(uLightDir);
     float ndl = max(dot(n, l), 0.0);
-    // Soft wrap lighting — matte, no harsh lambert cut
-    float wrap = ndl * 0.55 + 0.45;
+    // Soft wrap lighting — bright, sunlit, never a harsh lambert cut
+    float wrap = ndl * 0.68 + 0.32;
 
-    vec3 fill = uSkyTint * 0.35;
-    vec3 key = uLightColor * wrap;
-    vec3 lit = vColor.rgb * (fill + key * uAmbient + key * 0.55);
+    // --- Crisp directional shadow map (PCF 3x3, slope-scaled bias) -----
+    float shadow = 1.0;
+    if (uHasShadow > 0.5) {
+        vec4 sc = uLightVP * vec4(vWorldPos, 1.0);
+        vec3 proj = sc.xyz / sc.w * 0.5 + 0.5;
+        if (proj.x > 0.002 && proj.x < 0.998 && proj.y > 0.002 && proj.y < 0.998 &&
+            proj.z < 0.999) {
+            float bias = 0.0016 + 0.0040 * (1.0 - ndl);
+            float sum = 0.0;
+            for (int ix = -1; ix <= 1; ix++) {
+                for (int iy = -1; iy <= 1; iy++) {
+                    vec3 o = vec3(float(ix), float(iy), 0.0) * uShadowTexel * 0.85;
+                    sum += shadowTap(proj + o, bias);
+                }
+            }
+            shadow = mix(1.0, sum / 9.0, uShadowStrength);
+        }
+    }
 
-    // Gentle horizon lift
-    float up = max(n.y, 0.0);
-    lit += uSkyTint * up * 0.06;
+    // --- Sunlit lighting: bright sky fill + strong warm sun --------------
+    vec3 skyFill = uSkyTint * 0.56 + vec3(0.12, 0.13, 0.15);
+    vec3 ambientLight = skyFill * uAmbient;
+    vec3 sunLight = uLightColor * (0.32 + 0.68 * wrap) * shadow;
+    vec3 lit = vColor.rgb * (ambientLight + sunLight);
+    lit += vColor.rgb * max(n.y, 0.0) * 0.05;
 
     // Breathing emissive (campfires)
     float breathe = 0.82 + 0.18 * sin(uTime * 2.1);
     vec3 emissive = uEmissive * (uEmissiveBoost * breathe);
 
-    // Water shimmer
+    // Deep saturated water with sun shimmer + glint
     if (uWaterPass > 0.5) {
-        float shimmer = sin(vWorldPos.x * 6.0 + uTime * 1.8) * cos(vWorldPos.z * 5.5 - uTime * 1.3);
-        lit += vec3(0.04, 0.10, 0.12) * shimmer;
-        lit = mix(lit, uSkyTint * 0.65 + lit, 0.25);
+        float shimmer = sin(vWorldPos.x * 7.0 + uTime * 1.8) * cos(vWorldPos.z * 6.5 - uTime * 1.3);
+        lit += vec3(0.05, 0.13, 0.18) * shimmer * shadow;
+        float glint = pow(max(shimmer, 0.0), 8.0);
+        lit += uLightColor * glint * 0.32 * shadow;
+        lit = mix(lit, lit * vec3(0.90, 1.0, 1.08), 0.45);
     }
 
     vec3 color = lit + emissive;
     float alpha = clamp(vColor.a * uAlpha, 0.0, 1.0);
     fragColor = vec4(color, alpha);
+}
+""".trimIndent()
+
+    /** Depth-only pass used to render the directional shadow map. */
+    val SHADOW_VERTEX = """
+#version 300 es
+layout(location = 0) in vec3 aPos;
+uniform mat4 uMvp;
+void main() {
+    gl_Position = uMvp * vec4(aPos, 1.0);
+}
+""".trimIndent()
+
+    val SHADOW_FRAGMENT = """
+#version 300 es
+precision mediump float;
+void main() {
 }
 """.trimIndent()
 
@@ -107,7 +155,7 @@ void main() {
 
     /**
      * Fullscreen sky: reconstructs a world-space view ray from NDC and shades
-     * a day-cycle gradient with sun glow + night stars. Used only in NON-AR mode.
+     * a bright day-cycle gradient with sun glow + night stars. NON-AR only.
      */
     val SKY_VERTEX = """
 #version 300 es
@@ -145,13 +193,13 @@ void main() {
     vec3 rd = normalize(vRayDir);
     float h = clamp(rd.y * 0.5 + 0.5, 0.0, 1.0);
 
-    vec3 zenith  = uSkyTint * 0.32;
-    vec3 horizon = uSkyTint * 0.88 + vec3(0.10, 0.08, 0.06);
+    vec3 zenith  = uSkyTint * 0.62 + vec3(0.06, 0.12, 0.22);
+    vec3 horizon = uSkyTint * 1.02 + vec3(0.14, 0.10, 0.06);
     vec3 col = mix(horizon, zenith, smoothstep(0.02, 0.62, h));
 
     // Ground-side haze so the lower hemisphere is not a hard cut
     if (rd.y < 0.0) {
-        vec3 ground = uSkyTint * 0.22 + vec3(0.04, 0.05, 0.05);
+        vec3 ground = uSkyTint * 0.40 + vec3(0.08, 0.10, 0.08);
         col = mix(col, ground, smoothstep(0.0, -0.35, rd.y));
     }
 

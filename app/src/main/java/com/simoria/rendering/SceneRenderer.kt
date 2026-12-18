@@ -21,6 +21,7 @@ import java.nio.FloatBuffer
 import javax.microedition.khronos.egl.EGLConfig
 import javax.microedition.khronos.opengles.GL10
 import kotlin.math.abs
+import kotlin.math.sqrt
 
 /**
  * OpenGL ES 3.0 renderer for the floating Theoria-style voxel diorama.
@@ -54,8 +55,8 @@ class SceneRenderer(
          */
         const val ISLAND_PHYSICAL_SIZE = 0.85f
 
-        /** How far the diorama floats above the detected table (meters). */
-        const val ISLAND_FLOAT_HEIGHT = 0.025f
+        /** How far the diorama sits above the detected table (meters). */
+        const val ISLAND_FLOAT_HEIGHT = 0.004f
 
         /** Island span in free-camera world units (NON-AR mode). */
         const val FREE_ISLAND_SIZE = 1.7f
@@ -68,6 +69,17 @@ class SceneRenderer(
 
         /** Max chunk meshes rebuilt per frame — keeps edits hitch-free. */
         private const val MAX_CHUNK_REBUILDS_PER_FRAME = 4
+
+        /** Directional shadow map resolution (square). */
+        private const val SHADOW_MAP_SIZE = 1024
+
+        /** How much of the direct sun is occluded inside cast shadows. */
+        private const val SHADOW_STRENGTH = 0.80f
+
+        /** Opaque daylight background — never dark/muddy when the feed lapses. */
+        private const val CLEAR_R = 0.80f
+        private const val CLEAR_G = 0.86f
+        private const val CLEAR_B = 0.92f
     }
 
     private val freeMode: Boolean get() = freeCam != null
@@ -75,9 +87,22 @@ class SceneRenderer(
     private var sceneProgram: ShaderProgram? = null
     private var cameraProgram: ShaderProgram? = null
     private var skyProgram: ShaderProgram? = null
+    private var shadowProgram: ShaderProgram? = null
 
     private var entityMesh: GLMesh? = null
+    private var cloudMesh: GLMesh? = null
     private var reticleMesh: GLMesh? = null
+
+    // Directional shadow map (depth-only FBO rendered from the sun)
+    private var shadowFbo = 0
+    private var shadowTex = 0
+    private var shadowSize = 0
+    private val lightView = FloatArray(16)
+    private val lightProj = FloatArray(16)
+    private val lightVP = FloatArray(16)
+    private val shadowMvp = FloatArray(16)
+    private val cubeCorner = FloatArray(4)
+    private val cornerVec = FloatArray(4)
 
     // Chunked terrain meshes (opaque + water per XZ chunk)
     private var chunkCols = 0
@@ -150,13 +175,16 @@ class SceneRenderer(
     }
 
     override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
-        // Opaque dark grey — never transparent (alpha + composite = washed fog).
-        GLES30.glClearColor(0.05f, 0.05f, 0.06f, 1f)
+        // Opaque daylight background — never transparent (alpha + composite = washed fog).
+        GLES30.glClearColor(CLEAR_R, CLEAR_G, CLEAR_B, 1f)
         GLES30.glEnable(GLES30.GL_DEPTH_TEST)
+        GLES30.glDepthFunc(GLES30.GL_LEQUAL)
         GLES30.glDisable(GLES30.GL_BLEND)
 
         sceneProgram = ShaderProgram(Shaders.SCENE_VERTEX, Shaders.SCENE_FRAGMENT)
         skyProgram = ShaderProgram(Shaders.SKY_VERTEX, Shaders.SKY_FRAGMENT)
+        shadowProgram = ShaderProgram(Shaders.SHADOW_VERTEX, Shaders.SHADOW_FRAGMENT)
+        ensureShadowMap()
 
         if (freeMode) {
             buildSkyQuad()
@@ -215,7 +243,7 @@ class SceneRenderer(
         // Full-screen opaque clear so we never expose a transparent layer.
         GLES30.glDisable(GLES30.GL_BLEND)
         GLES30.glDepthMask(true)
-        GLES30.glClearColor(0.05f, 0.05f, 0.06f, 1f)
+        GLES30.glClearColor(CLEAR_R, CLEAR_G, CLEAR_B, 1f)
         GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT or GLES30.GL_DEPTH_BUFFER_BIT)
 
         if (frame != null && cameraTexId >= 0) {
@@ -241,19 +269,25 @@ class SceneRenderer(
         val lg = day.lightColorG * 0.65f + lightColor[1] * 0.35f
         val lb = day.lightColorB * 0.65f + lightColor[2] * 0.35f
 
-        // Prefer day-cycle direction, gently blend toward AR light
-        val ldx = day.lightDirX * 0.6f + lightDir[0] * 0.4f
-        val ldy = day.lightDirY * 0.6f + lightDir[1] * 0.4f
-        val ldz = day.lightDirZ * 0.6f + lightDir[2] * 0.4f
+        // Prefer the stable day-cycle direction, gently nudged by AR light
+        // estimation. Keep the sun above the horizon so shadows stay anchored.
+        var ldx = day.lightDirX * 0.72f + lightDir[0] * 0.28f
+        var ldy = day.lightDirY * 0.72f + lightDir[1] * 0.28f
+        var ldz = day.lightDirZ * 0.72f + lightDir[2] * 0.28f
+        ldy = ldy.coerceAtLeast(0.12f)
+        val lLen = sqrt(ldx * ldx + ldy * ldy + ldz * ldz).coerceAtLeast(1e-4f)
+        ldx /= lLen
+        ldy /= lLen
+        ldz /= lLen
 
         // --- Matrices ----------------------------------------------------
         // Always prefer ARCore's camera projection so the background FOV
         // matches the live feed (no extra digital zoom).
         if (frame != null) {
-            frame.camera.getProjectionMatrix(projection, 0, 0.06f, 48f)
+            frame.camera.getProjectionMatrix(projection, 0, 0.08f, 40f)
             frame.camera.getViewMatrix(view, 0)
         } else {
-            Matrix.perspectiveM(projection, 0, 50f, viewportW.toFloat() / viewportH, 0.05f, 50f)
+            Matrix.perspectiveM(projection, 0, 50f, viewportW.toFloat() / viewportH, 0.05f, 60f)
             Matrix.setLookAtM(view, 0, 0f, 1.4f, 2.2f, 0f, 0.6f, 0f, 0f, 1f, 0f)
         }
 
@@ -279,7 +313,11 @@ class SceneRenderer(
             // at the origin — that puts the camera inside the map.
             drawReticle()
         } else if (ar.isPlaced) {
-            drawSceneMeshes(snap, ldx, ldy, ldz, lr, lg, lb, amb, day.skyTintR, day.skyTintG, day.skyTintB)
+            val hasShadow = renderShadowMap(ldx, ldy, ldz)
+            drawSceneMeshes(
+                snap, ldx, ldy, ldz, lr, lg, lb, amb,
+                day.skyTintR, day.skyTintG, day.skyTintB, hasShadow
+            )
         }
     }
 
@@ -292,7 +330,7 @@ class SceneRenderer(
 
         GLES30.glDisable(GLES30.GL_BLEND)
         GLES30.glDepthMask(true)
-        GLES30.glClearColor(0.05f, 0.05f, 0.06f, 1f)
+        GLES30.glClearColor(CLEAR_R, CLEAR_G, CLEAR_B, 1f)
         GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT or GLES30.GL_DEPTH_BUFFER_BIT)
 
         sim.update(dt)
@@ -324,7 +362,11 @@ class SceneRenderer(
         GLES30.glDepthMask(true)
         GLES30.glEnable(GLES30.GL_DEPTH_TEST)
         GLES30.glDisable(GLES30.GL_CULL_FACE)
-        drawSceneMeshes(snap, ldx, ldy, ldz, lr, lg, lb, amb, day.skyTintR, day.skyTintG, day.skyTintB)
+        val hasShadow = renderShadowMap(ldx, ldy, ldz)
+        drawSceneMeshes(
+            snap, ldx, ldy, ldz, lr, lg, lb, amb,
+            day.skyTintR, day.skyTintG, day.skyTintB, hasShadow
+        )
     }
 
     private fun buildIslandModel(out: FloatArray) {
@@ -426,12 +468,16 @@ class SceneRenderer(
         ldx: Float, ldy: Float, ldz: Float,
         lr: Float, lg: Float, lb: Float,
         amb: Float,
-        skyR: Float, skyG: Float, skyB: Float
+        skyR: Float, skyG: Float, skyB: Float,
+        hasShadow: Boolean
     ) {
         val prog = sceneProgram ?: return
         prog.use()
         GLES30.glEnable(GLES30.GL_BLEND)
         GLES30.glBlendFunc(GLES30.GL_SRC_ALPHA, GLES30.GL_ONE_MINUS_SRC_ALPHA)
+        GLES30.glEnable(GLES30.GL_DEPTH_TEST)
+        GLES30.glDepthFunc(GLES30.GL_LEQUAL)
+        GLES30.glDepthMask(true)
         prog.setMat4("uMvp", mvp)
         prog.setMat4("uModel", model)
         prog.setVec3("uLightDir", ldx, ldy, ldz)
@@ -444,6 +490,17 @@ class SceneRenderer(
         prog.setVec3("uEmissive", 0f, 0f, 0f)
         prog.setFloat("uEmissiveBoost", 0f)
 
+        // Shadow lookup state shared by every lit pass below
+        prog.setInt("uShadowMap", 0)
+        prog.setMat4("uLightVP", lightVP)
+        prog.setFloat("uShadowTexel", 1f / shadowSize.coerceAtLeast(1).toFloat())
+        prog.setFloat("uShadowStrength", if (hasShadow) SHADOW_STRENGTH else 0f)
+        prog.setFloat("uHasShadow", if (hasShadow) 1f else 0f)
+        if (hasShadow && shadowTex != 0) {
+            GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, shadowTex)
+        }
+
         for (i in opaqueChunks.indices) opaqueChunks[i]?.draw()
 
         // Entities with slight emissive lift at night
@@ -454,10 +511,165 @@ class SceneRenderer(
 
         // Water pass
         prog.setFloat("uWaterPass", 1f)
-        prog.setFloat("uAlpha", 0.78f)
+        prog.setFloat("uAlpha", 0.80f)
         prog.setVec3("uEmissive", 0.02f, 0.08f, 0.10f)
-        prog.setFloat("uEmissiveBoost", 0.35f)
+        prog.setFloat("uEmissiveBoost", 0.25f)
         for (i in waterChunks.indices) waterChunks[i]?.draw()
+
+        // Soft cloud puffs last: blended, no depth write, no shadow lookup
+        prog.setFloat("uWaterPass", 0f)
+        prog.setFloat("uAlpha", 1f)
+        prog.setVec3("uEmissive", 0f, 0f, 0f)
+        prog.setFloat("uEmissiveBoost", 0f)
+        prog.setFloat("uHasShadow", 0f)
+        prog.setFloat("uShadowStrength", 0f)
+        GLES30.glDepthMask(false)
+        cloudMesh?.draw()
+        GLES30.glDepthMask(true)
+
+        if (hasShadow) {
+            GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0)
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Directional shadow map
+    // ------------------------------------------------------------------
+
+    private fun ensureShadowMap() {
+        if (shadowFbo != 0) return
+        val size = SHADOW_MAP_SIZE
+        val tex = IntArray(1)
+        GLES30.glGenTextures(1, tex, 0)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, tex[0])
+        GLES30.glTexImage2D(
+            GLES30.GL_TEXTURE_2D, 0, GLES30.GL_DEPTH_COMPONENT24,
+            size, size, 0,
+            GLES30.GL_DEPTH_COMPONENT, GLES30.GL_UNSIGNED_INT, null
+        )
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_NEAREST)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_NEAREST)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
+
+        val fbo = IntArray(1)
+        GLES30.glGenFramebuffers(1, fbo, 0)
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, fbo[0])
+        GLES30.glFramebufferTexture2D(
+            GLES30.GL_FRAMEBUFFER, GLES30.GL_DEPTH_ATTACHMENT,
+            GLES30.GL_TEXTURE_2D, tex[0], 0
+        )
+        GLES30.glDrawBuffers(1, intArrayOf(GLES30.GL_NONE), 0)
+        GLES30.glReadBuffer(GLES30.GL_NONE)
+        val status = GLES30.glCheckFramebufferStatus(GLES30.GL_FRAMEBUFFER)
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0)
+
+        if (status != GLES30.GL_FRAMEBUFFER_COMPLETE) {
+            Log.w(TAG, "shadow FBO incomplete: 0x${Integer.toHexString(status)}")
+            GLES30.glDeleteFramebuffers(1, fbo, 0)
+            GLES30.glDeleteTextures(1, tex, 0)
+            return
+        }
+        shadowTex = tex[0]
+        shadowFbo = fbo[0]
+        shadowSize = size
+    }
+
+    /**
+     * Fit an orthographic light frustum around the island's world-space
+     * bounds along the sun direction, then render terrain + entities into the
+     * depth-only shadow map. Returns false when no shadow map is available.
+     */
+    private fun renderShadowMap(ldx: Float, ldy: Float, ldz: Float): Boolean {
+        val prog = shadowProgram ?: return false
+        ensureShadowMap()
+        if (shadowFbo == 0) return false
+
+        updateLightVp(ldx, ldy, ldz)
+
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, shadowFbo)
+        GLES30.glViewport(0, 0, shadowSize, shadowSize)
+        GLES30.glDisable(GLES30.GL_BLEND)
+        GLES30.glEnable(GLES30.GL_DEPTH_TEST)
+        GLES30.glDepthFunc(GLES30.GL_LEQUAL)
+        GLES30.glDepthMask(true)
+        GLES30.glClear(GLES30.GL_DEPTH_BUFFER_BIT)
+
+        // Polygon offset as a second acne guard alongside the shader bias.
+        GLES30.glEnable(GLES30.GL_POLYGON_OFFSET_FILL)
+        GLES30.glPolygonOffset(2.5f, 4f)
+
+        prog.use()
+        Matrix.multiplyMM(shadowMvp, 0, lightVP, 0, model, 0)
+        prog.setMat4("uMvp", shadowMvp)
+
+        for (i in opaqueChunks.indices) opaqueChunks[i]?.draw()
+        entityMesh?.draw()
+
+        GLES30.glDisable(GLES30.GL_POLYGON_OFFSET_FILL)
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
+        GLES30.glViewport(0, 0, viewportW, viewportH)
+        return true
+    }
+
+    private fun updateLightVp(ldx: Float, ldy: Float, ldz: Float) {
+        val w = sim.world
+        val sizeX = w.sizeX.toFloat()
+        val sizeY = w.sizeY.toFloat()
+        val sizeZ = w.sizeZ.toFloat()
+
+        var minX = Float.MAX_VALUE
+        var minY = Float.MAX_VALUE
+        var minZ = Float.MAX_VALUE
+        var maxX = -Float.MAX_VALUE
+        var maxY = -Float.MAX_VALUE
+        var maxZ = -Float.MAX_VALUE
+        for (i in 0 until 8) {
+            cubeCorner[0] = if ((i and 1) == 0) 0f else sizeX
+            cubeCorner[1] = if ((i and 2) == 0) 0f else sizeY
+            cubeCorner[2] = if ((i and 4) == 0) 0f else sizeZ
+            cubeCorner[3] = 1f
+            Matrix.multiplyMV(cornerVec, 0, model, 0, cubeCorner, 0)
+            if (cornerVec[0] < minX) minX = cornerVec[0]
+            if (cornerVec[1] < minY) minY = cornerVec[1]
+            if (cornerVec[2] < minZ) minZ = cornerVec[2]
+            if (cornerVec[0] > maxX) maxX = cornerVec[0]
+            if (cornerVec[1] > maxY) maxY = cornerVec[1]
+            if (cornerVec[2] > maxZ) maxZ = cornerVec[2]
+        }
+
+        val cx = (minX + maxX) * 0.5f
+        val cy = (minY + maxY) * 0.5f
+        val cz = (minZ + maxZ) * 0.5f
+        val extentX = (maxX - minX) * 0.5f
+        val extentY = (maxY - minY) * 0.5f
+        val extentZ = (maxZ - minZ) * 0.5f
+        val radius = sqrt(extentX * extentX + extentY * extentY + extentZ * extentZ)
+            .coerceAtLeast(0.05f)
+
+        val lLen = sqrt(ldx * ldx + ldy * ldy + ldz * ldz).coerceAtLeast(1e-4f)
+        val lx = ldx / lLen
+        val ly = ldy / lLen
+        val lz = ldz / lLen
+
+        val dist = radius * 2.4f
+        val ex = cx + lx * dist
+        val ey = cy + ly * dist
+        val ez = cz + lz * dist
+        val upX: Float
+        val upY: Float
+        val upZ: Float
+        if (abs(ly) > 0.95f) {
+            upX = 0f; upY = 0f; upZ = 1f
+        } else {
+            upX = 0f; upY = 1f; upZ = 0f
+        }
+        Matrix.setLookAtM(lightView, 0, ex, ey, ez, cx, cy, cz, upX, upY, upZ)
+        val half = radius * 1.08f
+        Matrix.orthoM(lightProj, 0, -half, half, -half, half, 0.05f, dist + radius * 2.5f + 1f)
+        Matrix.multiplyMM(lightVP, 0, lightProj, 0, lightView, 0)
     }
 
     private fun drawReticle() {
@@ -485,6 +697,8 @@ class SceneRenderer(
         prog.setFloat("uWaterPass", 0f)
         prog.setVec3("uEmissive", 0.25f, 0.85f, 0.8f)
         prog.setFloat("uEmissiveBoost", 0.55f)
+        prog.setFloat("uHasShadow", 0f)
+        prog.setFloat("uShadowStrength", 0f)
         mesh.draw()
     }
 
@@ -572,24 +786,28 @@ class SceneRenderer(
     }
 
     private fun rebuildEntities(snap: com.simoria.simulation.SimTypes.SimSnapshot) {
-        val clouds = sim.cloudList().map {
-            VoxelEntityRenderer.CloudQuad(it.x, it.y, it.z, it.scale)
-        }
         val camp = snap.campfires.map { floatArrayOf(it.x, it.y, it.z) }
         val mesh = entityRenderer.buildEntityMesh(
             villagers = snap.villagers,
             animals = snap.animals,
             particles = snap.particles,
-            clouds = clouds,
             campfires = camp
         )
-        val existing = entityMesh
+        entityMesh = updateEntityMesh(entityMesh, mesh)
+
+        val puffs = sim.cloudList().map {
+            VoxelEntityRenderer.CloudPuff(it.x, it.y, it.z, it.scale)
+        }
+        cloudMesh = updateEntityMesh(cloudMesh, entityRenderer.buildCloudMesh(puffs))
+    }
+
+    private fun updateEntityMesh(existing: GLMesh?, mesh: VoxelMeshBuilder.MeshData): GLMesh {
         if (existing == null || existing.isEmpty) {
             existing?.delete()
-            entityMesh = GLMesh(mesh, dynamic = true)
-        } else {
-            existing.update(mesh)
+            return GLMesh(mesh, dynamic = true)
         }
+        existing.update(mesh)
+        return existing
     }
 
     // ------------------------------------------------------------------
@@ -722,29 +940,38 @@ class SceneRenderer(
     // ------------------------------------------------------------------
 
     private fun sampleLight(frame: Frame) {
+        // Each estimate is read independently — HDR-only fields can throw on
+        // ambient-intensity sessions and must not discard the rest.
         try {
             val light = frame.lightEstimate
-            val pixel = light.pixelIntensity
-            ambient = (pixel / 200f).coerceIn(0.25f, 1.25f)
-            val color = FloatArray(16)
-            light.getColorCorrection(color, 0)
-            lightColor[0] = color[0].coerceIn(0.6f, 1.4f)
-            lightColor[1] = color[5].coerceIn(0.6f, 1.4f)
-            lightColor[2] = color[10].coerceIn(0.6f, 1.4f)
-            val dir = light.environmentalHdrMainLightDirection
-            if (dir != null && dir.size >= 3) {
-                // ARCore light is in view space; flip Y so +Y is up in world-ish
-                lightDir[0] = dir[0]
-                lightDir[1] = -dir[1]
-                lightDir[2] = dir[2]
-                val len = kotlin.math.sqrt(
-                    lightDir[0] * lightDir[0] + lightDir[1] * lightDir[1] + lightDir[2] * lightDir[2]
-                )
-                if (len > 1e-3f) {
-                    lightDir[0] /= len
-                    lightDir[1] /= len
-                    lightDir[2] /= len
+            try {
+                val pixel = light.pixelIntensity
+                ambient = (pixel / 200f).coerceIn(0.30f, 1.25f)
+            } catch (_: Throwable) {
+            }
+            try {
+                val color = FloatArray(16)
+                light.getColorCorrection(color, 0)
+                lightColor[0] = color[0].coerceIn(0.7f, 1.35f)
+                lightColor[1] = color[5].coerceIn(0.7f, 1.35f)
+                lightColor[2] = color[10].coerceIn(0.7f, 1.35f)
+            } catch (_: Throwable) {
+            }
+            try {
+                val dir = light.environmentalHdrMainLightDirection
+                if (dir != null && dir.size >= 3) {
+                    // ARCore light is in view space; flip Y so +Y is up in world-ish
+                    val dirX = dir[0]
+                    val dirY = -dir[1]
+                    val dirZ = dir[2]
+                    val len = sqrt(dirX * dirX + dirY * dirY + dirZ * dirZ)
+                    if (len > 1e-3f) {
+                        lightDir[0] = dirX / len
+                        lightDir[1] = dirY / len
+                        lightDir[2] = dirZ / len
+                    }
                 }
+            } catch (_: Throwable) {
             }
         } catch (_: Exception) {
         }
@@ -913,15 +1140,28 @@ class SceneRenderer(
         deleteChunkMeshes()
         pendingFullRebuild = true
         entityMesh?.delete()
+        cloudMesh?.delete()
         reticleMesh?.delete()
         sceneProgram?.delete()
         cameraProgram?.delete()
         skyProgram?.delete()
+        shadowProgram?.delete()
         entityMesh = null
+        cloudMesh = null
         reticleMesh = null
         sceneProgram = null
         cameraProgram = null
         skyProgram = null
+        shadowProgram = null
+        if (shadowFbo != 0) {
+            GLES30.glDeleteFramebuffers(1, intArrayOf(shadowFbo), 0)
+            shadowFbo = 0
+        }
+        if (shadowTex != 0) {
+            GLES30.glDeleteTextures(1, intArrayOf(shadowTex), 0)
+            shadowTex = 0
+        }
+        shadowSize = 0
         if (cameraTexId >= 0) {
             GLES30.glDeleteTextures(1, intArrayOf(cameraTexId), 0)
             cameraTexId = -1

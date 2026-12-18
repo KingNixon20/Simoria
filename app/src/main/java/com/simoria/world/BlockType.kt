@@ -1,8 +1,11 @@
 package com.simoria.world
 
 /**
- * Palette of matte, softly pastel voxel materials used across the diorama.
+ * Palette of vibrant, sunlit matte voxel materials used across the diorama.
  * Colours are packed as 0xAARRGGBB and converted to float RGBA at mesh time.
+ *
+ * [isTerrain] marks natural landscape blocks. Terrain columns drive the
+ * smoothed terrain shading, while structures / flora / props stay crisp.
  */
 enum class BlockType(
     val id: Int,
@@ -12,45 +15,53 @@ enum class BlockType(
     val isLiquid: Boolean = false,
     val isFoliage: Boolean = false,
     val isResource: Boolean = false,
+    val isTerrain: Boolean = false,
     val emitsLight: Float = 0f
 ) {
     AIR(0, 0x00000000.toInt(), isSolid = false, isTransparent = true),
 
-    BEDROCK(1, 0xFF3A3F46.toInt()),
-    STONE(2, 0xFF7D848C.toInt()),
-    STONE_DARK(3, 0xFF5C636B.toInt()),
-    DIRT(4, 0xFF8C6239.toInt()),
-    DIRT_DARK(5, 0xFF6B4C35.toInt()),
-    GRASS(6, 0xFF7BA05B.toInt()),
-    GRASS_LIGHT(7, 0xFF8FB369.toInt()),
-    SAND(8, 0xFFC4B48A.toInt()),
-    SNOW(9, 0xFFF0F4F8.toInt()),
+    BEDROCK(1, 0xFF474C52.toInt(), isTerrain = true),
+    STONE(2, 0xFFA3A9AE.toInt(), isTerrain = true),
+    STONE_DARK(3, 0xFF767D85.toInt(), isTerrain = true),
+    DIRT(4, 0xFFA97242.toInt(), isTerrain = true),
+    DIRT_DARK(5, 0xFF855631.toInt(), isTerrain = true),
+    GRASS(6, 0xFF66B24A.toInt(), isTerrain = true),
+    GRASS_LIGHT(7, 0xFF86C95C.toInt(), isTerrain = true),
+    SAND(8, 0xFFF0D9A0.toInt(), isTerrain = true),
+    SNOW(9, 0xFFF4F8FC.toInt(), isTerrain = true),
 
-    WATER(10, 0x804FA8B8.toInt(), isSolid = false, isTransparent = true, isLiquid = true),
+    WATER(10, 0xFF1B6FD0.toInt(), isSolid = false, isTransparent = true, isLiquid = true),
 
-    WOOD(11, 0xFF8B5A3C.toInt()),
-    WOOD_DARK(12, 0xFF6B4226.toInt()),
-    LEAVES_PINE(13, 0xFF5F7A4A.toInt(), isFoliage = true),
-    LEAVES_OLIVE(14, 0xFF7A8B4A.toInt(), isFoliage = true),
-    LEAVES_AMBER(15, 0xFFB07A3A.toInt(), isFoliage = true),
+    WOOD(11, 0xFF9A6A43.toInt()),
+    WOOD_DARK(12, 0xFF6F4A2D.toInt()),
+    LEAVES_PINE(13, 0xFF2F7A45.toInt(), isFoliage = true),
+    LEAVES_OLIVE(14, 0xFF6AA046.toInt(), isFoliage = true),
+    LEAVES_AMBER(15, 0xFFD18F32.toInt(), isFoliage = true),
 
-    BERRY(16, 0xFFC45C5C.toInt(), isFoliage = true, isResource = true),
-    CROP(17, 0xFFD4A84A.toInt(), isResource = true),
-    ROCK(18, 0xFF6E747C.toInt()),
+    BERRY(16, 0xFFD84450.toInt(), isFoliage = true, isResource = true),
+    CROP(17, 0xFFE9C84F.toInt(), isResource = true),
+    ROCK(18, 0xFF90969D.toInt()),
 
-    CAMPFIRE(19, 0xFFE07A3A.toInt(), emitsLight = 1.2f),
-    EMBER(20, 0xFFFF9B4A.toInt(), emitsLight = 1.6f),
-    HUT_WALL(21, 0xFFA67C52.toInt()),
-    HUT_ROOF(22, 0xFF8B5A3C.toInt()),
-    TALL_GRASS(23, 0xFF8FB369.toInt(), isFoliage = true),
-    FLOWER(24, 0xFFD47A8C.toInt(), isFoliage = true),
+    CAMPFIRE(19, 0xFFF08432.toInt(), emitsLight = 1.2f),
+    EMBER(20, 0xFFFFB050.toInt(), emitsLight = 1.6f),
+    HUT_WALL(21, 0xFFD2A46E.toInt()),
+    HUT_ROOF(22, 0xFFB05A38.toInt()),
+    TALL_GRASS(23, 0xFF7FBD57.toInt(), isFoliage = true),
+    FLOWER(24, 0xFFE8798F.toInt(), isFoliage = true),
 
     // Biome / flora palette
-    GRASS_FOREST(25, 0xFF5C8447.toInt()),
-    SANDSTONE(26, 0xFFCDBB8A.toInt()),
-    CACTUS(27, 0xFF4F8A5C.toInt()),
-    FLOWER_YELLOW(28, 0xFFE3C64F.toInt(), isFoliage = true),
-    FLOWER_BLUE(29, 0xFF6C8FD6.toInt(), isFoliage = true);
+    GRASS_FOREST(25, 0xFF4C983F.toInt(), isTerrain = true),
+    SANDSTONE(26, 0xFFE6C98C.toInt(), isTerrain = true),
+    CACTUS(27, 0xFF4E9A62.toInt()),
+    FLOWER_YELLOW(28, 0xFFF2D25E.toInt(), isFoliage = true),
+    FLOWER_BLUE(29, 0xFF6F9BE8.toInt(), isFoliage = true),
+
+    // Settlement materials + compact bushes
+    PATH(30, 0xFFDCC18E.toInt(), isTerrain = true),
+    PLAZA(31, 0xFFC4B393.toInt(), isTerrain = true),
+    KEEP_STONE(32, 0xFF5A616C.toInt()),
+    KEEP_ROOF(33, 0xFF3F4C68.toInt()),
+    LEAVES_BUSH(34, 0xFF57A046.toInt(), isFoliage = true);
 
     companion object {
         private val byId = entries.associateBy { it.id }

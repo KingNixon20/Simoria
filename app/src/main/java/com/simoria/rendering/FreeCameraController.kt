@@ -25,8 +25,11 @@ class FreeCameraController {
     var distance: Float = DEFAULT_DISTANCE
         private set
 
-    /** Point the camera orbits around — the island's visual centre. */
-    val target = floatArrayOf(0f, 0.16f, 0f)
+    /** Point the camera orbits around — the settlement / island visual centre. */
+    val target = floatArrayOf(0f, 0.14f, 0f)
+
+    /** Portrait compensation applied on top of [distance] (set per aspect). */
+    private var fitScale = 1f
 
     var onTap: ((x: Float, y: Float) -> Unit)? = null
 
@@ -52,9 +55,10 @@ class FreeCameraController {
         val yaw = Math.toRadians(yawDeg.toDouble()).toFloat()
         val pitch = Math.toRadians(pitchDeg.toDouble()).toFloat()
         val cp = cos(pitch)
-        val eyeX = target[0] + distance * cp * sin(yaw)
-        val eyeY = target[1] + distance * sin(pitch)
-        val eyeZ = target[2] + distance * cp * cos(yaw)
+        val d = distance * fitScale
+        val eyeX = target[0] + d * cp * sin(yaw)
+        val eyeY = target[1] + d * sin(pitch)
+        val eyeZ = target[2] + d * cp * cos(yaw)
         Matrix.setLookAtM(
             out, 0,
             eyeX, eyeY, eyeZ,
@@ -64,17 +68,22 @@ class FreeCameraController {
     }
 
     fun projectionMatrix(out: FloatArray, aspect: Float) {
-        Matrix.perspectiveM(out, 0, FOV_DEG, aspect.coerceAtLeast(0.01f), NEAR, FAR)
+        val a = aspect.coerceAtLeast(0.01f)
+        // Portrait screens have a narrow horizontal FOV — pull the camera back
+        // so the whole diorama stays framed at the 3/4 tabletop angle.
+        fitScale = if (a < 1f) (1f / a).coerceIn(1f, 1.6f) else 1f
+        Matrix.perspectiveM(out, 0, FOV_DEG, a, NEAR, FAR)
     }
 
     companion object {
-        private const val FOV_DEG = 48f
+        private const val FOV_DEG = 46f
         private const val NEAR = 0.05f
-        private const val FAR = 120f
+        private const val FAR = 60f
 
-        private const val DEFAULT_YAW = 28f
-        private const val DEFAULT_PITCH = 26f
-        private const val DEFAULT_DISTANCE = 3.2f
+        /** Elevated 3/4 tabletop framing: ~34° pitch, centred on the keep. */
+        private const val DEFAULT_YAW = 32f
+        private const val DEFAULT_PITCH = 34f
+        private const val DEFAULT_DISTANCE = 3.35f
 
         const val MIN_DISTANCE = 0.75f
         const val MAX_DISTANCE = 16f

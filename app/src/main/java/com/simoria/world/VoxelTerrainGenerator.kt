@@ -1,20 +1,29 @@
 package com.simoria.world
 
 import kotlin.math.abs
+import kotlin.math.ceil
+import kotlin.math.cos
 import kotlin.math.floor
 import kotlin.math.min
+import kotlin.math.round
+import kotlin.math.sin
 import kotlin.math.sqrt
 
 /**
- * Seeded procedural voxel terrain generator for a large floating island.
+ * Seeded procedural voxel terrain generator for a large sunlit tabletop island.
  *
  *  - World is [COARSE_SIZE] coarse cells per axis at [RESOLUTION] fine blocks
- *    per cell → 176×48×176 fine blocks (~10× the previous area).
+ *    per cell → 176×48×176 fine blocks.
  *  - Three biomes driven by a low-frequency climate field:
- *      DESERT — sand, sandstone strata, cacti, desert blooms, rare acacia trees
+ *      DESERT — warm sand, sandstone strata, cacti, desert blooms, rare acacia trees
  *      MEADOW — lush grass, flowers, tall grass, berry bushes, crops, olive/amber trees
- *      FOREST — dark grass, dense pines, berry bushes, flowers
+ *      FOREST — rich dark grass, compact pines, berry bushes, flowers
  *    plus SHORE and PEAK (rock / snow) elevation bands.
+ *  - A flattened circular settlement is carved into the best central meadow
+ *    spot: dark stone keep at the centre, plaza ring + radial paths, campfire
+ *    pit, and a ring of small huts around it.
+ *  - Trees are compact tiered pines / small rounded canopies with fine-block
+ *    foliage, plus low rounded bushes — no oversized cube canopies.
  *  - Multi-octave value noise hills + wandering lake basins.
  *  - Soft circular island falloff (steep cut-away rim).
  *  - Layered strata (bedrock → stone/sandstone → dirt/sand → surface block).
@@ -51,7 +60,12 @@ class VoxelTerrainGenerator(
         val resources: List<ResourcePatch>,
         val waterLevel: Int,
         /** Per-column biome map, indexed [z][x] at fine-block resolution. */
-        val biomes: Array<Array<Biome>>
+        val biomes: Array<Array<Biome>>,
+        /** Centre of the settlement plaza (fine block coordinates). */
+        val settlementCenterX: Int,
+        val settlementCenterZ: Int,
+        /** Which hut ring slots already hold a hut. */
+        val hutSlots: BooleanArray
     ) {
         fun biomeAt(x: Float, z: Float): Biome {
             val ix = x.toInt().coerceIn(0, world.sizeX - 1)
@@ -150,6 +164,41 @@ class VoxelTerrainGenerator(
             }
         }
 
+        // --- Settlement site: flatten a circular plaza around the camp ----
+        val margin = (SETTLEMENT_RADIUS + FLATTEN_FALLOFF).toInt() + 2
+        val campSpot = findCampSpot(
+            heights, biome, sizeX, sizeZ, cx.toInt(), cz.toInt(), waterLevel, margin
+        )
+        val campX = campSpot[0]
+        val campZ = campSpot[1]
+        val settleX = campX + s / 2
+        val settleZ = campZ + s / 2
+        val campH = heights[campZ][campX]
+        val hasSettlement = campH > waterLevel + 2 &&
+            campH <= sizeY - (KEEP_WALL_HEIGHT + 8)
+
+        if (hasSettlement) {
+            val fadeEnd = SETTLEMENT_RADIUS + FLATTEN_FALLOFF
+            for (z in 0 until sizeZ) {
+                for (x in 0 until sizeX) {
+                    val dx = (x - settleX).toFloat()
+                    val dz = (z - settleZ).toFloat()
+                    val d = sqrt(dx * dx + dz * dz)
+                    if (d <= SETTLEMENT_RADIUS) {
+                        heights[z][x] = campH
+                        biome[z][x] = Biome.MEADOW
+                    } else if (d < fadeEnd) {
+                        val t = smoothstep(fadeEnd, SETTLEMENT_RADIUS, d)
+                        val h0 = heights[z][x]
+                        heights[z][x] = round(h0 + (campH - h0) * t)
+                            .toInt()
+                            .coerceIn(1, sizeY - 3)
+                        if (t > 0.45f) biome[z][x] = Biome.MEADOW
+                    }
+                }
+            }
+        }
+
         // --- Fill columns with strata --------------------------------------
         for (z in 0 until sizeZ) {
             for (x in 0 until sizeX) {
@@ -157,6 +206,11 @@ class VoxelTerrainGenerator(
                 val dz = z - cz
                 val dist = sqrt(dx * dx + dz * dz)
                 if (dist > islandRadius * 1.08f) continue // outside island → air
+
+                val dxS = (x - settleX).toFloat()
+                val dzS = (z - settleZ).toFloat()
+                val distSettle = sqrt(dxS * dxS + dzS * dzS)
+                val inSettlement = hasSettlement && distSettle <= SETTLEMENT_RADIUS
 
                 val h = heights[z][x]
                 val b = biome[z][x]
@@ -168,18 +222,21 @@ class VoxelTerrainGenerator(
                             noise.hash(x, y, z) < 0.08f -> BlockType.STONE_DARK
                             else -> BlockType.STONE
                         }
-                        y < h -> when (b) {
-                            Biome.SHORE -> BlockType.DIRT_DARK
-                            Biome.DESERT -> BlockType.SAND
+                        y < h -> when {
+                            inSettlement -> BlockType.DIRT
+                            b == Biome.SHORE -> BlockType.DIRT_DARK
+                            b == Biome.DESERT -> BlockType.SAND
                             else -> BlockType.DIRT
                         }
-                        y == h -> when (b) {
-                            Biome.SHORE -> if (h < waterLevel) BlockType.DIRT_DARK else BlockType.SAND
-                            Biome.DESERT -> BlockType.SAND
-                            Biome.FOREST -> BlockType.GRASS_FOREST
-                            Biome.PEAK -> if (h >= snowLine) BlockType.SNOW else BlockType.STONE
-                            Biome.MEADOW ->
+                        y == h -> when {
+                            inSettlement -> settlementSurface(distSettle, dxS, dzS)
+                            b == Biome.SHORE -> if (h < waterLevel) BlockType.DIRT_DARK else BlockType.SAND
+                            b == Biome.DESERT -> BlockType.SAND
+                            b == Biome.FOREST -> BlockType.GRASS_FOREST
+                            b == Biome.PEAK -> if (h >= snowLine) BlockType.SNOW else BlockType.STONE
+                            b == Biome.MEADOW ->
                                 if (noise.hash(x, 99, z) < 0.22f) BlockType.GRASS_LIGHT else BlockType.GRASS
+                            else -> BlockType.GRASS
                         }
                         else -> BlockType.AIR
                     }
@@ -202,6 +259,11 @@ class VoxelTerrainGenerator(
 
         for (z in 1 until sizeZ - 1) {
             for (x in 1 until sizeX - 1) {
+                if (hasSettlement) {
+                    val dxS = (x - settleX).toFloat()
+                    val dzS = (z - settleZ).toFloat()
+                    if (sqrt(dxS * dxS + dzS * dzS) < SETTLEMENT_RADIUS + 2f) continue
+                }
                 val h = heights[z][x]
                 val b = biome[z][x]
                 val surface = world.getBlock(x, h, z)
@@ -210,7 +272,7 @@ class VoxelTerrainGenerator(
                 val r = rng.nextFloat()
                 when (b) {
                     Biome.FOREST -> when {
-                        r < 0.024f && h < sizeY - 10 * s -> {
+                        r < 0.020f && h < sizeY - 12 -> {
                             val style = if (rng.nextFloat() < 0.78f) {
                                 TreeSpec.Style.PINE
                             } else {
@@ -218,12 +280,13 @@ class VoxelTerrainGenerator(
                             }
                             placeTreeAt(world, trees, x, h + 1, z, style, s, rng)
                         }
-                        r < 0.028f -> plantBerry(world, resources, x, h + 1, z, s)
-                        r < 0.040f -> placeCluster(world, x, h + 1, z, BlockType.TALL_GRASS, s)
-                        r < 0.046f -> plantFlower(world, x, h + 1, z, s, rng)
+                        r < 0.034f -> placeBush(world, x, h + 1, z, rng)
+                        r < 0.037f -> plantBerry(world, resources, x, h + 1, z, s)
+                        r < 0.052f -> placeCluster(world, x, h + 1, z, BlockType.TALL_GRASS, 1)
+                        r < 0.060f -> plantFlower(world, x, h + 1, z, rng)
                     }
                     Biome.MEADOW -> when {
-                        r < 0.006f && h < sizeY - 10 * s -> {
+                        r < 0.006f && h < sizeY - 12 -> {
                             val style = if (rng.nextFloat() < 0.45f) {
                                 TreeSpec.Style.OLIVE
                             } else {
@@ -231,16 +294,17 @@ class VoxelTerrainGenerator(
                             }
                             placeTreeAt(world, trees, x, h + 1, z, style, s, rng)
                         }
-                        r < 0.010f -> plantBerry(world, resources, x, h + 1, z, s)
-                        r < 0.030f -> placeCluster(world, x, h + 1, z, BlockType.TALL_GRASS, s)
-                        r < 0.050f -> plantFlower(world, x, h + 1, z, s, rng)
-                        r < 0.053f -> plantCrop(world, resources, x, h + 1, z, s)
+                        r < 0.016f -> placeBush(world, x, h + 1, z, rng)
+                        r < 0.019f -> plantBerry(world, resources, x, h + 1, z, s)
+                        r < 0.030f -> placeCluster(world, x, h + 1, z, BlockType.TALL_GRASS, 1)
+                        r < 0.042f -> plantFlower(world, x, h + 1, z, rng)
+                        r < 0.045f -> plantCrop(world, resources, x, h + 1, z, s)
                     }
                     Biome.DESERT -> when {
-                        r < 0.012f && h < sizeY - 8 * s -> placeCactus(world, x, h + 1, z, s, rng)
-                        r < 0.018f -> plantRock(world, resources, x, h + 1, z, s)
-                        r < 0.019f -> plantFlower(world, x, h + 1, z, s, rng) // desert bloom
-                        r < 0.0196f && h < sizeY - 10 * s ->
+                        r < 0.010f && h < sizeY - 10 -> placeCactus(world, x, h + 1, z, s, rng)
+                        r < 0.016f -> plantRock(world, resources, x, h + 1, z, s)
+                        r < 0.022f -> plantFlower(world, x, h + 1, z, rng) // desert bloom
+                        r < 0.0228f && h < sizeY - 12 ->
                             placeTreeAt(world, trees, x, h + 1, z, TreeSpec.Style.AMBER, s, rng)
                     }
                     Biome.PEAK -> if (surface == BlockType.STONE && r < 0.006f) {
@@ -253,61 +317,100 @@ class VoxelTerrainGenerator(
             }
         }
 
-        // --- Small starting camp on a flat meadow / forest spot ------------
-        val campSpot = findCampSpot(heights, biome, sizeX, sizeZ, cx.toInt(), cz.toInt(), waterLevel)
-        val campX = campSpot[0]
-        val campZ = campSpot[1]
-        val campY = heights[campZ][campX] + 1
-        if (campY in 2 * s until sizeY - 5 * s) {
-            // Campfire: s×s×s base (one lit block + stone) with a matching
-            // ember column above — same silhouette, many more blocks.
-            for (dx in 0 until s) {
-                for (dy in 0 until s) {
-                    for (dz in 0 until s) {
-                        val bx = campX + dx
-                        val by = campY + dy
-                        val bz = campZ + dz
-                        val type = if (dx == 0 && dy == 0 && dz == 0) BlockType.CAMPFIRE else BlockType.STONE_DARK
-                        world.setBlock(bx, by, bz, type)
-                    }
-                }
-            }
-            for (dx in 0 until s) {
-                for (dy in 0 until s) {
-                    for (dz in 0 until s) {
-                        val bx = campX + dx
-                        val by = campY + s + dy
-                        val bz = campZ + dz
-                        world.setBlock(bx, by, bz, BlockType.EMBER)
+        // --- Settlement structures: keep, plaza campfire, ring of huts -----
+        val hutSlots = BooleanArray(HUT_SLOT_COUNT)
+        if (hasSettlement) {
+            val baseY = campH + 1
+            placeKeep(world, settleX, baseY, settleZ)
+
+            // Campfire pit on the plaza in front of the keep
+            val fx = settleX
+            val fz = settleZ + 6
+            for (dx in -1..1) {
+                for (dz in -1..1) {
+                    if (dx == 0 && dz == 0) {
+                        world.setBlock(fx, baseY, fz, BlockType.CAMPFIRE)
+                    } else {
+                        world.setBlock(fx + dx, baseY, fz + dz, BlockType.STONE_DARK)
                     }
                 }
             }
 
-            // Hut: 2×2 coarse footprint (2s × 2s), 2s tall walls, 4s × 4s roof.
-            val hx = campX + 3 * s
-            val hz = campZ + 2 * s
-            val hy = if (hx in 0 until sizeX && hz in 0 until sizeZ) {
-                val hh = heights[hz][hx] + 1
-                if (hh in 1 until sizeY - 5 * s && hh > waterLevel) hh else -1
-            } else {
-                -1
-            }
-            if (hy > 0) {
-                for (cdx in 0..1) {
-                    for (cdz in 0..1) {
-                        fillBox(world, hx + cdx * s, hy, hz + cdz * s, s, 2 * s, s, BlockType.HUT_WALL)
-                    }
-                }
-                for (cdx in -1..2) {
-                    for (cdz in -1..2) {
-                        fillBox(world, hx + cdx * s, hy + 2 * s, hz + cdz * s, s, s, s, BlockType.HUT_ROOF)
-                    }
-                }
+            // Ring of shelters around the keep (last two slots stay open for
+            // villagers to expand into during BUILD_SHELTER)
+            for (slot in 0 until HUT_SLOT_COUNT - 2) {
+                val ang = slot * (2.0 * Math.PI / HUT_SLOT_COUNT).toFloat()
+                val hx = settleX + round(cos(ang) * HUT_RING_RADIUS).toInt()
+                val hz = settleZ + round(sin(ang) * HUT_RING_RADIUS).toInt()
+                placeHut(world, hx, baseY, hz)
+                hutSlots[slot] = true
             }
         }
 
         world.rebuildHeightMap()
-        return GenerationResult(world, trees, resources, waterLevel, biome)
+        return GenerationResult(
+            world, trees, resources, waterLevel, biome,
+            settleX, settleZ, hutSlots
+        )
+    }
+
+    /**
+     * Ground surface inside the settlement disc: stone plaza with a path ring,
+     * radial spokes out to the hut ring and a perimeter border ring.
+     */
+    private fun settlementSurface(dist: Float, dx: Float, dz: Float): BlockType {
+        if (dist <= PLAZA_RADIUS) {
+            if (dist > 9.2f) return BlockType.PATH
+            if (dist in 6.3f..7.1f) return BlockType.PATH
+            return BlockType.PLAZA
+        }
+        val step = (2.0 * Math.PI / HUT_SLOT_COUNT).toFloat()
+        for (i in 0 until HUT_SLOT_COUNT) {
+            val a = i * step
+            val ca = cos(a)
+            val sa = sin(a)
+            val proj = dx * ca + dz * sa
+            if (proj < 8.8f || proj > 13.6f) continue
+            val perp = abs(-dx * sa + dz * ca)
+            if (perp <= 0.95f) return BlockType.PATH
+        }
+        if (dist in 19.4f..20.6f) return BlockType.PATH
+        return if (((dx.toInt() + dz.toInt()) and 1) == 0) {
+            BlockType.GRASS
+        } else {
+            BlockType.GRASS_LIGHT
+        }
+    }
+
+    private fun placeKeep(world: TerrainWorld, cx: Int, baseY: Int, cz: Int) {
+        val half = KEEP_HALF
+        val wallH = KEEP_WALL_HEIGHT
+        for (dy in 0 until wallH) {
+            for (dx in -half..half) {
+                for (dz in -half..half) {
+                    world.setBlock(cx + dx, baseY + dy, cz + dz, BlockType.KEEP_STONE)
+                }
+            }
+        }
+        // Roof deck with crenellated parapet (alternating merlons)
+        for (dx in -half..half) {
+            for (dz in -half..half) {
+                val edge = abs(dx) == half || abs(dz) == half
+                if (edge) {
+                    if (((dx + dz) and 1) == 0) {
+                        world.setBlock(cx + dx, baseY + wallH, cz + dz, BlockType.KEEP_STONE)
+                    }
+                } else {
+                    world.setBlock(cx + dx, baseY + wallH, cz + dz, BlockType.KEEP_ROOF)
+                }
+            }
+        }
+        // Slate spire
+        world.setBlock(cx, baseY + wallH + 1, cz, BlockType.KEEP_ROOF)
+        world.setBlock(cx, baseY + wallH + 2, cz, BlockType.KEEP_ROOF)
+        // Timber doorway facing +Z (toward the campfire)
+        world.setBlock(cx, baseY, cz + half, BlockType.WOOD_DARK)
+        world.setBlock(cx, baseY + 1, cz + half, BlockType.WOOD_DARK)
     }
 
     private fun findCampSpot(
@@ -317,13 +420,15 @@ class VoxelTerrainGenerator(
         sizeZ: Int,
         cx: Int,
         cz: Int,
-        waterLevel: Int
+        waterLevel: Int,
+        margin: Int
     ): IntArray {
-        var bestX = cx.coerceIn(2, sizeX - 3)
-        var bestZ = cz.coerceIn(2, sizeZ - 3)
+        val lo = margin.coerceAtLeast(2)
+        var bestX = cx.coerceIn(lo, (sizeX - lo - 1).coerceAtLeast(lo))
+        var bestZ = cz.coerceIn(lo, (sizeZ - lo - 1).coerceAtLeast(lo))
         var bestScore = Float.MAX_VALUE
-        for (z in 2 until sizeZ - 2 step 2) {
-            for (x in 2 until sizeX - 2 step 2) {
+        for (z in lo until sizeZ - lo step 2) {
+            for (x in lo until sizeX - lo step 2) {
                 val b = biome[z][x]
                 if (b != Biome.MEADOW && b != Biome.FOREST) continue
                 val h = heights[z][x]
@@ -354,7 +459,11 @@ class VoxelTerrainGenerator(
         s: Int,
         rng: Rng
     ) {
-        val trunk = (3 + rng.nextInt(3)) * s
+        val trunk = if (style == TreeSpec.Style.PINE) {
+            4 + rng.nextInt(3)
+        } else {
+            3 + rng.nextInt(2)
+        }
         placeTree(world, x, y, z, trunk, style, s)
         trees += TreeSpec(x, z, y, trunk, style)
     }
@@ -401,12 +510,12 @@ class VoxelTerrainGenerator(
         }
     }
 
+    /** Flowers are single fine blocks — intentional colour accents, not cubes. */
     private fun plantFlower(
         world: TerrainWorld,
         x: Int,
         y: Int,
         z: Int,
-        s: Int,
         rng: Rng
     ) {
         val type = when (rng.nextInt(3)) {
@@ -414,7 +523,21 @@ class VoxelTerrainGenerator(
             1 -> BlockType.FLOWER_YELLOW
             else -> BlockType.FLOWER_BLUE
         }
-        placeCluster(world, x, y, z, type, s)
+        placeCluster(world, x, y, z, type, 1)
+    }
+
+    private fun placeBush(world: TerrainWorld, x: Int, y: Int, z: Int, rng: Rng) {
+        val radius = 1.15f + rng.nextFloat() * 0.55f
+        val r2 = radius * radius
+        for (dy in 0..1) {
+            val layerR2 = if (dy == 1) r2 * 0.45f else r2
+            for (dx in -2..2) {
+                for (dz in -2..2) {
+                    if (dx * dx + dz * dz > layerR2) continue
+                    fillBoxIfAir(world, x + dx, y + dy, z + dz, 1, 1, 1, BlockType.LEAVES_BUSH)
+                }
+            }
+        }
     }
 
     private fun placeCactus(
@@ -425,31 +548,26 @@ class VoxelTerrainGenerator(
         s: Int,
         rng: Rng
     ) {
-        val height = (2 + rng.nextInt(3)) * s
+        val height = 3 + rng.nextInt(3)
         fillBox(world, x, y, z, s, height, s, BlockType.CACTUS)
-        if (rng.nextFloat() < 0.55f) {
-            val armY = y + ((height / 2) / s) * s
+        if (rng.nextFloat() < 0.6f) {
+            val armY = y + 1 + rng.nextInt((height - 1).coerceAtLeast(1))
+            val ax: Int
+            val az: Int
             when (rng.nextInt(4)) {
-                0 -> {
-                    fillBox(world, x + s, armY, z, s, s, s, BlockType.CACTUS)
-                    fillBox(world, x + s, armY + s, z, s, s, s, BlockType.CACTUS)
-                }
-                1 -> {
-                    fillBox(world, x - s, armY, z, s, s, s, BlockType.CACTUS)
-                    fillBox(world, x - s, armY + s, z, s, s, s, BlockType.CACTUS)
-                }
-                2 -> {
-                    fillBox(world, x, armY, z + s, s, s, s, BlockType.CACTUS)
-                    fillBox(world, x, armY + s, z + s, s, s, s, BlockType.CACTUS)
-                }
-                else -> {
-                    fillBox(world, x, armY, z - s, s, s, s, BlockType.CACTUS)
-                    fillBox(world, x, armY + s, z - s, s, s, s, BlockType.CACTUS)
-                }
+                0 -> { ax = x + s; az = z }
+                1 -> { ax = x - 1; az = z }
+                2 -> { ax = x; az = z + s }
+                else -> { ax = x; az = z - 1 }
             }
+            fillBoxIfAir(world, ax, armY, az, 1, 2, 1, BlockType.CACTUS)
         }
     }
 
+    /**
+     * Compact tree at fine-block resolution: 2×2 trunk plus either tapered
+     * pine tiers or a small rounded canopy centred on the trunk.
+     */
     private fun placeTree(
         world: TerrainWorld,
         x: Int,
@@ -460,40 +578,52 @@ class VoxelTerrainGenerator(
         s: Int
     ) {
         for (i in 0 until trunkHeight) {
-            fillBox(
-                world, x, y + i, z,
-                s, 1, s,
-                if (i == 0) BlockType.WOOD_DARK else BlockType.WOOD
-            )
+            val trunkType = if (i == 0) BlockType.WOOD_DARK else BlockType.WOOD
+            for (dx in 0 until s) {
+                for (dz in 0 until s) {
+                    world.setBlock(x + dx, y + i, z + dz, trunkType)
+                }
+            }
         }
         val top = y + trunkHeight
-        val leaf = when (style) {
-            TreeSpec.Style.PINE -> BlockType.LEAVES_PINE
-            TreeSpec.Style.OLIVE -> BlockType.LEAVES_OLIVE
-            TreeSpec.Style.AMBER -> BlockType.LEAVES_AMBER
-        }
+        val half = s * 0.5f
+
         when (style) {
             TreeSpec.Style.PINE -> {
-                for (layer in 0..3) {
-                    val r = 2 - layer / 2
-                    val ly = top - s + layer * s
-                    for (dx in -r..r) {
-                        for (dz in -r..r) {
-                            if (abs(dx) + abs(dz) <= r + 1) {
-                                fillBoxIfAir(world, x + dx * s, ly, z + dz * s, s, s, s, leaf)
-                            }
+                // Tapered tiers, widest at the bottom and narrowing to a tip
+                val radii = floatArrayOf(3.1f, 2.4f, 1.7f, 1.05f, 0.5f)
+                val base = top - 2
+                for (layer in radii.indices) {
+                    val r = radii[layer]
+                    val limit = ceil(r).toInt()
+                    val ly = base + layer
+                    for (dx in -limit..limit + 1) {
+                        val ox = dx + 0.5f - half
+                        for (dz in -limit..limit + 1) {
+                            val oz = dz + 0.5f - half
+                            if (ox * ox + oz * oz > r * r) continue
+                            fillBoxIfAir(world, x + dx, ly, z + dz, 1, 1, 1, BlockType.LEAVES_PINE)
                         }
                     }
                 }
             }
             else -> {
-                for (dx in -2..2) {
-                    for (dy in -1..2) {
-                        for (dz in -2..2) {
-                            val d2 = dx * dx + dy * dy * 1.4f + dz * dz
-                            if (d2 <= 6.2f) {
-                                fillBoxIfAir(world, x + dx * s, top + (dy - 1) * s, z + dz * s, s, s, s, leaf)
-                            }
+                // Small rounded canopy
+                val leaf = if (style == TreeSpec.Style.OLIVE) {
+                    BlockType.LEAVES_OLIVE
+                } else {
+                    BlockType.LEAVES_AMBER
+                }
+                val r = 2.5f
+                val r2 = r * r
+                for (dy in -2..2) {
+                    val oy = dy * 1.15f
+                    for (dx in -3..4) {
+                        val ox = dx + 0.5f - half
+                        for (dz in -3..4) {
+                            val oz = dz + 0.5f - half
+                            if (ox * ox + oy * oy + oz * oz > r2) continue
+                            fillBoxIfAir(world, x + dx, top + dy, z + dz, 1, 1, 1, leaf)
                         }
                     }
                 }
@@ -505,7 +635,7 @@ class VoxelTerrainGenerator(
         /** Fine-voxel multiplier per axis over the coarse grid. */
         const val RESOLUTION = 2
 
-        /** Coarse grid per axis — 88 × 2 = 176 fine blocks (~10× the old area). */
+        /** Coarse grid per axis — 88 × 2 = 176 fine blocks. */
         const val COARSE_SIZE = 88
         const val COARSE_HEIGHT = 24
 
@@ -514,6 +644,15 @@ class VoxelTerrainGenerator(
 
         /** Terrain relief in coarse cells above the water line. */
         private const val HILL_AMPLITUDE = 12f
+
+        // --- Settlement layout (fine blocks, relative to plaza centre) -----
+        const val HUT_SLOT_COUNT = 8
+        const val HUT_RING_RADIUS = 14.5f
+        const val SETTLEMENT_RADIUS = 21f
+        private const val FLATTEN_FALLOFF = 6f
+        private const val PLAZA_RADIUS = 10.5f
+        private const val KEEP_HALF = 3
+        private const val KEEP_WALL_HEIGHT = 8
 
         fun smoothstep(edge0: Float, edge1: Float, x: Float): Float {
             val denom = (edge1 - edge0).takeIf { it != 0f } ?: 1f
@@ -552,6 +691,37 @@ class VoxelTerrainGenerator(
                             world.setBlock(bx, by, bz, BlockType.AIR)
                         }
                     }
+                }
+            }
+        }
+
+        /**
+         * Compact ring shelter: 5×5 timber-framed walls with a stepped
+         * three-layer roof. Shared by world generation and villager building.
+         */
+        fun placeHut(world: TerrainWorld, hx: Int, baseY: Int, hz: Int) {
+            for (dy in 0 until 3) {
+                for (dx in -2..2) {
+                    for (dz in -2..2) {
+                        val corner = abs(dx) == 2 && abs(dz) == 2 && dy < 2
+                        val type = if (corner) BlockType.WOOD_DARK else BlockType.HUT_WALL
+                        world.setBlock(hx + dx, baseY + dy, hz + dz, type)
+                    }
+                }
+            }
+            for (dx in -3..3) {
+                for (dz in -3..3) {
+                    world.setBlock(hx + dx, baseY + 3, hz + dz, BlockType.HUT_ROOF)
+                }
+            }
+            for (dx in -2..2) {
+                for (dz in -2..2) {
+                    world.setBlock(hx + dx, baseY + 4, hz + dz, BlockType.HUT_ROOF)
+                }
+            }
+            for (dx in -1..1) {
+                for (dz in -1..1) {
+                    world.setBlock(hx + dx, baseY + 5, hz + dz, BlockType.HUT_ROOF)
                 }
             }
         }

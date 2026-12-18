@@ -38,7 +38,7 @@ private val Cyan = Color(0xFF4FA8B8)
 private val Sage = Color(0xFF8FB369)
 private val Amber = Color(0xFFE0A060)
 private val SoftWhite = Color(0xFFF0F4F8)
-private val Obsidian = Color(0x99_0B0D10)
+private val Obsidian = Color(0x88_0B0D10)
 
 /**
  * Tiny, semi-transparent corner HUD.
@@ -65,21 +65,21 @@ fun HudOverlay(
         Column(
             modifier = Modifier
                 .align(Alignment.TopCenter)
-                .padding(top = 22.dp),
+                .padding(top = 14.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
             DayMeter(
                 phase = dayPhase,
                 modifier = Modifier
-                    .width(88.dp)
-                    .height(3.dp)
+                    .width(64.dp)
+                    .height(2.dp)
             )
-            Spacer(Modifier.height(8.dp))
+            Spacer(Modifier.height(5.dp))
             Text(
                 text = if (isPlaced || freeMode) "V$villagerCount  ·  A$animalCount  ·  T$treesAlive" else "SURFACE",
-                color = SoftWhite.copy(alpha = 0.55f),
-                fontSize = 9.sp,
-                letterSpacing = 2.4.sp,
+                color = SoftWhite.copy(alpha = 0.50f),
+                fontSize = 8.sp,
+                letterSpacing = 2.0.sp,
                 fontWeight = FontWeight.Light
             )
         }
@@ -88,38 +88,38 @@ fun HudOverlay(
         if (freeMode) {
             Text(
                 text = "Swipe to orbit · Pinch to zoom · Tap the island",
-                color = SoftWhite.copy(alpha = 0.32f),
-                fontSize = 9.sp,
-                letterSpacing = 1.1.sp,
+                color = SoftWhite.copy(alpha = 0.28f),
+                fontSize = 8.sp,
+                letterSpacing = 1.0.sp,
                 textAlign = TextAlign.Center,
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
-                    .padding(bottom = 28.dp)
-                    .fillMaxWidth(0.86f)
+                    .padding(bottom = 18.dp)
+                    .fillMaxWidth(0.78f)
             )
         } else if (!isPlaced) {
             Text(
                 text = statusHint,
                 color = SoftWhite.copy(alpha = 0.42f),
-                fontSize = 11.sp,
-                letterSpacing = 1.2.sp,
-                textAlign = TextAlign.Center,
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .padding(bottom = 130.dp)
-                    .fillMaxWidth(0.82f)
-            )
-        } else {
-            Text(
-                text = "Pinch to scale · Twist to rotate · Tap to nudge",
-                color = SoftWhite.copy(alpha = 0.28f),
-                fontSize = 9.sp,
+                fontSize = 10.sp,
                 letterSpacing = 1.1.sp,
                 textAlign = TextAlign.Center,
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
-                    .padding(bottom = 28.dp)
-                    .fillMaxWidth(0.86f)
+                    .padding(bottom = 104.dp)
+                    .fillMaxWidth(0.78f)
+            )
+        } else {
+            Text(
+                text = "Pinch to scale · Twist to rotate · Tap to nudge",
+                color = SoftWhite.copy(alpha = 0.26f),
+                fontSize = 8.sp,
+                letterSpacing = 1.0.sp,
+                textAlign = TextAlign.Center,
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(bottom = 18.dp)
+                    .fillMaxWidth(0.78f)
             )
         }
 
@@ -127,8 +127,8 @@ fun HudOverlay(
         Row(
             modifier = Modifier
                 .align(Alignment.BottomEnd)
-                .padding(18.dp),
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                .padding(12.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             MinimalButton(
@@ -194,11 +194,11 @@ private fun MinimalButton(
     val interaction = remember { MutableInteractionSource() }
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(4.dp)
+        verticalArrangement = Arrangement.spacedBy(3.dp)
     ) {
         Box(
             modifier = Modifier
-                .size(44.dp)
+                .size(38.dp)
                 .clip(CircleShape)
                 .background(Obsidian)
                 .border(0.5.dp, tint.copy(alpha = 0.4f), CircleShape)
@@ -212,15 +212,15 @@ private fun MinimalButton(
             Text(
                 text = glyph,
                 color = tint.copy(alpha = 0.92f),
-                fontSize = 13.sp,
+                fontSize = 12.sp,
                 fontWeight = FontWeight.Medium
             )
         }
         Text(
             text = label,
-            color = SoftWhite.copy(alpha = 0.38f),
-            fontSize = 7.sp,
-            letterSpacing = 1.5.sp
+            color = SoftWhite.copy(alpha = 0.34f),
+            fontSize = 6.5.sp,
+            letterSpacing = 1.2.sp
         )
     }
 }

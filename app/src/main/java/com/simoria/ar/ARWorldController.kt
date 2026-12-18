@@ -125,17 +125,28 @@ class ARWorldController(private val context: Context) {
 
         return try {
             val newSession = Session(context).also { s ->
-                val config = Config(s).apply {
+                fun buildConfig(mode: Config.LightEstimationMode) = Config(s).apply {
                     planeFindingMode = Config.PlaneFindingMode.HORIZONTAL
                     focusMode = Config.FocusMode.AUTO
                     updateMode = Config.UpdateMode.LATEST_CAMERA_IMAGE
-                    lightEstimationMode = Config.LightEstimationMode.AMBIENT_INTENSITY
+                    lightEstimationMode = mode
                     try {
                         depthMode = Config.DepthMode.DISABLED
                     } catch (_: Throwable) {
                     }
                 }
-                s.configure(config)
+                // Prefer full environmental HDR light estimation so the sun
+                // direction / colour track the real room; fall back to ambient
+                // intensity on devices without HDR support.
+                val hdrOk = try {
+                    s.configure(buildConfig(Config.LightEstimationMode.ENVIRONMENTAL_HDR))
+                    true
+                } catch (_: Throwable) {
+                    false
+                }
+                if (!hdrOk) {
+                    s.configure(buildConfig(Config.LightEstimationMode.AMBIENT_INTENSITY))
+                }
             }
             session = newSession
             tracking = Tracking.READY

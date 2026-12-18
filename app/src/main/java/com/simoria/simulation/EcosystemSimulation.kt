@@ -12,8 +12,11 @@ import com.simoria.world.BlockType
 import com.simoria.world.TerrainWorld
 import com.simoria.world.VoxelTerrainGenerator
 import com.simoria.world.VoxelTerrainGenerator.Biome
+import kotlin.math.atan2
 import kotlin.math.cos
+import kotlin.math.round
 import kotlin.math.sin
+import kotlin.math.sqrt
 
 /**
  * Fixed-tick ecosystem simulation for the floating voxel diorama.
@@ -68,6 +71,9 @@ class EcosystemSimulation(
 
     val world: TerrainWorld get() = gen.world
 
+    /** Hut ring slots that already hold a shelter (villagers fill the rest). */
+    private var builtHutSlots: BooleanArray = gen.hutSlots.copyOf()
+
     private val villagers = ArrayList<VillagerAI>()
     private val animals = ArrayList<AnimalAI>()
     private val resources = ArrayList<ResourceNode>()
@@ -109,6 +115,7 @@ class EcosystemSimulation(
         seed = newSeed
         gen = VoxelTerrainGenerator(newSeed)
             .generate(DEFAULT_ISLAND, DEFAULT_HEIGHT, DEFAULT_ISLAND)
+        builtHutSlots = gen.hutSlots.copyOf()
         villagers.clear()
         animals.clear()
         resources.clear()
@@ -165,15 +172,14 @@ class EcosystemSimulation(
             }
         }
 
-        // Villagers gather around the starting camp
+        // Villagers start on the settlement plaza around the keep
         val scale = VoxelTerrainGenerator.RESOLUTION.toFloat()
-        val camp = campfires.firstOrNull()
-        val homeX = camp?.x ?: cx
-        val homeZ = camp?.z ?: cz
+        val homeX = gen.settlementCenterX.toFloat()
+        val homeZ = gen.settlementCenterZ.toFloat()
         val villagerCount = 10
         repeat(villagerCount) { i ->
             val ang = i * 2.1f
-            val rad = (4f + rng.nextFloat() * 10f) * scale
+            val rad = (4f + rng.nextFloat() * 1.25f) * scale
             val vx = homeX + cos(ang) * rad
             val vz = homeZ + sin(ang) * rad
             val vy = w.walkSurfaceY(vx.toInt().coerceIn(0, w.sizeX - 1), vz.toInt().coerceIn(0, w.sizeZ - 1))
@@ -217,6 +223,10 @@ class EcosystemSimulation(
         repeat(160) {
             val x = (3 + rng.nextFloat() * (w.sizeX - 6)).toInt().coerceIn(0, w.sizeX - 1)
             val z = (3 + rng.nextFloat() * (w.sizeZ - 6)).toInt().coerceIn(0, w.sizeZ - 1)
+            val dxs = (x - gen.settlementCenterX).toFloat()
+            val dzs = (z - gen.settlementCenterZ).toFloat()
+            val settleR = VoxelTerrainGenerator.SETTLEMENT_RADIUS + 3f
+            if (dxs * dxs + dzs * dzs < settleR * settleR) return@repeat
             if (gen.biomeAt(x.toFloat(), z.toFloat()) !in biomes) return@repeat
             val surfY = w.surfaceY(x, z)
             if (surfY <= w.waterLevel) return@repeat
@@ -235,14 +245,14 @@ class EcosystemSimulation(
         val w = gen.world
         val scale = VoxelTerrainGenerator.RESOLUTION.toFloat()
         val span = w.sizeX.toFloat()
-        val spanScale = span / 56f // speed relative to the original island width
-        repeat(18) {
+        repeat(14) {
             clouds += Cloud(
                 x = rng.nextFloat() * w.sizeX,
                 z = rng.nextFloat() * w.sizeZ,
-                y = w.sizeY * (0.85f + rng.nextFloat() * 0.22f),
-                scale = span * (0.045f + rng.nextFloat() * 0.075f),
-                speed = (0.25f + rng.nextFloat() * 0.45f) * scale * spanScale,
+                // Small puffs hovering well above the highest terrain
+                y = w.waterLevel + 26f + rng.nextFloat() * 8f,
+                scale = span * (0.016f + rng.nextFloat() * 0.012f),
+                speed = 0.6f + rng.nextFloat() * 0.9f,
                 seed = rng.nextFloat() * 100f
             )
         }
@@ -378,8 +388,8 @@ class EcosystemSimulation(
 
         // --- Clouds + fireflies ----------------------------------------
         clouds.forEach { c ->
-            c.x += c.speed * dt * 1.6f
-            if (c.x > w.sizeX + 4f * scale) c.x = -4f * scale
+            c.x += c.speed * dt
+            if (c.x > w.sizeX + 6f) c.x = -6f
         }
         val night = nightFactor(timeOfDay)
         fireflies.forEach { f ->
@@ -449,26 +459,37 @@ class EcosystemSimulation(
         }
     }
 
+    /**
+     * Snap a villager-built shelter onto the next free slot of the village
+     * ring around the keep — no random scattered hut blocks.
+     */
     private fun placeHutBlock(x: Int, z: Int) {
         val w = gen.world
-        val s = VoxelTerrainGenerator.RESOLUTION
-        val y = w.walkSurfaceY(x.coerceIn(0, w.sizeX - 1), z.coerceIn(0, w.sizeZ - 1)).toInt()
-        if (y <= 0 || y >= w.sizeY - s) return
-        var placed = false
-        for (dx in 0 until s) {
-            for (dz in 0 until s) {
-                for (dy in 0 until s) {
-                    val bx = (x + dx).coerceIn(1, w.sizeX - 2)
-                    val bz = (z + dz).coerceIn(1, w.sizeZ - 2)
-                    val by = y + dy
-                    if (by >= w.sizeY - 1 || !w.isAir(bx, by, bz)) continue
-                    val block = if (rng.nextFloat() < 0.65f) BlockType.HUT_WALL else BlockType.HUT_ROOF
-                    w.setBlock(bx, by, bz, block)
-                    placed = true
-                }
-            }
-        }
-        if (placed) terrainListeners.forEach { it(TerrainMutated(x, y, z, BlockType.HUT_WALL)) }
+        val cx = gen.settlementCenterX
+        val cz = gen.settlementCenterZ
+        val dx = (x - cx).toFloat()
+        val dz = (z - cz).toFloat()
+        val dist = sqrt(dx * dx + dz * dz)
+        if (dist > 26f) return
+
+        val slotCount = VoxelTerrainGenerator.HUT_SLOT_COUNT
+        val step = (2.0 * Math.PI / slotCount).toFloat()
+        var slot = round(atan2(dz, dx) / step).toInt()
+        slot = ((slot % slotCount) + slotCount) % slotCount
+        if (builtHutSlots[slot]) return
+
+        val ang = slot * step
+        val hx = cx + round(cos(ang) * VoxelTerrainGenerator.HUT_RING_RADIUS).toInt()
+        val hz = cz + round(sin(ang) * VoxelTerrainGenerator.HUT_RING_RADIUS).toInt()
+        val baseY = w.walkSurfaceY(
+            hx.coerceIn(0, w.sizeX - 1),
+            hz.coerceIn(0, w.sizeZ - 1)
+        ).toInt()
+        if (baseY <= 0 || baseY >= w.sizeY - 8) return
+
+        VoxelTerrainGenerator.placeHut(w, hx, baseY, hz)
+        builtHutSlots[slot] = true
+        terrainListeners.forEach { it(TerrainMutated(hx, baseY, hz, BlockType.HUT_WALL)) }
     }
 
     /** Tap interaction: nudge nearest entity or drop a berry resource. */
@@ -593,24 +614,22 @@ class EcosystemSimulation(
         }
 
         val particles = buildList {
-            val scale = VoxelTerrainGenerator.RESOLUTION.toFloat()
-            val half = scale * 0.5f
-            // Campfire embers
+            // Campfire embers — small warm sparks above the fire block
             campfires.forEach { c ->
                 repeat(4) { i ->
                     val t = (System.nanoTime() * 1e-9f + i * 0.37f) % 1f
-                    val rise = t * 1.4f * scale
+                    val rise = t * 1.8f
                     val flicker = 0.7f + 0.3f * kotlin.math.sin(t * 20f + i)
                     add(
                         SimTypes.ParticleSnapshot(
-                            x = c.x + half + sin(t * 6f + i) * 0.18f * scale,
-                            y = c.y + scale + rise,
-                            z = c.z + half + cos(t * 5f + i) * 0.18f * scale,
+                            x = c.x + 0.5f + sin(t * 6f + i) * 0.16f,
+                            y = c.y + 1.1f + rise,
+                            z = c.z + 0.5f + cos(t * 5f + i) * 0.16f,
                             r = 1f,
                             g = 0.55f + 0.25f * flicker,
                             b = 0.2f,
                             a = (1f - t) * 0.85f,
-                            size = (0.12f + 0.1f * (1f - t)) * scale
+                            size = 0.16f + 0.14f * (1f - t)
                         )
                     )
                 }
@@ -629,7 +648,7 @@ class EcosystemSimulation(
                             g = 0.95f,
                             b = 0.55f,
                             a = nf * twinkle * 0.9f,
-                            size = (0.1f + 0.05f * twinkle) * scale
+                            size = 0.12f + 0.08f * twinkle
                         )
                     )
                 }

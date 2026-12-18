@@ -5,47 +5,49 @@ import com.simoria.simulation.SimTypes.AnimalSnapshot
 import com.simoria.simulation.SimTypes.ParticleSnapshot
 import com.simoria.simulation.SimTypes.VillagerSnapshot
 import com.simoria.world.VoxelMeshBuilder
-import com.simoria.world.VoxelTerrainGenerator
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.sin
 
 /**
- * Builds and draws miniature voxel entities — villagers (blocky pawns built
- * from small cubes), animals (voxel silhouettes), campfire flames, clouds,
- * and particles.
+ * Builds miniature voxel entities — villagers (blocky pawns built from small
+ * cubes), animals (voxel silhouettes), campfire flames and particles — plus
+ * the separate soft cloud-puff mesh.
  *
  * Entity geometry is rebuilt every frame from interpolated sim snapshots.
  * All boxes are appended to one [VoxelMeshBuilder.BoxBatch] so per-frame
- * rebuilds stay cheap despite the higher voxel detail.
+ * rebuilds stay cheap. Clouds live in their own mesh so they never enter
+ * the shadow pass and can be drawn last with soft alpha.
  */
 class VoxelEntityRenderer {
 
-    // Cloth / fur palettes (muted, Theoria-style)
+    // Cloth / fur palettes (warm, sunlit earthen tones)
     private val villagerCloths = arrayOf(
-        floatArrayOf(0.62f, 0.42f, 0.34f),
-        floatArrayOf(0.36f, 0.48f, 0.58f),
-        floatArrayOf(0.55f, 0.52f, 0.38f),
-        floatArrayOf(0.48f, 0.36f, 0.48f),
-        floatArrayOf(0.42f, 0.55f, 0.42f)
+        floatArrayOf(0.78f, 0.46f, 0.32f),
+        floatArrayOf(0.34f, 0.52f, 0.68f),
+        floatArrayOf(0.72f, 0.64f, 0.38f),
+        floatArrayOf(0.58f, 0.40f, 0.56f),
+        floatArrayOf(0.40f, 0.62f, 0.44f)
     )
 
-    private val skinColor = floatArrayOf(0.86f, 0.72f, 0.58f)
-    private val hairColor = floatArrayOf(0.28f, 0.22f, 0.18f)
-    private val legColor = floatArrayOf(0.28f, 0.24f, 0.22f)
-    private val emberColor = floatArrayOf(1f, 0.55f, 0.22f)
-    private val flameCore = floatArrayOf(1f, 0.82f, 0.45f)
+    private val skinColor = floatArrayOf(0.92f, 0.76f, 0.60f)
+    private val hairColor = floatArrayOf(0.30f, 0.22f, 0.16f)
+    private val legColor = floatArrayOf(0.32f, 0.26f, 0.22f)
+    private val emberColor = floatArrayOf(1f, 0.58f, 0.22f)
+    private val flameCore = floatArrayOf(1f, 0.86f, 0.48f)
+
+    private val cloudLight = floatArrayOf(0.99f, 0.99f, 1.0f, 0.94f)
+    private val cloudShade = floatArrayOf(0.90f, 0.94f, 1.0f, 0.90f)
 
     /**
-     * Assemble a full entity batch: villagers + animals + particles + clouds.
-     * Returns one merged mesh in island-local space.
+     * Assemble the opaque entity batch: villagers + animals + campfire
+     * flames + particles. Returns one merged mesh in island-local space.
      */
     fun buildEntityMesh(
         villagers: List<VillagerSnapshot>,
         animals: List<AnimalSnapshot>,
         particles: List<ParticleSnapshot>,
-        clouds: List<CloudQuad>,
         campfires: List<FloatArray>
     ): VoxelMeshBuilder.MeshData {
         val batch = VoxelMeshBuilder.BoxBatch(256)
@@ -53,10 +55,16 @@ class VoxelEntityRenderer {
         villagers.forEach { addVillager(batch, it) }
         animals.forEach { addAnimal(batch, it) }
         campfires.forEach { addCampfireGlow(batch, it[0], it[1], it[2]) }
-        clouds.forEach { addCloud(batch, it) }
         particles.forEach { p ->
             if (p.a > 0.02f) addParticle(batch, p)
         }
+        return batch.toMesh()
+    }
+
+    /** Soft low-poly cloud puffs, drawn after the world with alpha blending. */
+    fun buildCloudMesh(clouds: List<CloudPuff>): VoxelMeshBuilder.MeshData {
+        val batch = VoxelMeshBuilder.BoxBatch(64)
+        clouds.forEach { addCloud(batch, it) }
         return batch.toMesh()
     }
 
@@ -110,39 +118,39 @@ class VoxelEntityRenderer {
 
         when (a.kind) {
             AnimalKind.SHEEP -> {
-                body = floatArrayOf(0.92f, 0.90f, 0.84f)
+                body = floatArrayOf(0.94f, 0.92f, 0.86f)
                 leg = floatArrayOf(0.45f, 0.40f, 0.36f)
                 head = floatArrayOf(0.55f, 0.50f, 0.46f)
                 lengthCols = 3; bodyRows = 2; legRows = 1
             }
             AnimalKind.DEER -> {
-                body = floatArrayOf(0.72f, 0.55f, 0.38f)
-                leg = floatArrayOf(0.48f, 0.38f, 0.28f)
-                head = floatArrayOf(0.70f, 0.55f, 0.38f)
+                body = floatArrayOf(0.78f, 0.58f, 0.38f)
+                leg = floatArrayOf(0.50f, 0.38f, 0.28f)
+                head = floatArrayOf(0.75f, 0.58f, 0.38f)
                 lengthCols = 3; bodyRows = 2; legRows = 2
             }
             AnimalKind.WOLF -> {
-                body = floatArrayOf(0.42f, 0.44f, 0.48f)
+                body = floatArrayOf(0.44f, 0.46f, 0.52f)
                 leg = floatArrayOf(0.28f, 0.30f, 0.34f)
-                head = floatArrayOf(0.38f, 0.40f, 0.44f)
+                head = floatArrayOf(0.40f, 0.42f, 0.46f)
                 lengthCols = 3; bodyRows = 2; legRows = 1
             }
             AnimalKind.FOX -> {
-                body = floatArrayOf(0.72f, 0.38f, 0.28f)
-                leg = floatArrayOf(0.35f, 0.24f, 0.20f)
-                head = floatArrayOf(0.78f, 0.42f, 0.30f)
+                body = floatArrayOf(0.80f, 0.42f, 0.28f)
+                leg = floatArrayOf(0.36f, 0.24f, 0.20f)
+                head = floatArrayOf(0.84f, 0.46f, 0.30f)
                 lengthCols = 2; bodyRows = 1; legRows = 1
             }
             AnimalKind.RABBIT -> {
-                body = floatArrayOf(0.80f, 0.72f, 0.62f)
+                body = floatArrayOf(0.84f, 0.76f, 0.64f)
                 leg = floatArrayOf(0.52f, 0.44f, 0.36f)
-                head = floatArrayOf(0.84f, 0.76f, 0.66f)
+                head = floatArrayOf(0.88f, 0.80f, 0.68f)
                 lengthCols = 2; bodyRows = 1; legRows = 1
             }
             AnimalKind.CAMEL -> {
-                body = floatArrayOf(0.80f, 0.68f, 0.46f)
-                leg = floatArrayOf(0.62f, 0.52f, 0.36f)
-                head = floatArrayOf(0.76f, 0.64f, 0.44f)
+                body = floatArrayOf(0.84f, 0.70f, 0.46f)
+                leg = floatArrayOf(0.64f, 0.52f, 0.36f)
+                head = floatArrayOf(0.80f, 0.66f, 0.44f)
                 lengthCols = 4; bodyRows = 2; legRows = 3
             }
         }
@@ -204,31 +212,41 @@ class VoxelEntityRenderer {
         put(0f, headY - 0.1f, -ozHead, 0.35f, 0.35f, 0.4f, leg)
     }
 
+    /** Small flame body sitting on top of a campfire block. */
     private fun addCampfireGlow(batch: VoxelMeshBuilder.BoxBatch, x: Float, y: Float, z: Float) {
-        val s = VoxelTerrainGenerator.RESOLUTION.toFloat()
-        val cx = x + s * 0.5f
-        val cz = z + s * 0.5f
-        val top = y + s * 2f
-        batch.addBox(cx, top + 0.35f, cz, 0.5f, 0.35f, 0.5f, emberColor, ao = 1.15f)
-        batch.addBox(cx, top + 0.62f, cz, 0.24f, 0.28f, 0.24f, flameCore, ao = 1.2f)
+        val cx = x + 0.5f
+        val cz = z + 0.5f
+        val base = y + 1.0f
+        batch.addBox(cx, base + 0.28f, cz, 0.55f, 0.55f, 0.55f, emberColor, ao = 1.1f)
+        batch.addBox(cx, base + 0.66f, cz, 0.28f, 0.32f, 0.28f, flameCore, ao = 1.15f)
     }
 
-    private fun addCloud(batch: VoxelMeshBuilder.BoxBatch, c: CloudQuad) {
+    /**
+     * Stylised layered puff: a flattened shaded base with three overlapping
+     * soft tops. Small enough to read as a miniature cloud, drawn well above
+     * the landscape.
+     */
+    private fun addCloud(batch: VoxelMeshBuilder.BoxBatch, c: CloudPuff) {
+        val s = c.scale
         batch.addBox(
             c.x, c.y, c.z,
-            c.scale * 1.8f, c.scale * 0.45f, c.scale * 1.1f,
-            floatArrayOf(0.96f, 0.97f, 0.98f, 0.82f),
-            ao = 1f
+            s * 2.2f, s * 0.52f, s * 1.4f,
+            cloudShade, ao = 1f
         )
         batch.addBox(
-            c.x + c.scale * 0.6f, c.y + c.scale * 0.18f, c.z - c.scale * 0.2f,
-            c.scale * 1.1f, c.scale * 0.38f, c.scale * 0.9f,
-            floatArrayOf(0.94f, 0.96f, 0.98f, 0.78f)
+            c.x - s * 0.52f, c.y + s * 0.34f, c.z,
+            s * 1.25f, s * 0.58f, s * 1.08f,
+            cloudLight, ao = 1f
         )
         batch.addBox(
-            c.x - c.scale * 0.55f, c.y + c.scale * 0.12f, c.z + c.scale * 0.15f,
-            c.scale * 0.9f, c.scale * 0.35f, c.scale * 0.8f,
-            floatArrayOf(0.92f, 0.95f, 0.97f, 0.75f)
+            c.x + s * 0.50f, c.y + s * 0.30f, c.z - s * 0.10f,
+            s * 1.15f, s * 0.50f, s * 1.0f,
+            cloudLight, ao = 1f
+        )
+        batch.addBox(
+            c.x + s * 0.04f, c.y + s * 0.58f, c.z + s * 0.06f,
+            s * 1.0f, s * 0.44f, s * 0.92f,
+            cloudLight, ao = 1f
         )
     }
 
@@ -240,7 +258,7 @@ class VoxelEntityRenderer {
         )
     }
 
-    data class CloudQuad(
+    data class CloudPuff(
         val x: Float,
         val y: Float,
         val z: Float,
