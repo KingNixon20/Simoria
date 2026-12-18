@@ -138,6 +138,8 @@ class EcosystemSimulation(
 
     init {
         populateFromGeneration()
+        spawnAmbience()
+        ambienceSpawned = true
         captureSnapshot()
         prevVillagers = nextVillagers
         prevAnimals = nextAnimals
@@ -166,6 +168,8 @@ class EcosystemSimulation(
         nextResourceId = 100
         waterFlowAccum = 0f
         populateFromGeneration()
+        spawnAmbience()
+        ambienceSpawned = true
         tick = 0
         captureSnapshot()
         prevVillagers = nextVillagers
@@ -183,7 +187,7 @@ class EcosystemSimulation(
         val w = gen.world
         val scale = OBJECT_RANGE_SCALE
         val span = w.sizeX.toFloat()
-        repeat(14) {
+        repeat(12) {
             clouds += Cloud(
                 x = rng.nextFloat() * w.sizeX,
                 z = rng.nextFloat() * w.sizeZ,
@@ -233,12 +237,18 @@ class EcosystemSimulation(
      * Spawn one element particle high above the tapped column. It falls under
      * gravity and edits the terrain where it lands.
      */
-    fun spawnElementParticle(element: CreateElement, x: Float, z: Float, groundY: Float) {
+    fun spawnElementParticle(
+        element: CreateElement,
+        x: Float,
+        z: Float,
+        groundY: Float,
+        spread: Float = 11.5f
+    ) {
         if (!element.isParticle) return
         if (elementParticles.size >= MAX_ELEMENT_PARTICLES) return
         val w = gen.world
-        val px = (x + (rng.nextFloat() - 0.5f) * 4.4f).coerceIn(1f, w.sizeX - 2f)
-        val pz = (z + (rng.nextFloat() - 0.5f) * 4.4f).coerceIn(1f, w.sizeZ - 2f)
+        val px = (x + (rng.nextFloat() - 0.5f) * 2f * spread).coerceIn(1f, w.sizeX - 2f)
+        val pz = (z + (rng.nextFloat() - 0.5f) * 2f * spread).coerceIn(1f, w.sizeZ - 2f)
         val spawnY = (maxOf(groundY + 8f, (w.sizeY - 7).toFloat()) + rng.nextFloat() * 2f)
             .coerceAtMost(w.sizeY - 1f)
         elementParticles += ElementParticle(px, spawnY, pz, 0f, element)
@@ -911,9 +921,7 @@ class EcosystemSimulation(
         val elevation = sin(sunAngle)
         val azimuth = cos(sunAngle)
 
-        val daylight = SimTypes.smoothstep(
-            SimTypes.lerp(-0.15f, 0.25f, elevation * 0.5f + 0.5f)
-        )
+        val daylight = SimTypes.smoothstep(((elevation + 0.12f) / 0.30f).coerceIn(0f, 1f))
 
         // Warm morning/evening vs cool noon
         val warm = 1f - kotlin.math.abs(elevation)
@@ -950,7 +958,7 @@ class EcosystemSimulation(
 
     private fun nightFactor(phase: Float): Float {
         val elevation = sin((phase - 0.25f) * 2f * Math.PI.toFloat())
-        return (1f - SimTypes.smoothstep(SimTypes.lerp(-0.1f, 0.2f, elevation))).coerceIn(0f, 1f)
+        return SimTypes.smoothstep(((-elevation + 0.10f) / 0.28f).coerceIn(0f, 1f))
     }
 
     private fun dist2(x0: Float, z0: Float, x1: Float, z1: Float): Float {

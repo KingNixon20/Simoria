@@ -6,6 +6,8 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -28,12 +30,15 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -72,6 +77,8 @@ fun HudOverlay(
     statusHint: String,
     createMode: Boolean,
     selectedElement: CreateElement,
+    brushSize: Int,
+    onBrushSizeChange: (Int) -> Unit,
     onResetAnchor: () -> Unit,
     onRegenerate: () -> Unit,
     onCycleSpeed: () -> Unit,
@@ -215,6 +222,19 @@ fun HudOverlay(
             }
         }
 
+        // --- Brush size slider (right edge, create mode only) --------------
+        if (createMode) {
+            VerticalBrushSlider(
+                value = brushSize,
+                min = CreateElement.MIN_BRUSH,
+                max = CreateElement.MAX_BRUSH,
+                onValueChange = onBrushSizeChange,
+                modifier = Modifier
+                    .align(Alignment.CenterEnd)
+                    .padding(end = 8.dp)
+            )
+        }
+
         // --- Bottom-end controls -------------------------------------------
         Row(
             modifier = Modifier
@@ -242,6 +262,98 @@ fun HudOverlay(
                 onClick = onResetAnchor
             )
         }
+    }
+}
+
+@Composable
+private fun VerticalBrushSlider(
+    value: Int,
+    min: Int,
+    max: Int,
+    onValueChange: (Int) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val range = (max - min).coerceAtLeast(1)
+    val fraction = ((value - min).toFloat() / range).coerceIn(0f, 1f)
+    Column(
+        modifier = modifier
+            .width(38.dp)
+            .height(196.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.SpaceBetween
+    ) {
+        Text(
+            text = "BRUSH",
+            color = SoftWhite.copy(alpha = 0.34f),
+            fontSize = 5.5.sp,
+            letterSpacing = 1.0.sp
+        )
+        Box(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .padding(vertical = 4.dp)
+                .pointerInput(min, max) {
+                    val trackHeight = size.height.toFloat().coerceAtLeast(1f)
+                    fun update(y: Float) {
+                        val f = (1f - y / trackHeight).coerceIn(0f, 1f)
+                        val v = min + kotlin.math.round(f * (max - min)).toInt()
+                        onValueChange(v.coerceIn(min, max))
+                    }
+                    awaitEachGesture {
+                        val down = awaitFirstDown(requireUnconsumed = false)
+                        update(down.position.y)
+                        down.consume()
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            val change = event.changes
+                                .firstOrNull { it.id == down.id } ?: break
+                            if (!change.pressed) break
+                            update(change.position.y)
+                            change.consume()
+                        }
+                    }
+                },
+            contentAlignment = Alignment.Center
+        ) {
+            Canvas(modifier = Modifier.fillMaxSize()) {
+                val cx = size.width / 2f
+                val inset = 10.dp.toPx()
+                val top = inset
+                val bottom = size.height - inset
+                val trackW = 2.dp.toPx()
+                val thumbY = bottom - fraction * (bottom - top)
+                drawRoundRect(
+                    color = SoftWhite.copy(alpha = 0.16f),
+                    topLeft = Offset(cx - trackW / 2f, top),
+                    size = Size(trackW, (bottom - top).coerceAtLeast(1f)),
+                    cornerRadius = CornerRadius(trackW / 2f)
+                )
+                drawRoundRect(
+                    color = SandTint.copy(alpha = 0.85f),
+                    topLeft = Offset(cx - trackW / 2f, thumbY),
+                    size = Size(trackW, (bottom - thumbY).coerceAtLeast(1f)),
+                    cornerRadius = CornerRadius(trackW / 2f)
+                )
+                val thumbR = 3.2.dp.toPx() + fraction * 3.6.dp.toPx()
+                drawCircle(
+                    color = SandTint,
+                    radius = thumbR,
+                    center = Offset(cx, thumbY)
+                )
+                drawCircle(
+                    color = Color(0x880B0D10),
+                    radius = thumbR * 0.42f,
+                    center = Offset(cx, thumbY)
+                )
+            }
+        }
+        Text(
+            text = value.toString(),
+            color = SandTint.copy(alpha = 0.80f),
+            fontSize = 7.sp,
+            fontWeight = FontWeight.Medium
+        )
     }
 }
 

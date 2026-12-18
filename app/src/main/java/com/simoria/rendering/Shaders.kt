@@ -193,13 +193,13 @@ void main() {
     vec3 rd = normalize(vRayDir);
     float h = clamp(rd.y * 0.5 + 0.5, 0.0, 1.0);
 
-    vec3 zenith  = uSkyTint * 0.62 + vec3(0.06, 0.12, 0.22);
-    vec3 horizon = uSkyTint * 1.02 + vec3(0.14, 0.10, 0.06);
+    vec3 zenith  = uSkyTint * vec3(0.34, 0.60, 1.05);
+    vec3 horizon = mix(uSkyTint, vec3(1.0, 0.98, 0.92), 0.35) + vec3(0.04, 0.03, 0.02);
     vec3 col = mix(horizon, zenith, smoothstep(0.02, 0.62, h));
 
     // Ground-side haze so the lower hemisphere is not a hard cut
     if (rd.y < 0.0) {
-        vec3 ground = uSkyTint * 0.40 + vec3(0.08, 0.10, 0.08);
+        vec3 ground = uSkyTint * vec3(0.55, 0.65, 0.75);
         col = mix(col, ground, smoothstep(0.0, -0.35, rd.y));
     }
 

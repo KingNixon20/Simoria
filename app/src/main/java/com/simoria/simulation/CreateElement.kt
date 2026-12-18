@@ -14,5 +14,11 @@ enum class CreateElement(val isParticle: Boolean, val label: String) {
     WATER(true, "WATER"),
     SAPLING(false, "SAPLING"),
     ANIMAL(false, "ANIMALS"),
-    HUMAN(false, "HUMANS")
+    HUMAN(false, "HUMANS");
+
+    companion object {
+        const val MIN_BRUSH = 1
+        const val MAX_BRUSH = 10
+        const val DEFAULT_BRUSH = 4
+    }
 }

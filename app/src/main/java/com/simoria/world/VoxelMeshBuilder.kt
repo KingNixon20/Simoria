@@ -745,6 +745,17 @@ object VoxelMeshBuilder {
             color: FloatArray,
             ao: Float = 1f
         ) {
+            val a = if (color.size > 3) color[3] else 1f
+            addBox(cx, cy, cz, sx, sy, sz, color[0], color[1], color[2], a, ao)
+        }
+
+        fun addBox(
+            cx: Float, cy: Float, cz: Float,
+            sx: Float, sy: Float, sz: Float,
+            r: Float, g: Float, b: Float,
+            a: Float = 1f,
+            ao: Float = 1f
+        ) {
             val neededVerts = vertSize + 24 * FLOATS_PER_VERTEX
             if (neededVerts > verts.size) {
                 verts = verts.copyOf(maxOf(neededVerts, verts.size * 2))
@@ -760,8 +771,6 @@ object VoxelMeshBuilder {
             val x0 = cx - hx; val x1 = cx + hx
             val y0 = cy - hy; val y1 = cy + hy
             val z0 = cz - hz; val z1 = cz + hz
-            val r = color[0]; val g = color[1]; val b = color[2]
-            val a = if (color.size > 3) color[3] else 1f
 
             // +Y
             addFace(0f, 1f, 0f, x0, y1, z1, x1, y1, z1, x1, y1, z0, x0, y1, z0, r, g, b, a, ao)

@@ -74,20 +74,16 @@ class SceneRenderer(
         /** Larger budget while the initial world mesh streams in. */
         private const val FULL_REBUILD_BUDGET = 8
 
-        /** Particles spawned per tap / per second while dragging in create mode. */
-        private const val TAP_BURST = 12
-        private const val DRAG_SPAWN_RATE = 70f
-
         /** Directional shadow map resolution (square). */
         private const val SHADOW_MAP_SIZE = 1024
 
         /** How much of the direct sun is occluded inside cast shadows. */
         private const val SHADOW_STRENGTH = 0.80f
 
-        /** Opaque daylight background — never dark/muddy when the feed lapses. */
-        private const val CLEAR_R = 0.80f
-        private const val CLEAR_G = 0.86f
-        private const val CLEAR_B = 0.92f
+        /** Opaque blue-sky background — never dark/muddy when the feed lapses. */
+        private const val CLEAR_R = 0.55f
+        private const val CLEAR_G = 0.74f
+        private const val CLEAR_B = 0.93f
     }
 
     private val freeMode: Boolean get() = freeCam != null
@@ -162,6 +158,7 @@ class SceneRenderer(
 
     private val entityRenderer = VoxelEntityRenderer()
     private var entityFrame = 0
+    private var cloudFrame = 1
 
     // Pending tap in view space
     @Volatile
@@ -174,6 +171,8 @@ class SceneRenderer(
     private var createMode = false
     @Volatile
     private var createElement = CreateElement.SAND
+    @Volatile
+    private var brushLevel = CreateElement.DEFAULT_BRUSH
     @Volatile
     private var createTapX = Float.NaN
     @Volatile
@@ -216,6 +215,11 @@ class SceneRenderer(
     fun setCreateElement(element: CreateElement) {
         createElement = element
         createSpawnAccum = 0f
+    }
+
+    /** Create-mode brush size 1..10: particles dispensed at once + spread. */
+    fun setBrushSize(level: Int) {
+        brushLevel = level.coerceIn(CreateElement.MIN_BRUSH, CreateElement.MAX_BRUSH)
     }
 
     fun enqueueCreateTap(x: Float, y: Float) {
@@ -586,16 +590,15 @@ class SceneRenderer(
         prog.setFloat("uEmissiveBoost", 0.25f)
         for (i in waterChunks.indices) waterChunks[i]?.draw()
 
-        // Soft cloud puffs last: blended, no depth write, no shadow lookup
+        // Solid white micro-voxel clouds last: depth-written, no shadow lookup
         prog.setFloat("uWaterPass", 0f)
         prog.setFloat("uAlpha", 1f)
         prog.setVec3("uEmissive", 0f, 0f, 0f)
         prog.setFloat("uEmissiveBoost", 0f)
         prog.setFloat("uHasShadow", 0f)
         prog.setFloat("uShadowStrength", 0f)
-        GLES30.glDepthMask(false)
-        cloudMesh?.draw()
         GLES30.glDepthMask(true)
+        cloudMesh?.draw()
 
         if (hasShadow) {
             GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
@@ -867,10 +870,14 @@ class SceneRenderer(
         )
         entityMesh = updateEntityMesh(entityMesh, mesh)
 
-        val puffs = sim.cloudList().map {
-            VoxelEntityRenderer.CloudPuff(it.x, it.y, it.z, it.scale)
+        // Clouds drift slowly — refresh their voxel mesh at half the entity rate
+        cloudFrame = (cloudFrame + 1) and 1
+        if (cloudFrame == 0 || cloudMesh == null) {
+            val puffs = sim.cloudList().map {
+                VoxelEntityRenderer.CloudPuff(it.x, it.y, it.z, it.scale, it.seed)
+            }
+            cloudMesh = updateEntityMesh(cloudMesh, entityRenderer.buildCloudMesh(puffs))
         }
-        cloudMesh = updateEntityMesh(cloudMesh, entityRenderer.buildCloudMesh(puffs))
     }
 
     private fun updateEntityMesh(existing: GLMesh?, mesh: VoxelMeshBuilder.MeshData): GLMesh {
@@ -1092,6 +1099,10 @@ class SceneRenderer(
             return
         }
         val elem = createElement
+        val brush = brushLevel
+        val burst = 4 + brush * 2
+        val spawnRate = 20f + brush * 12f
+        val spread = 1.5f + brush * 2.5f
 
         val tx = createTapX
         val ty = createTapY
@@ -1101,8 +1112,8 @@ class SceneRenderer(
             val hit = screenToTerrain(tx, ty)
             if (hit != null) {
                 if (elem.isParticle) {
-                    repeat(TAP_BURST) {
-                        sim.spawnElementParticle(elem, hit[0], hit[2], hit[1])
+                    repeat(burst) {
+                        sim.spawnElementParticle(elem, hit[0], hit[2], hit[1], spread)
                     }
                 } else {
                     sim.placeCreateObject(elem, hit[0], hit[2], hit[1])
@@ -1119,13 +1130,13 @@ class SceneRenderer(
         if (createDragActive && elem.isParticle) {
             val hit = screenToTerrain(createDragX, createDragY)
             if (hit != null) {
-                createSpawnAccum += dt * DRAG_SPAWN_RATE
+                createSpawnAccum += dt * spawnRate
                 var count = kotlin.math.floor(createSpawnAccum).toInt()
-                if (count > 6) count = 6
+                if (count > 10) count = 10
                 if (count > 0) {
                     createSpawnAccum -= count
                     repeat(count) {
-                        sim.spawnElementParticle(elem, hit[0], hit[2], hit[1])
+                        sim.spawnElementParticle(elem, hit[0], hit[2], hit[1], spread)
                     }
                 }
             }

@@ -84,6 +84,7 @@ class MainActivity : ComponentActivity() {
     private var speedIndex by mutableIntStateOf(SPEED_1X)
     private var createMode by mutableStateOf(false)
     private var selectedElement by mutableStateOf(CreateElement.SAND)
+    private var brushSize by mutableIntStateOf(CreateElement.DEFAULT_BRUSH)
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -156,6 +157,7 @@ class MainActivity : ComponentActivity() {
         }
 
         renderer.setCreateMode(createMode, selectedElement)
+        renderer.setBrushSize(brushSize)
 
         val root = FrameLayout(this)
 
@@ -198,7 +200,7 @@ class MainActivity : ComponentActivity() {
                             .pointerInput(freeMode, isPlaced, createMode, selectedElement) {
                                 if (createMode && (isPlaced || freeMode)) {
                                     awaitEachGesture {
-                                        val down = awaitFirstDown(requireUnconsumed = false)
+                                        val down = awaitFirstDown(requireUnconsumed = true)
                                         val startX = down.position.x
                                         val startY = down.position.y
                                         val pouring = selectedElement.isParticle
@@ -271,9 +273,17 @@ class MainActivity : ComponentActivity() {
                             statusHint = statusHint,
                             createMode = createMode,
                             selectedElement = selectedElement,
+                            brushSize = brushSize,
+                            onBrushSizeChange = { level ->
+                                if (level != brushSize) {
+                                    brushSize = level
+                                    renderer.setBrushSize(level)
+                                }
+                            },
                             onCreateToggle = {
                                 createMode = !createMode
                                 renderer.setCreateMode(createMode, selectedElement)
+        renderer.setBrushSize(brushSize)
                                 synth.playTone(
                                     if (createMode) 440f else 294f,
                                     durationMs = 180,

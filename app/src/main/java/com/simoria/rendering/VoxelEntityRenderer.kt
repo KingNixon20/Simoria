@@ -37,9 +37,6 @@ class VoxelEntityRenderer {
     private val emberColor = floatArrayOf(1f, 0.58f, 0.22f)
     private val flameCore = floatArrayOf(1f, 0.86f, 0.48f)
 
-    private val cloudLight = floatArrayOf(0.99f, 0.99f, 1.0f, 0.94f)
-    private val cloudShade = floatArrayOf(0.90f, 0.94f, 1.0f, 0.90f)
-
     /**
      * Assemble the opaque entity batch: villagers + animals + campfire
      * flames + particles. Returns one merged mesh in island-local space.
@@ -222,32 +219,70 @@ class VoxelEntityRenderer {
     }
 
     /**
-     * Stylised layered puff: a flattened shaded base with three overlapping
-     * soft tops. Small enough to read as a miniature cloud, drawn well above
-     * the landscape.
+     * White 3D micro-voxel cloud: a lattice of small voxel cubes arranged in
+     * overlapping puffs (flat-ish base, domed top, side lobes). Each voxel is
+     * shaded from cool white on the underside to bright white on top.
      */
     private fun addCloud(batch: VoxelMeshBuilder.BoxBatch, c: CloudPuff) {
-        val s = c.scale
-        batch.addBox(
-            c.x, c.y, c.z,
-            s * 2.2f, s * 0.52f, s * 1.4f,
-            cloudShade, ao = 1f
-        )
-        batch.addBox(
-            c.x - s * 0.52f, c.y + s * 0.34f, c.z,
-            s * 1.25f, s * 0.58f, s * 1.08f,
-            cloudLight, ao = 1f
-        )
-        batch.addBox(
-            c.x + s * 0.50f, c.y + s * 0.30f, c.z - s * 0.10f,
-            s * 1.15f, s * 0.50f, s * 1.0f,
-            cloudLight, ao = 1f
-        )
-        batch.addBox(
-            c.x + s * 0.04f, c.y + s * 0.58f, c.z + s * 0.06f,
-            s * 1.0f, s * 0.44f, s * 0.92f,
-            cloudLight, ao = 1f
-        )
+        val vox = c.scale * 0.20f
+        val nx = 11
+        val ny = 5
+        val nz = 5
+        val offTopX = 0.16f * sin(c.seed * 1.7f)
+        val offTopZ = 0.14f * cos(c.seed * 2.3f)
+        val offSide = 0.14f * sin(c.seed * 0.9f)
+
+        for (iy in 0 until ny) {
+            val y = iy / (ny - 1f) * 2f - 1f
+            val t = iy / (ny - 1f)
+            // Cooler underside, bright white top
+            val cr = 0.88f + 0.11f * t
+            val cg = 0.91f + 0.08f * t
+            val cb = 0.97f + 0.03f * t
+            val wy = c.y + (iy - (ny - 1f) * 0.5f) * vox
+            for (ix in 0 until nx) {
+                val x = ix / (nx - 1f) * 2f - 1f
+                val wx = c.x + (ix - (nx - 1f) * 0.5f) * vox
+                for (iz in 0 until nz) {
+                    val z = iz / (nz - 1f) * 2f - 1f
+                    val inBase = ellipsoid(x, y, z, 0f, -0.35f, 0f, 0.95f, 0.80f, 0.95f)
+                    val inTop = ellipsoid(
+                        x, y, z,
+                        offTopX - 0.15f, 0.40f, offTopZ,
+                        0.55f, 0.75f, 0.55f
+                    )
+                    val inTop2 = ellipsoid(
+                        x, y, z,
+                        offTopX + 0.28f, 0.25f, -0.10f,
+                        0.45f, 0.62f, 0.50f
+                    )
+                    val inRight = ellipsoid(
+                        x, y, z,
+                        0.68f + offSide, -0.12f, 0.12f,
+                        0.42f, 0.55f, 0.48f
+                    )
+                    val inLeft = ellipsoid(
+                        x, y, z,
+                        -0.68f - offSide, -0.16f, -0.08f,
+                        0.45f, 0.52f, 0.50f
+                    )
+                    if (!inBase && !inTop && !inTop2 && !inRight && !inLeft) continue
+                    val wz = c.z + (iz - (nz - 1f) * 0.5f) * vox
+                    batch.addBox(wx, wy, wz, vox, vox, vox, cr, cg, cb, 1f, 1f)
+                }
+            }
+        }
+    }
+
+    private fun ellipsoid(
+        x: Float, y: Float, z: Float,
+        cx: Float, cy: Float, cz: Float,
+        rx: Float, ry: Float, rz: Float
+    ): Boolean {
+        val dx = (x - cx) / rx
+        val dy = (y - cy) / ry
+        val dz = (z - cz) / rz
+        return dx * dx + dy * dy + dz * dz <= 1f
     }
 
     private fun addParticle(batch: VoxelMeshBuilder.BoxBatch, p: ParticleSnapshot) {
@@ -262,7 +297,8 @@ class VoxelEntityRenderer {
         val x: Float,
         val y: Float,
         val z: Float,
-        val scale: Float
+        val scale: Float,
+        val seed: Float
     )
 
     companion object {
