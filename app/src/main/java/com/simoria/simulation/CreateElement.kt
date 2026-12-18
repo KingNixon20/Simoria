@@ -1,0 +1,18 @@
+package com.simoria.simulation
+
+/**
+ * Elements selectable in create mode.
+ *
+ * Particle elements (sand / dirt / water) are spawned above the terrain at the
+ * pointer and fall with physics; when they land they edit the terrain.
+ * Object elements (sapling / animal / human) are placed directly on the
+ * tapped surface.
+ */
+enum class CreateElement(val isParticle: Boolean, val label: String) {
+    SAND(true, "SAND"),
+    DIRT(true, "DIRT"),
+    WATER(true, "WATER"),
+    SAPLING(false, "SAPLING"),
+    ANIMAL(false, "ANIMALS"),
+    HUMAN(false, "HUMANS")
+}

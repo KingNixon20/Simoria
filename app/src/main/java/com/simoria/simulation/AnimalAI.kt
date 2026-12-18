@@ -60,7 +60,7 @@ class AnimalAI(
         val nearestThreat = nearest(threatsXZ, x, z)
         val threatDist = nearestThreat?.let { dist(x, z, it.first, it.second) } ?: Float.MAX_VALUE
 
-        if (isHerbivore && threatDist < 11f) {
+        if (isHerbivore && threatDist < 66f) {
             if (state != AnimalState.FLEE) {
                 state = AnimalState.FLEE
                 stateTimer = 2.2f + rng.nextFloat() * 1.5f
@@ -69,15 +69,15 @@ class AnimalAI(
 
         when (state) {
             AnimalState.FLEE -> {
-                if (threatDist > 17f && stateTimer <= 0f) {
+                if (threatDist > 102f && stateTimer <= 0f) {
                     state = if (isHerbivore) AnimalState.GRAZE else AnimalState.WANDER
                     stateTimer = 2f + rng.nextFloat() * 3f
                 } else if (nearestThreat != null) {
                     val dx = x - nearestThreat.first
                     val dz = z - nearestThreat.second
                     val len = sqrt(dx * dx + dz * dz).coerceAtLeast(0.01f)
-                    targetX = x + (dx / len) * 8f
-                    targetZ = z + (dz / len) * 8f
+                    targetX = x + (dx / len) * 48f
+                    targetZ = z + (dz / len) * 48f
                 }
             }
             AnimalState.GRAZE -> {
@@ -89,8 +89,8 @@ class AnimalAI(
                     // Slow graze in place / tiny steps
                     hunger = (hunger - dt * 0.03f).coerceAtLeast(0f)
                     if (!moving && rng.nextFloat() < 0.02f) {
-                        targetX = x + (rng.nextFloat() - 0.5f) * 2.4f
-                        targetZ = z + (rng.nextFloat() - 0.5f) * 2.4f
+                        targetX = x + (rng.nextFloat() - 0.5f) * 14.4f
+                        targetZ = z + (rng.nextFloat() - 0.5f) * 14.4f
                     }
                 }
             }
@@ -101,8 +101,8 @@ class AnimalAI(
                         if (herdMates.size > 1) {
                             val hx = herdMates.map { it.x }.average().toFloat()
                             val hz = herdMates.map { it.z }.average().toFloat()
-                            targetX = hx + (rng.nextFloat() - 0.5f) * 6f
-                            targetZ = hz + (rng.nextFloat() - 0.5f) * 6f
+                            targetX = hx + (rng.nextFloat() - 0.5f) * 36f
+                            targetZ = hz + (rng.nextFloat() - 0.5f) * 36f
                         } else {
                             pickWander(centerX, centerZ, worldBounds * 0.8f)
                         }
@@ -118,7 +118,7 @@ class AnimalAI(
 
                 // Predators hunt when hungry
                 if (!isHerbivore && hunger > 0.45f) {
-                    val target = prey.filter { it.isAlive && dist(x, z, it.x, it.z) < 14f }
+                    val target = prey.filter { it.isAlive && dist(x, z, it.x, it.z) < 84f }
                         .minByOrNull { dist(x, z, it.x, it.z) }
                     if (target != null) {
                         state = AnimalState.HUNT
@@ -142,7 +142,7 @@ class AnimalAI(
                 } else {
                     targetX = target.x
                     targetZ = target.z
-                    if (dist(x, z, target.x, target.z) < 2.0f) {
+                    if (dist(x, z, target.x, target.z) < 12.0f) {
                         onAttack(target)
                         hunger = (hunger - 0.55f).coerceAtLeast(0f)
                         state = AnimalState.REST
@@ -162,24 +162,24 @@ class AnimalAI(
         // --- Movement ----------------------------------------------------
         val speed = when (state) {
             AnimalState.FLEE -> when (kind) {
-                AnimalKind.RABBIT -> 9.2f
-                AnimalKind.CAMEL -> 6.0f
-                else -> if (isHerbivore) 7.6f else 6.4f
+                AnimalKind.RABBIT -> 55.2f
+                AnimalKind.CAMEL -> 36.0f
+                else -> if (isHerbivore) 45.6f else 38.4f
             }
-            AnimalState.HUNT -> 6.2f
-            AnimalState.GRAZE -> 1.4f
-            AnimalState.REST -> 0.4f
+            AnimalState.HUNT -> 37.2f
+            AnimalState.GRAZE -> 8.4f
+            AnimalState.REST -> 2.4f
             AnimalState.WANDER -> when (kind) {
-                AnimalKind.RABBIT -> 3.4f
-                AnimalKind.CAMEL -> 2.1f
-                else -> if (isHerbivore) 2.7f else 3.4f
+                AnimalKind.RABBIT -> 20.4f
+                AnimalKind.CAMEL -> 12.6f
+                else -> if (isHerbivore) 16.2f else 20.4f
             }
         }
 
         val dx = targetX - x
         val dz = targetZ - z
         val d = sqrt(dx * dx + dz * dz)
-        moving = d > 0.3f
+        moving = d > 1.8f
 
         if (moving) {
             val step = (speed * dt).coerceAtMost(d)

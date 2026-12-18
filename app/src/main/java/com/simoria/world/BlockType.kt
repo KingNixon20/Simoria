@@ -64,9 +64,12 @@ enum class BlockType(
     LEAVES_BUSH(34, 0xFF57A046.toInt(), isFoliage = true);
 
     companion object {
-        private val byId = entries.associateBy { it.id }
+        private val byId: Array<BlockType?> = arrayOfNulls<BlockType>(48).also { arr ->
+            entries.forEach { arr[it.id] = it }
+        }
 
-        fun fromId(id: Int): BlockType = byId[id] ?: AIR
+        fun fromId(id: Int): BlockType =
+            if (id in byId.indices) byId[id] ?: AIR else AIR
 
         /** Extract float RGBA (0..1) from packed colour. */
         fun unpackRgba(packed: Int, out: FloatArray = FloatArray(4)): FloatArray {

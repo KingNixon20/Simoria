@@ -7,12 +7,15 @@ import kotlin.math.sqrt
 /**
  * Builds a single, heavily culled terrain mesh from a [TerrainWorld].
  *
- * Only faces that border air / water / transparent blocks are emitted.
- * Top terrain faces are smooth-shaded: each grid corner derives its normal
- * from the surrounding terrain height field and its colour from the
- * neighbouring surface blocks, so adjacent tiles read as one continuous
- * sunlit landscape instead of disconnected bricks. Small cliff steps get a
- * soft bevel blend and crevices keep a gentle ambient occlusion.
+ * The world is meshed at micro-voxel resolution (1056² columns). Smooth
+ * terrain shading is kept: top terrain faces take their normal from the
+ * surrounding height field and their colour from neighbouring surface
+ * blocks, so adjacent micro-cells read as one continuous sunlit landscape.
+ *
+ * To keep the mesh small despite the huge cell count, flat uniform faces are
+ * greedy-merged into rectangles (a flat rock slab collapses to a handful of
+ * quads per chunk), while sloped / colour-transition faces keep their exact
+ * per-corner attributes.
  *
  * Vertex layout (10 floats):
  *   position.xyz | normal.xyz | color.rgba
@@ -41,6 +44,8 @@ object VoxelMeshBuilder {
         val opaque: MeshData,
         val water: MeshData
     )
+
+    private val EMPTY_MESH = MeshData(FloatArray(0), IntArray(0), 0)
 
     // Face directions: +X, -X, +Y, -Y, +Z, -Z
     private val FACE_NORMALS = arrayOf(
@@ -81,6 +86,31 @@ object VoxelMeshBuilder {
         )
     )
 
+    // --- Greedy-mesh plane tables (per face) ------------------------------
+    // Normal axis, and the two in-plane axes (u fast, v slow).
+    private val F_N_AXIS = intArrayOf(0, 0, 1, 1, 2, 2)
+    private val F_U_AXIS = intArrayOf(2, 2, 0, 0, 0, 0)
+    private val F_V_AXIS = intArrayOf(1, 1, 2, 2, 1, 1)
+    private val F_PLANE_OFF = intArrayOf(1, 0, 1, 0, 1, 0)
+
+    // Corner (du, dv) bits matching the CCW corner order above.
+    private val F_CORNER_DU = arrayOf(
+        intArrayOf(1, 1, 0, 0), // +X
+        intArrayOf(0, 0, 1, 1), // -X
+        intArrayOf(0, 1, 1, 0), // +Y
+        intArrayOf(0, 1, 1, 0), // -Y
+        intArrayOf(0, 0, 1, 1), // +Z
+        intArrayOf(1, 1, 0, 0)  // -Z
+    )
+    private val F_CORNER_DV = arrayOf(
+        intArrayOf(1, 0, 0, 1), // +X
+        intArrayOf(1, 0, 0, 1), // -X
+        intArrayOf(1, 1, 0, 0), // +Y
+        intArrayOf(0, 0, 1, 1), // -Y
+        intArrayOf(1, 0, 0, 1), // +Z
+        intArrayOf(1, 0, 0, 1)  // -Z
+    )
+
     /**
      * Per-column terrain lookup used for smooth-shading. The terrain surface
      * is the highest [BlockType.isTerrain] block, so trees, huts and other
@@ -94,7 +124,9 @@ object VoxelMeshBuilder {
         val topY: FloatArray,
         val colR: FloatArray,
         val colG: FloatArray,
-        val colB: FloatArray
+        val colB: FloatArray,
+        /** Highest non-empty block row in the region (bounds the face pass). */
+        val maxY: Int
     ) {
         fun indexOrNeg(x: Int, z: Int): Int {
             if (x < minX || x >= minX + width) return -1
@@ -120,10 +152,15 @@ object VoxelMeshBuilder {
         val colG = FloatArray(w * h)
         val colB = FloatArray(w * h)
         val rgba = FloatArray(4)
+        var maxColumnTop = 0
 
         for (z in z0 until z0 + h) {
             for (x in x0 until x0 + w) {
-                for (y in world.sizeY - 1 downTo 0) {
+                val hint = world.topAnyY(x, z)
+                if (hint < 0) continue
+                if (hint > maxColumnTop) maxColumnTop = hint
+                val startY = hint.coerceAtMost(world.sizeY - 1)
+                for (y in startY downTo 0) {
                     val t = world.getBlock(x, y, z)
                     if (!t.isTerrain) continue
                     val i = (z - z0) * w + (x - x0)
@@ -136,7 +173,8 @@ object VoxelMeshBuilder {
                 }
             }
         }
-        return SurfaceFields(x0, z0, w, h, topY, colR, colG, colB)
+        val maxY = maxOf(maxColumnTop, world.waterLevel).coerceIn(0, world.sizeY - 1)
+        return SurfaceFields(x0, z0, w, h, topY, colR, colG, colB, maxY)
     }
 
     /**
@@ -191,6 +229,278 @@ object VoxelMeshBuilder {
         return true
     }
 
+    // ------------------------------------------------------------------
+    // Per-face attribute evaluation
+    // ------------------------------------------------------------------
+
+    /**
+     * Fills [out] with 4 corners × (normal xyz, colour rgb, alpha).
+     * Uses the same smooth terrain shading / bevel / AO rules as before.
+     */
+    private fun computeFaceAttrs(
+        world: TerrainWorld,
+        fields: SurfaceFields,
+        type: BlockType,
+        x: Int, y: Int, z: Int,
+        face: Int,
+        rgba: FloatArray,
+        out: FloatArray,
+        scratchN: FloatArray,
+        scratchC: FloatArray
+    ) {
+        val corners = FACE_CORNERS[face]
+        val n = FACE_NORMALS[face]
+
+        BlockType.unpackRgba(type.rgba, rgba)
+
+        val alpha = if (type.isLiquid) 1f else rgba[3]
+        val isTop = face == 2
+        val terrain = type.isTerrain
+
+        var bevelBlend = 0f
+        if (terrain && !isTop && face != 3) {
+            val ownTop = fields.indexOrNeg(x, z).let { if (it >= 0) fields.topY[it] else Float.NaN }
+            val nbTop = fields.indexOrNeg(x + n[0], z + n[2]).let {
+                if (it >= 0) fields.topY[it] else Float.NaN
+            }
+            if (!ownTop.isNaN() && !nbTop.isNaN() && abs(ownTop - nbTop) <= BEVEL_STEP) {
+                bevelBlend = 0.6f
+            }
+        }
+
+        val nxF = n[0].toFloat()
+        val nyF = n[1].toFloat()
+        val nzF = n[2].toFloat()
+
+        for (ci in 0 until 4) {
+            val c = corners[ci]
+            var nx = nxF
+            var ny = nyF
+            var nz = nzF
+            var cr = rgba[0]
+            var cg = rgba[1]
+            var cb = rgba[2]
+
+            if (terrain && (isTop || bevelBlend > 0f)) {
+                val hasShade = cornerShade(
+                    fields,
+                    x + c[0],
+                    z + c[2],
+                    scratchN,
+                    scratchC
+                )
+                if (hasShade) {
+                    if (isTop) {
+                        nx = scratchN[0]
+                        ny = scratchN[1]
+                        nz = scratchN[2]
+                        cr = rgba[0] * 0.42f + scratchC[0] * 0.58f
+                        cg = rgba[1] * 0.42f + scratchC[1] * 0.58f
+                        cb = rgba[2] * 0.42f + scratchC[2] * 0.58f
+                    } else {
+                        nx = nxF * (1f - bevelBlend) + scratchN[0] * bevelBlend
+                        ny = nyF * (1f - bevelBlend) + scratchN[1] * bevelBlend
+                        nz = nzF * (1f - bevelBlend) + scratchN[2] * bevelBlend
+                    }
+                }
+            }
+
+            val ao = vertexAo(world, x, y, z, c, n)
+            val aoMul = if (isTop) 0.82f + 0.18f * ao else 0.72f + 0.28f * ao
+            val nLen = sqrt(nx * nx + ny * ny + nz * nz).coerceAtLeast(1e-4f)
+
+            val o = ci * 7
+            out[o] = nx / nLen
+            out[o + 1] = ny / nLen
+            out[o + 2] = nz / nLen
+            out[o + 3] = (cr * aoMul).coerceIn(0f, 1f)
+            out[o + 4] = (cg * aoMul).coerceIn(0f, 1f)
+            out[o + 5] = (cb * aoMul).coerceIn(0f, 1f)
+            out[o + 6] = alpha
+        }
+    }
+
+    private fun isUniformAttr(attr: FloatArray): Boolean {
+        for (ci in 1 until 4) {
+            val o = ci * 7
+            for (k in 0 until 7) {
+                if (attr[o + k].toRawBits() != attr[k].toRawBits()) return false
+            }
+        }
+        return true
+    }
+
+    // ------------------------------------------------------------------
+    // Greedy mesh writer
+    // ------------------------------------------------------------------
+
+    private class MeshWriter {
+        var verts = FloatArray(16 * 1024)
+        var vertSize = 0
+        var idx = IntArray(6 * 1024)
+        var idxSize = 0
+
+        fun ensureVerts(additional: Int) {
+            if (vertSize + additional > verts.size) {
+                verts = verts.copyOf(maxOf(vertSize + additional, verts.size * 2))
+            }
+        }
+
+        fun ensureIdx(additional: Int) {
+            if (idxSize + additional > idx.size) {
+                idx = idx.copyOf(maxOf(idxSize + additional, idx.size * 2))
+            }
+        }
+
+        fun beginQuad(): Int {
+            ensureVerts(4 * FLOATS_PER_VERTEX)
+            ensureIdx(6)
+            return vertSize / FLOATS_PER_VERTEX
+        }
+
+        fun vertex(
+            vx: Float, vy: Float, vz: Float,
+            nx: Float, ny: Float, nz: Float,
+            r: Float, g: Float, b: Float, a: Float
+        ) {
+            var c = vertSize
+            verts[c++] = vx
+            verts[c++] = vy
+            verts[c++] = vz
+            verts[c++] = nx
+            verts[c++] = ny
+            verts[c++] = nz
+            verts[c++] = r
+            verts[c++] = g
+            verts[c++] = b
+            verts[c++] = a
+            vertSize = c
+        }
+
+        fun quadIndices(base: Int) {
+            idx[idxSize] = base
+            idx[idxSize + 1] = base + 1
+            idx[idxSize + 2] = base + 2
+            idx[idxSize + 3] = base
+            idx[idxSize + 4] = base + 2
+            idx[idxSize + 5] = base + 3
+            idxSize += 6
+        }
+
+        fun toMesh(): MeshData {
+            return MeshData(
+                vertices = verts.copyOf(vertSize),
+                indices = idx.copyOf(idxSize),
+                vertexCount = vertSize / FLOATS_PER_VERTEX
+            )
+        }
+    }
+
+    // Reusable per-build scratch (mesh building is single-threaded).
+    private var sigVals = FloatArray(7 * 128)
+    private var sigHashes = LongArray(128)
+    private var sigCount = 0
+
+    private fun internUniformSig(attr: FloatArray): Int {
+        var h = -3750763034362895579L
+        for (k in 0 until 7) {
+            h = (h xor (attr[k].toRawBits().toLong() and 0xFFFFFFFFL)) * 1099511628211L
+        }
+        for (i in 0 until sigCount) {
+            if (sigHashes[i] != h) continue
+            val off = i * 7
+            var eq = true
+            for (k in 0 until 7) {
+                if (sigVals[off + k].toRawBits() != attr[k].toRawBits()) {
+                    eq = false
+                    break
+                }
+            }
+            if (eq) return i
+        }
+        val need = (sigCount + 1) * 7
+        if (need > sigVals.size) {
+            sigVals = sigVals.copyOf(maxOf(need, sigVals.size * 2))
+        }
+        if (sigCount + 1 > sigHashes.size) {
+            sigHashes = sigHashes.copyOf(maxOf(sigCount + 1, sigHashes.size * 2))
+        }
+        val off = sigCount * 7
+        for (k in 0 until 7) sigVals[off + k] = attr[k]
+        sigHashes[sigCount] = h
+        sigCount++
+        return sigCount - 1
+    }
+
+    private fun emitSingleFace(
+        out: MeshWriter,
+        face: Int,
+        bx: Int, by: Int, bz: Int,
+        attr: FloatArray
+    ) {
+        val corners = FACE_CORNERS[face]
+        val base = out.beginQuad()
+        for (ci in 0 until 4) {
+            val c = corners[ci]
+            val o = ci * 7
+            out.vertex(
+                (bx + c[0]).toFloat(), (by + c[1]).toFloat(), (bz + c[2]).toFloat(),
+                attr[o], attr[o + 1], attr[o + 2],
+                attr[o + 3], attr[o + 4], attr[o + 5], attr[o + 6]
+            )
+        }
+        out.quadIndices(base)
+    }
+
+    private fun emitMergedQuad(
+        out: MeshWriter,
+        face: Int,
+        planeCoord: Int,
+        u0: Int, u1: Int,
+        v0: Int, v1: Int,
+        sigId: Int
+    ) {
+        val nAxis = F_N_AXIS[face]
+        val uAxis = F_U_AXIS[face]
+        val vAxis = F_V_AXIS[face]
+        val du = F_CORNER_DU[face]
+        val dv = F_CORNER_DV[face]
+        val sOff = sigId * 7
+        val nx = sigVals[sOff]
+        val ny = sigVals[sOff + 1]
+        val nz = sigVals[sOff + 2]
+        val cr = sigVals[sOff + 3]
+        val cg = sigVals[sOff + 4]
+        val cb = sigVals[sOff + 5]
+        val ca = sigVals[sOff + 6]
+
+        val base = out.beginQuad()
+        for (ci in 0 until 4) {
+            val uu = if (du[ci] == 1) u1 else u0
+            val vv = if (dv[ci] == 1) v1 else v0
+            var px = 0f
+            var py = 0f
+            var pz = 0f
+            when (nAxis) {
+                0 -> px = planeCoord.toFloat()
+                1 -> py = planeCoord.toFloat()
+                else -> pz = planeCoord.toFloat()
+            }
+            when (uAxis) {
+                0 -> px = uu.toFloat()
+                1 -> py = uu.toFloat()
+                else -> pz = uu.toFloat()
+            }
+            when (vAxis) {
+                0 -> px = vv.toFloat()
+                1 -> py = vv.toFloat()
+                else -> pz = vv.toFloat()
+            }
+            out.vertex(px, py, pz, nx, ny, nz, cr, cg, cb, ca)
+        }
+        out.quadIndices(base)
+    }
+
     private fun buildWorld(
         world: TerrainWorld,
         fields: SurfaceFields,
@@ -200,54 +510,128 @@ object VoxelMeshBuilder {
         minZ: Int,
         maxZ: Int
     ): MeshData {
-        // Primitive growable buffers — no boxing/allocation per vertex.
-        var verts = FloatArray(16 * 1024)
-        var vertSize = 0
-        var idx = IntArray(6 * 1024)
-        var idxSize = 0
+        val out = MeshWriter()
         val rgba = FloatArray(4)
-        val cornerNormal = FloatArray(3)
-        val cornerColor = FloatArray(3)
+        val attr = FloatArray(28)
+        val scratchN = FloatArray(3)
+        val scratchC = FloatArray(3)
 
-        for (y in 0 until world.sizeY) {
-            for (z in minZ until maxZ) {
-                for (x in minX until maxX) {
-                    val type = world.getBlock(x, y, z)
-                    if (type == BlockType.AIR) continue
-                    if (type.isLiquid != includeWater) continue
+        for (face in 0..5) {
+            val nAxis = F_N_AXIS[face]
+            val uAxis = F_U_AXIS[face]
+            val vAxis = F_V_AXIS[face]
+            val planeOff = F_PLANE_OFF[face]
+            val nrm = FACE_NORMALS[face]
+            val nrmX = nrm[0]
+            val nrmY = nrm[1]
+            val nrmZ = nrm[2]
 
-                    for (face in 0..5) {
-                        val n = FACE_NORMALS[face]
-                        val nx = x + n[0]
-                        val ny = y + n[1]
-                        val nz = z + n[2]
-                        if (!world.isFaceVisible(x, y, z, nx, ny, nz)) continue
-                        // Don't emit water faces against solid that already covers
-                        if (type.isLiquid && world.isSolid(nx, ny, nz)) continue
+            val sLo = when (nAxis) { 0 -> minX; 1 -> 0; else -> minZ }
+            val sHi = when (nAxis) { 0 -> maxX; 1 -> fields.maxY + 1; else -> maxZ }
+            val uLo = when (uAxis) { 0 -> minX; 1 -> 0; else -> minZ }
+            val uHi = when (uAxis) { 0 -> maxX; 1 -> fields.maxY + 1; else -> maxZ }
+            val vLo = when (vAxis) { 0 -> minX; 1 -> 0; else -> minZ }
+            val vHi = when (vAxis) { 0 -> maxX; 1 -> fields.maxY + 1; else -> maxZ }
+            val uLen = uHi - uLo
+            val vLen = vHi - vLo
+            if (uLen <= 0 || vLen <= 0) continue
+            val mask = IntArray(uLen * vLen)
 
-                        val neededVerts = vertSize + 4 * FLOATS_PER_VERTEX
-                        if (neededVerts > verts.size) {
-                            verts = verts.copyOf(maxOf(neededVerts, verts.size * 2))
+            for (slice in sLo until sHi) {
+                java.util.Arrays.fill(mask, -1)
+                sigCount = 0
+
+                // --- Build the face mask; emit non-uniform faces directly ---
+                for (vi in 0 until vLen) {
+                    val V = vLo + vi
+                    val maskRow = vi * uLen
+                    for (ui in 0 until uLen) {
+                        val U = uLo + ui
+                        var bx = 0
+                        var by = 0
+                        var bz = 0
+                        when (nAxis) {
+                            0 -> bx = slice
+                            1 -> by = slice
+                            else -> bz = slice
                         }
-                        if (idxSize + 6 > idx.size) {
-                            idx = idx.copyOf(maxOf(idxSize + 6, idx.size * 2))
+                        when (uAxis) {
+                            0 -> bx = U
+                            1 -> by = U
+                            else -> bz = U
                         }
-                        emitFace(
-                            verts, idx, vertSize, idxSize, world, fields, type,
-                            x, y, z, face, rgba, cornerNormal, cornerColor
+                        when (vAxis) {
+                            0 -> bx = V
+                            1 -> by = V
+                            else -> bz = V
+                        }
+
+                        val type = world.getBlock(bx, by, bz)
+                        if (type == BlockType.AIR) continue
+                        if (type.isLiquid != includeWater) continue
+                        // World-floor bottom faces are hidden under the slab
+                        if (face == 3 && by == 0) continue
+
+                        val other = world.getBlock(bx + nrmX, by + nrmY, bz + nrmZ)
+                        val visible = other == BlockType.AIR ||
+                            (other.isLiquid && !type.isLiquid) ||
+                            (other.isTransparent && !type.isTransparent)
+                        if (!visible) continue
+                        if (type.isLiquid && other.isSolid) continue
+
+                        computeFaceAttrs(
+                            world, fields, type, bx, by, bz, face,
+                            rgba, attr, scratchN, scratchC
                         )
-                        vertSize = neededVerts
-                        idxSize += 6
+                        if (isUniformAttr(attr)) {
+                            val id = internUniformSig(attr)
+                            mask[maskRow + ui] = id
+                        } else {
+                            emitSingleFace(out, face, bx, by, bz, attr)
+                        }
+                    }
+                }
+
+                // --- Greedy merge uniform faces into rectangles -------------
+                val planeCoord = slice + planeOff
+                for (vi in 0 until vLen) {
+                    var ui = 0
+                    while (ui < uLen) {
+                        val id = mask[vi * uLen + ui]
+                        if (id < 0) {
+                            ui++
+                            continue
+                        }
+                        var w = 1
+                        while (ui + w < uLen && mask[vi * uLen + ui + w] == id) w++
+                        var h = 1
+                        var extend = true
+                        while (extend && vi + h < vLen) {
+                            val base = (vi + h) * uLen + ui
+                            for (k in 0 until w) {
+                                if (mask[base + k] != id) {
+                                    extend = false
+                                    break
+                                }
+                            }
+                            if (extend) h++
+                        }
+                        emitMergedQuad(
+                            out, face, planeCoord,
+                            uLo + ui, uLo + ui + w,
+                            vLo + vi, vLo + vi + h,
+                            id
+                        )
+                        for (hh in 0 until h) {
+                            val base = (vi + hh) * uLen + ui
+                            for (ww in 0 until w) mask[base + ww] = -1
+                        }
+                        ui += w
                     }
                 }
             }
         }
-
-        return MeshData(
-            vertices = verts.copyOf(vertSize),
-            indices = idx.copyOf(idxSize),
-            vertexCount = vertSize / FLOATS_PER_VERTEX
-        )
+        return out.toMesh()
     }
 
     /**
@@ -262,125 +646,18 @@ object VoxelMeshBuilder {
         maxZ: Int
     ): WorldMeshes {
         val fields = buildSurfaceFields(world, minX, maxX, minZ, maxZ)
-        return WorldMeshes(
-            opaque = buildWorld(world, fields, includeWater = false, minX, maxX, minZ, maxZ),
-            water = buildWorld(world, fields, includeWater = true, minX, maxX, minZ, maxZ)
-        )
+        val opaque = buildWorld(world, fields, includeWater = false, minX, maxX, minZ, maxZ)
+        val water = if (world.waterBlocks == 0) {
+            EMPTY_MESH
+        } else {
+            buildWorld(world, fields, includeWater = true, minX, maxX, minZ, maxZ)
+        }
+        return WorldMeshes(opaque = opaque, water = water)
     }
 
     /** Build the whole world as one pair of meshes (small worlds / tests). */
     fun build(world: TerrainWorld): WorldMeshes {
         return buildRegion(world, 0, 0, world.sizeX, world.sizeZ)
-    }
-
-    private fun emitFace(
-        verts: FloatArray,
-        idx: IntArray,
-        vertSize: Int,
-        idxSize: Int,
-        world: TerrainWorld,
-        fields: SurfaceFields,
-        type: BlockType,
-        x: Int,
-        y: Int,
-        z: Int,
-        face: Int,
-        rgba: FloatArray,
-        cornerNormal: FloatArray,
-        cornerColor: FloatArray
-    ) {
-        val base = vertSize / FLOATS_PER_VERTEX
-        val corners = FACE_CORNERS[face]
-        val n = FACE_NORMALS[face]
-
-        BlockType.unpackRgba(type.rgba, rgba)
-
-        val alpha = if (type.isLiquid) 1f else rgba[3]
-        val isTop = face == 2
-        val terrain = type.isTerrain
-
-        // Side faces of small terrain steps blend toward the smooth height-field
-        // normal, giving slopes a soft bevel instead of hard brick edges.
-        var bevelBlend = 0f
-        if (terrain && !isTop && face != 3) {
-            val ownTop = fields.indexOrNeg(x, z).let { if (it >= 0) fields.topY[it] else Float.NaN }
-            val nbTop = fields.indexOrNeg(x + n[0], z + n[2]).let {
-                if (it >= 0) fields.topY[it] else Float.NaN
-            }
-            if (!ownTop.isNaN() && !nbTop.isNaN() &&
-                abs(ownTop - nbTop) <= BEVEL_STEP
-            ) {
-                bevelBlend = 0.6f
-            }
-        }
-
-        var cursor = vertSize
-        val nxF = n[0].toFloat()
-        val nyF = n[1].toFloat()
-        val nzF = n[2].toFloat()
-
-        for (ci in 0 until 4) {
-            val c = corners[ci]
-            val vx = (x + c[0]).toFloat()
-            val vy = (y + c[1]).toFloat()
-            val vz = (z + c[2]).toFloat()
-
-            var nx = nxF
-            var ny = nyF
-            var nz = nzF
-            var cr = rgba[0]
-            var cg = rgba[1]
-            var cb = rgba[2]
-
-            if (terrain && (isTop || bevelBlend > 0f)) {
-                val hasShade = cornerShade(
-                    fields,
-                    x + c[0],
-                    z + c[2],
-                    cornerNormal,
-                    cornerColor
-                )
-                if (hasShade) {
-                    if (isTop) {
-                        nx = cornerNormal[0]
-                        ny = cornerNormal[1]
-                        nz = cornerNormal[2]
-                        // Blend toward the averaged neighbourhood colour so
-                        // tile boundaries fade into one continuous surface.
-                        cr = rgba[0] * 0.42f + cornerColor[0] * 0.58f
-                        cg = rgba[1] * 0.42f + cornerColor[1] * 0.58f
-                        cb = rgba[2] * 0.42f + cornerColor[2] * 0.58f
-                    } else {
-                        nx = nxF * (1f - bevelBlend) + cornerNormal[0] * bevelBlend
-                        ny = nyF * (1f - bevelBlend) + cornerNormal[1] * bevelBlend
-                        nz = nzF * (1f - bevelBlend) + cornerNormal[2] * bevelBlend
-                    }
-                }
-            }
-
-            val ao = vertexAo(world, x, y, z, c, n)
-            val aoMul = if (isTop) 0.82f + 0.18f * ao else 0.72f + 0.28f * ao
-
-            val nLen = sqrt(nx * nx + ny * ny + nz * nz).coerceAtLeast(1e-4f)
-            verts[cursor++] = vx
-            verts[cursor++] = vy
-            verts[cursor++] = vz
-            verts[cursor++] = nx / nLen
-            verts[cursor++] = ny / nLen
-            verts[cursor++] = nz / nLen
-            verts[cursor++] = (cr * aoMul).coerceIn(0f, 1f)
-            verts[cursor++] = (cg * aoMul).coerceIn(0f, 1f)
-            verts[cursor++] = (cb * aoMul).coerceIn(0f, 1f)
-            verts[cursor++] = alpha
-        }
-
-        // Two triangles (0,1,2) (0,2,3)
-        idx[idxSize] = base
-        idx[idxSize + 1] = base + 1
-        idx[idxSize + 2] = base + 2
-        idx[idxSize + 3] = base
-        idx[idxSize + 4] = base + 2
-        idx[idxSize + 5] = base + 3
     }
 
     /**
@@ -399,7 +676,6 @@ object VoxelMeshBuilder {
         val ny = normal[1]
         val nz = normal[2]
 
-        // Two tangent axes orthogonal to the normal
         val tx: Int
         val ty: Int
         val tz: Int
@@ -408,12 +684,10 @@ object VoxelMeshBuilder {
         } else {
             tx = 1; ty = 0; tz = 0
         }
-        // bitangent = n × t
         val bx = ny * tz - nz * ty
         val by = nz * tx - nx * tz
         val bz = nx * ty - ny * tx
 
-        // Corner sign in tangent/bitangent plane
         val cx = corner[0] - 0.5f
         val cy = corner[1] - 0.5f
         val cz = corner[2] - 0.5f
@@ -447,8 +721,10 @@ object VoxelMeshBuilder {
     }
 
     private fun occluded(world: TerrainWorld, x: Int, y: Int, z: Int): Boolean {
-        val t = world.getBlock(x, y, z)
-        return t.isSolid && !t.isFoliage && t != BlockType.AIR
+        val id = world.getBlockId(x, y, z)
+        if (id == 0) return false
+        val t = BlockType.fromId(id)
+        return t.isSolid && !t.isFoliage
     }
 
     /**

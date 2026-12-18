@@ -12,6 +12,7 @@ import android.view.WindowManager
 import android.widget.FrameLayout
 import androidx.activity.ComponentActivity
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.Box
@@ -32,6 +33,7 @@ import com.simoria.ar.ARWorldController
 import com.simoria.audio.HarmonicSynth
 import com.simoria.rendering.FreeCameraController
 import com.simoria.rendering.SceneRenderer
+import com.simoria.simulation.CreateElement
 import com.simoria.simulation.EcosystemSimulation
 import com.simoria.ui.HudOverlay
 import com.simoria.ui.ModeSelectScreen
@@ -79,6 +81,8 @@ class MainActivity : ComponentActivity() {
     private var animalCount by mutableIntStateOf(0)
     private var treesAlive by mutableIntStateOf(0)
     private var speedIndex by mutableIntStateOf(SPEED_1X)
+    private var createMode by mutableStateOf(false)
+    private var selectedElement by mutableStateOf(CreateElement.SAND)
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -150,6 +154,8 @@ class MainActivity : ComponentActivity() {
             renderer = SceneRenderer(ar, simulation, synth, freeCam = cam)
         }
 
+        renderer.setCreateMode(createMode, selectedElement)
+
         val root = FrameLayout(this)
 
         // 1) Camera + 3D (opaque GL surface — must be a direct window child)
@@ -188,22 +194,39 @@ class MainActivity : ComponentActivity() {
                     Box(
                         Modifier
                             .fillMaxSize()
-                            .pointerInput(freeMode, isPlaced) {
-                                when {
-                                    freeMode -> detectTapGestures { offset ->
-                                        freeCamera?.onTap?.invoke(offset.x, offset.y)
-                                    }
-                                    !isPlaced -> detectTapGestures { offset ->
-                                        Log.i(TAG, "hud tap: (${offset.x}, ${offset.y})")
-                                        arController?.placeAtTouch(offset.x, offset.y)
-                                    }
-                                    else -> detectTapGestures { offset ->
-                                        arController?.onTap?.invoke(offset.x, offset.y)
+                            .pointerInput(freeMode, isPlaced, createMode) {
+                                detectTapGestures { offset ->
+                                    if (createMode && (isPlaced || freeMode)) {
+                                        renderer.enqueueCreateTap(offset.x, offset.y)
+                                    } else {
+                                        when {
+                                            freeMode -> freeCamera?.onTap?.invoke(offset.x, offset.y)
+                                            !isPlaced -> {
+                                                Log.i(TAG, "hud tap: (${offset.x}, ${offset.y})")
+                                                arController?.placeAtTouch(offset.x, offset.y)
+                                            }
+                                            else -> arController?.onTap?.invoke(offset.x, offset.y)
+                                        }
                                     }
                                 }
                             }
-                            .pointerInput(freeMode, isPlaced) {
-                                if (freeMode) {
+                            .pointerInput(freeMode, isPlaced, createMode) {
+                                if (createMode && (isPlaced || freeMode)) {
+                                    detectDragGestures(
+                                        onDragStart = { offset ->
+                                            renderer.beginCreateDrag(offset.x, offset.y)
+                                        },
+                                        onDragEnd = { renderer.endCreateDrag() },
+                                        onDragCancel = { renderer.endCreateDrag() },
+                                        onDrag = { change, _ ->
+                                            change.consume()
+                                            renderer.moveCreateDrag(
+                                                change.position.x,
+                                                change.position.y
+                                            )
+                                        }
+                                    )
+                                } else if (freeMode) {
                                     detectTransformGestures { _, pan, zoom, _ ->
                                         freeCamera?.orbitBy(pan.x, pan.y)
                                         if (zoom != 1f) freeCamera?.zoomBy(zoom)
@@ -229,6 +252,23 @@ class MainActivity : ComponentActivity() {
                             animalCount = animalCount,
                             treesAlive = treesAlive,
                             statusHint = statusHint,
+                            createMode = createMode,
+                            selectedElement = selectedElement,
+                            onCreateToggle = {
+                                createMode = !createMode
+                                renderer.setCreateMode(createMode, selectedElement)
+                                synth.playTone(
+                                    if (createMode) 440f else 294f,
+                                    durationMs = 180,
+                                    gain = 0.08f,
+                                    partials = 2
+                                )
+                            },
+                            onSelectElement = { element ->
+                                selectedElement = element
+                                renderer.setCreateElement(element)
+                                synth.playTone(330f, durationMs = 120, gain = 0.05f, partials = 2)
+                            },
                             onResetAnchor = {
                                 if (freeMode) {
                                     freeCamera?.reset()

@@ -25,8 +25,8 @@ class FreeCameraController {
     var distance: Float = DEFAULT_DISTANCE
         private set
 
-    /** Point the camera orbits around — the settlement / island visual centre. */
-    val target = floatArrayOf(0f, 0.14f, 0f)
+    /** Point the camera orbits around — slightly above the rock slab centre. */
+    val target = floatArrayOf(0f, 0.07f, 0f)
 
     /** Portrait compensation applied on top of [distance] (set per aspect). */
     private var fitScale = 1f

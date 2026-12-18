@@ -11,6 +11,7 @@ import com.google.ar.core.Frame
 import com.google.ar.core.TrackingState
 import com.simoria.ar.ARWorldController
 import com.simoria.audio.HarmonicSynth
+import com.simoria.simulation.CreateElement
 import com.simoria.simulation.EcosystemSimulation
 import com.simoria.world.TerrainWorld
 import com.simoria.world.VoxelMeshBuilder
@@ -65,10 +66,17 @@ class SceneRenderer(
         private const val DRAW_WORLD_ONLY_WHEN_PLACED = true
 
         /** Terrain is meshed in XZ chunks so edits only rebuild a small region. */
-        private const val CHUNK_BLOCKS = 22
+        private const val CHUNK_BLOCKS = 48
 
         /** Max chunk meshes rebuilt per frame — keeps edits hitch-free. */
-        private const val MAX_CHUNK_REBUILDS_PER_FRAME = 4
+        private const val MAX_CHUNK_REBUILDS_PER_FRAME = 6
+
+        /** Larger budget while the initial world mesh streams in. */
+        private const val FULL_REBUILD_BUDGET = 8
+
+        /** Particles spawned per tap / per second while dragging in create mode. */
+        private const val TAP_BURST = 12
+        private const val DRAG_SPAWN_RATE = 70f
 
         /** Directional shadow map resolution (square). */
         private const val SHADOW_MAP_SIZE = 1024
@@ -112,6 +120,7 @@ class SceneRenderer(
     private var dirtyChunks: BooleanArray = BooleanArray(0)
     private var meshedWorld: TerrainWorld? = null
     private var pendingFullRebuild = true
+    private var fullRebuildActive = false
 
     private var cameraTexId = -1
     private var cameraQuadVao = 0
@@ -160,6 +169,25 @@ class SceneRenderer(
     @Volatile
     private var pendingTapY = Float.NaN
 
+    // Create mode input (written from UI thread, consumed on GL thread)
+    @Volatile
+    private var createMode = false
+    @Volatile
+    private var createElement = CreateElement.SAND
+    @Volatile
+    private var createTapX = Float.NaN
+    @Volatile
+    private var createTapY = Float.NaN
+    @Volatile
+    private var createDragActive = false
+    @Volatile
+    private var createDragX = Float.NaN
+    @Volatile
+    private var createDragY = Float.NaN
+    private var createSpawnAccum = 0f
+    private val createOrigin = FloatArray(3)
+    private val createDir = FloatArray(3)
+
     // Light estimation from ARCore (filled each frame)
     private var lightDir = floatArrayOf(0.35f, 0.85f, 0.4f)
     private var lightColor = floatArrayOf(1f, 0.98f, 0.94f)
@@ -172,6 +200,43 @@ class SceneRenderer(
     fun enqueueTap(x: Float, y: Float) {
         pendingTapX = x
         pendingTapY = y
+    }
+
+    // --- Create mode API (UI thread → GL thread) ------------------------
+
+    fun setCreateMode(enabled: Boolean, element: CreateElement) {
+        createMode = enabled
+        createElement = element
+        createDragActive = false
+        createTapX = Float.NaN
+        createTapY = Float.NaN
+        createSpawnAccum = 0f
+    }
+
+    fun setCreateElement(element: CreateElement) {
+        createElement = element
+        createSpawnAccum = 0f
+    }
+
+    fun enqueueCreateTap(x: Float, y: Float) {
+        createTapX = x
+        createTapY = y
+    }
+
+    fun beginCreateDrag(x: Float, y: Float) {
+        createDragX = x
+        createDragY = y
+        createDragActive = true
+    }
+
+    fun moveCreateDrag(x: Float, y: Float) {
+        createDragX = x
+        createDragY = y
+        createDragActive = true
+    }
+
+    fun endCreateDrag() {
+        createDragActive = false
     }
 
     override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
@@ -296,6 +361,10 @@ class SceneRenderer(
         Matrix.multiplyMM(tmpA, 0, projection, 0, view, 0)
         Matrix.multiplyMM(mvp, 0, tmpA, 0, model, 0)
 
+        // Create-mode taps / drags run before the mesh rebuild so fresh edits
+        // show up in the same frame (within the chunk rebuild budget).
+        if (ar.isPlaced) processCreateInput(dt)
+
         // --- Geometry rebuild ---------------------------------------------
         updateTerrainMeshes()
         // Skip entity GPU rebuild while the island is hidden.
@@ -353,6 +422,7 @@ class SceneRenderer(
         Matrix.multiplyMM(tmpA, 0, projection, 0, view, 0)
         Matrix.multiplyMM(mvp, 0, tmpA, 0, model, 0)
 
+        processCreateInput(dt)
         consumeTapFree()
         drawSky(day, amb)
 
@@ -739,8 +809,9 @@ class SceneRenderer(
             dirtyChunks = BooleanArray(cols * rows) { true }
             meshedWorld = w
             pendingFullRebuild = false
+            fullRebuildActive = true
         }
-        var budget = MAX_CHUNK_REBUILDS_PER_FRAME
+        var budget = if (fullRebuildActive) FULL_REBUILD_BUDGET else MAX_CHUNK_REBUILDS_PER_FRAME
         var i = 0
         while (i < dirtyChunks.size && budget > 0) {
             if (dirtyChunks[i]) {
@@ -750,6 +821,7 @@ class SceneRenderer(
             }
             i++
         }
+        if (fullRebuildActive && budget > 0) fullRebuildActive = false
     }
 
     private fun rebuildChunk(index: Int) {
@@ -987,6 +1059,7 @@ class SceneRenderer(
         if (sx.isNaN() || sy.isNaN()) return
         pendingTapX = Float.NaN
         pendingTapY = Float.NaN
+        if (createMode) return
         interactAtScreenPoint(sx, sy)
     }
 
@@ -996,7 +1069,198 @@ class SceneRenderer(
         if (sx.isNaN() || sy.isNaN()) return
         pendingTapX = Float.NaN
         pendingTapY = Float.NaN
+        if (createMode) return
         interactAtScreenPoint(sx, sy)
+    }
+
+    // ------------------------------------------------------------------
+    // Create mode: pointer → terrain
+    // ------------------------------------------------------------------
+
+    /**
+     * Convert create-mode pointer input into particle pours or object
+     * placements on the local voxel terrain.
+     */
+    private fun processCreateInput(dt: Float) {
+        if (!createMode) {
+            createSpawnAccum = 0f
+            return
+        }
+        if (!freeMode && !ar.isPlaced) {
+            createTapX = Float.NaN
+            createTapY = Float.NaN
+            return
+        }
+        val elem = createElement
+
+        val tx = createTapX
+        val ty = createTapY
+        if (!tx.isNaN() && !ty.isNaN()) {
+            createTapX = Float.NaN
+            createTapY = Float.NaN
+            val hit = screenToTerrain(tx, ty)
+            if (hit != null) {
+                if (elem.isParticle) {
+                    repeat(TAP_BURST) {
+                        sim.spawnElementParticle(elem, hit[0], hit[2], hit[1])
+                    }
+                } else {
+                    sim.placeCreateObject(elem, hit[0], hit[2], hit[1])
+                }
+                synth.playTone(
+                    if (elem.isParticle) 330f else 523.25f,
+                    durationMs = 130,
+                    gain = 0.05f,
+                    partials = 2
+                )
+            }
+        }
+
+        if (createDragActive && elem.isParticle) {
+            val hit = screenToTerrain(createDragX, createDragY)
+            if (hit != null) {
+                createSpawnAccum += dt * DRAG_SPAWN_RATE
+                var count = kotlin.math.floor(createSpawnAccum).toInt()
+                if (count > 6) count = 6
+                if (count > 0) {
+                    createSpawnAccum -= count
+                    repeat(count) {
+                        sim.spawnElementParticle(elem, hit[0], hit[2], hit[1])
+                    }
+                }
+            }
+        } else {
+            createSpawnAccum = 0f
+        }
+    }
+
+    /** Unproject a screen pixel into island-local voxel space (origin + dir). */
+    private fun unprojectRay(
+        sx: Float,
+        sy: Float,
+        origin: FloatArray,
+        dir: FloatArray
+    ): Boolean {
+        val invVp = FloatArray(16)
+        val vp = FloatArray(16)
+        Matrix.multiplyMM(vp, 0, projection, 0, view, 0)
+        if (!Matrix.invertM(invVp, 0, vp, 0)) return false
+
+        val nx = 2f * sx / viewportW - 1f
+        val ny = 1f - 2f * sy / viewportH
+        val near = floatArrayOf(nx, ny, -1f, 1f)
+        val far = floatArrayOf(nx, ny, 1f, 1f)
+        val pN = FloatArray(4)
+        val pF = FloatArray(4)
+        Matrix.multiplyMV(pN, 0, invVp, 0, near, 0)
+        Matrix.multiplyMV(pF, 0, invVp, 0, far, 0)
+        if (abs(pN[3]) < 1e-6f || abs(pF[3]) < 1e-6f) return false
+        for (i in 0..3) {
+            pN[i] /= pN[3]
+            pF[i] /= pF[3]
+        }
+
+        val invModel = FloatArray(16)
+        if (!Matrix.invertM(invModel, 0, model, 0)) return false
+        val lN = FloatArray(4)
+        val lF = FloatArray(4)
+        Matrix.multiplyMV(lN, 0, invModel, 0, pN, 0)
+        Matrix.multiplyMV(lF, 0, invModel, 0, pF, 0)
+        if (abs(lN[3]) < 1e-6f || abs(lF[3]) < 1e-6f) return false
+        for (i in 0..3) {
+            lN[i] /= lN[3]
+            lF[i] /= lF[3]
+        }
+
+        origin[0] = lN[0]
+        origin[1] = lN[1]
+        origin[2] = lN[2]
+        val dx = lF[0] - lN[0]
+        val dy = lF[1] - lN[1]
+        val dz = lF[2] - lN[2]
+        val len = sqrt(dx * dx + dy * dy + dz * dz)
+        if (len < 1e-5f) return false
+        dir[0] = dx / len
+        dir[1] = dy / len
+        dir[2] = dz / len
+        return true
+    }
+
+    /**
+     * Ray-march from the screen point into the local voxel world and return
+     * the surface hit as [x, groundY, z], or null when the ray misses.
+     */
+    private fun screenToTerrain(sx: Float, sy: Float): FloatArray? {
+        if (!unprojectRay(sx, sy, createOrigin, createDir)) return null
+        val world = sim.world
+        val ox = createOrigin[0]
+        val oy = createOrigin[1]
+        val oz = createOrigin[2]
+        val dx = createDir[0]
+        val dy = createDir[1]
+        val dz = createDir[2]
+
+        // Slab test against the world AABB
+        var tMin = 0f
+        var tMax = 1400f
+        val origins = floatArrayOf(ox, oy, oz)
+        val dirs = floatArrayOf(dx, dy, dz)
+        val maxs = floatArrayOf(
+            world.sizeX.toFloat(),
+            world.sizeY.toFloat(),
+            world.sizeZ.toFloat()
+        )
+        for (axis in 0..2) {
+            val o = origins[axis]
+            val d = dirs[axis]
+            if (abs(d) < 1e-6f) {
+                if (o < 0f || o > maxs[axis]) return null
+            } else {
+                var t1 = (0f - o) / d
+                var t2 = (maxs[axis] - o) / d
+                if (t1 > t2) {
+                    val tmp = t1
+                    t1 = t2
+                    t2 = tmp
+                }
+                if (t1 > tMin) tMin = t1
+                if (t2 < tMax) tMax = t2
+                if (tMin > tMax) return null
+            }
+        }
+
+        // March until the ray dips under the column surface
+        var t = tMin
+        while (t <= tMax) {
+            val px = ox + dx * t
+            val py = oy + dy * t
+            val pz = oz + dz * t
+            if (px >= 0f && px < world.sizeX && pz >= 0f && pz < world.sizeZ) {
+                val ix = px.toInt()
+                val iz = pz.toInt()
+                val surf = world.surfaceY(ix, iz)
+                if (surf >= 0 && py <= surf + 1f) {
+                    return floatArrayOf(px, (surf + 1).toFloat(), pz)
+                }
+            }
+            t += 1.0f
+        }
+
+        // Fallback: project onto the flat rock plane when the ray points down
+        if (dy < -1e-4f) {
+            val planeY = VoxelTerrainGenerator.INITIAL_SURFACE_Y
+            val tp = (planeY - oy) / dy
+            if (tp > 0f) {
+                val px = ox + dx * tp
+                val pz = oz + dz * tp
+                if (px >= 0f && px < world.sizeX && pz >= 0f && pz < world.sizeZ) {
+                    val surf = world.surfaceY(px.toInt(), pz.toInt())
+                    val gy = if (surf >= 0) (surf + 1).toFloat() else planeY
+                    return floatArrayOf(px, gy, pz)
+                }
+            }
+        }
+        return null
     }
 
     /**

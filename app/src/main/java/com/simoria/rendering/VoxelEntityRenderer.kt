@@ -72,8 +72,8 @@ class VoxelEntityRenderer {
     private fun addVillager(batch: VoxelMeshBuilder.BoxBatch, v: VillagerSnapshot) {
         val cloth = villagerCloths[v.id % villagerCloths.size]
         val clothDark = floatArrayOf(cloth[0] * 0.82f, cloth[1] * 0.82f, cloth[2] * 0.82f)
-        val bob = if (v.moving) sin(v.bobPhase) * 0.07f else 0f
-        val swing = if (v.moving) sin(v.bobPhase) * 0.14f else 0f
+        val bob = if (v.moving) sin(v.bobPhase) * 0.42f else 0f
+        val swing = if (v.moving) sin(v.bobPhase) * 0.84f else 0f
         val baseY = v.y + bob
 
         val leftX = v.x - VOX_HALF
@@ -81,32 +81,32 @@ class VoxelEntityRenderer {
         fun row(j: Int) = baseY + (j + 0.5f) * VOX
 
         // Legs (row 0)
-        batch.addBox(leftX, row(0), v.z + swing, 0.4f, VOX, 0.4f, legColor)
-        batch.addBox(rightX, row(0), v.z - swing, 0.4f, VOX, 0.4f, legColor)
+        batch.addBox(leftX, row(0), v.z + swing, 2.4f, VOX, 2.4f, legColor)
+        batch.addBox(rightX, row(0), v.z - swing, 2.4f, VOX, 2.4f, legColor)
 
         // Tunic body (rows 1–2)
         for (j in 1..2) {
-            batch.addBox(leftX, row(j), v.z, VOX, VOX, 0.44f, cloth)
-            batch.addBox(rightX, row(j), v.z, VOX, VOX, 0.44f, cloth)
+            batch.addBox(leftX, row(j), v.z, VOX, VOX, 2.64f, cloth)
+            batch.addBox(rightX, row(j), v.z, VOX, VOX, 2.64f, cloth)
         }
 
         // Arms outside the body
         val armX = VOX * 1.5f
-        batch.addBox(v.x - armX, row(2) + swing * 0.4f, v.z, 0.38f, VOX, 0.38f, clothDark)
-        batch.addBox(v.x + armX, row(2) - swing * 0.4f, v.z, 0.38f, VOX, 0.38f, clothDark)
+        batch.addBox(v.x - armX, row(2) + swing * 0.4f, v.z, 2.28f, VOX, 2.28f, clothDark)
+        batch.addBox(v.x + armX, row(2) - swing * 0.4f, v.z, 2.28f, VOX, 2.28f, clothDark)
 
         // Head (row 3)
-        batch.addBox(leftX, row(3), v.z, VOX, VOX, 0.46f, skinColor)
-        batch.addBox(rightX, row(3), v.z, VOX, VOX, 0.46f, skinColor)
+        batch.addBox(leftX, row(3), v.z, VOX, VOX, 2.76f, skinColor)
+        batch.addBox(rightX, row(3), v.z, VOX, VOX, 2.76f, skinColor)
 
         // Hair cap (row 4)
-        batch.addBox(leftX, row(4), v.z, 0.52f, VOX, 0.5f, hairColor)
-        batch.addBox(rightX, row(4), v.z, 0.52f, VOX, 0.5f, hairColor)
+        batch.addBox(leftX, row(4), v.z, 3.12f, VOX, 3.0f, hairColor)
+        batch.addBox(rightX, row(4), v.z, 3.12f, VOX, 3.0f, hairColor)
     }
 
     /** Voxel quadruped built from 0.5-unit cubes along the yaw direction. */
     private fun addAnimal(batch: VoxelMeshBuilder.BoxBatch, a: AnimalSnapshot) {
-        val hop = if (a.moving) abs(sin(a.hopPhase)) * 0.1f else 0f
+        val hop = if (a.moving) abs(sin(a.hopPhase)) * 0.6f else 0f
         val baseY = a.y + hop
 
         val body: FloatArray
@@ -183,7 +183,7 @@ class VoxelEntityRenderer {
                 for (j in 0 until legRows) {
                     put(
                         sx * halfW, (j + 0.5f) * VOX, sz * legZ,
-                        0.4f, VOX, 0.4f, leg
+                        2.4f, VOX, 2.4f, leg
                     )
                 }
             }
@@ -204,12 +204,12 @@ class VoxelEntityRenderer {
         }
 
         // Head
-        val ozHead = lengthCols * 0.25f + 0.25f
-        val headY = bodyBaseY + bodyRows * VOX - 0.25f
+        val ozHead = (lengthCols * 0.25f + 0.25f) * 6f
+        val headY = bodyBaseY + bodyRows * VOX - 1.5f
         put(0f, headY, ozHead, VOX, VOX, VOX, head)
 
         // Tail nub
-        put(0f, headY - 0.1f, -ozHead, 0.35f, 0.35f, 0.4f, leg)
+        put(0f, headY - 0.6f, -ozHead, 2.1f, 2.1f, 2.4f, leg)
     }
 
     /** Small flame body sitting on top of a campfire block. */
@@ -217,8 +217,8 @@ class VoxelEntityRenderer {
         val cx = x + 0.5f
         val cz = z + 0.5f
         val base = y + 1.0f
-        batch.addBox(cx, base + 0.28f, cz, 0.55f, 0.55f, 0.55f, emberColor, ao = 1.1f)
-        batch.addBox(cx, base + 0.66f, cz, 0.28f, 0.32f, 0.28f, flameCore, ao = 1.15f)
+        batch.addBox(cx, base + 1.68f, cz, 3.3f, 3.3f, 3.3f, emberColor, ao = 1.1f)
+        batch.addBox(cx, base + 3.96f, cz, 1.68f, 1.92f, 1.68f, flameCore, ao = 1.15f)
     }
 
     /**
@@ -267,7 +267,7 @@ class VoxelEntityRenderer {
 
     companion object {
         /** Entity voxel size in world units (half of a terrain block). */
-        private const val VOX = 0.5f
+        private const val VOX = 3.0f
         private const val VOX_HALF = VOX * 0.5f
     }
 }
