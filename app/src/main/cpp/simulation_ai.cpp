@@ -1472,11 +1472,11 @@ void Simulation::spawnAmbience() {
         int ci = clCount_++;
         clX_[ci] = rng_.nextFloat() * sx;
         clZ_[ci] = rng_.nextFloat() * sz;
-        // Varied altitudes, floating well above the terrain (scale-invariant
+        // Varied altitudes, floating well above the tallest peaks (scale-invariant
         // relative to the map span so they read high above any map shape).
-        clY_[ci] = maxSpan * (0.040f + rng_.nextFloat() * 0.032f);
-        // Slightly bigger puffs (~+25%) relative to the map footprint.
-        clScale_[ci] = maxSpan * (0.020f + rng_.nextFloat() * 0.014f);
+        clY_[ci] = maxSpan * (0.075f + rng_.nextFloat() * 0.060f);
+        // Larger puffs (~+60%) relative to the map footprint.
+        clScale_[ci] = maxSpan * (0.032f + rng_.nextFloat() * 0.022f);
         clSpeed_[ci] = 4.f + rng_.nextFloat() * 5.f;
         clSeed_[ci] = rng_.nextFloat() * 100.f;
     }

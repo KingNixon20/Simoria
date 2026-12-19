@@ -354,10 +354,10 @@ uniform float uTableHalfZ;
 
 out vec4 fragColor;
 
-const float ROOM_RX = 5.2;
-const float ROOM_RZ = 5.2;
+const float ROOM_RX = 4.5;
+const float ROOM_RZ = 4.5;
 const float FLOOR_Y = -0.75;
-const float CEIL_Y = 2.75;
+const float CEIL_Y = 2.45;
 
 float hash21(vec2 p) {
     p = fract(p * vec2(123.34, 456.21));
@@ -592,17 +592,17 @@ void main() {
     float bestT = 1e5;
     vec3 fCol = vec3(0.0);
     vec3 fN = vec3(0.0);
-    testBox(ro, rd, vec3(-4.85, FLOOR_Y, -2.35), vec3(-3.35, FLOOR_Y + 0.42, 1.75),
+    testBox(ro, rd, vec3(-4.35, FLOOR_Y, -2.35), vec3(-2.85, FLOOR_Y + 0.42, 1.75),
             vec3(0.34, 0.43, 0.33), bestT, fCol, fN);
-    testBox(ro, rd, vec3(-4.98, FLOOR_Y + 0.42, -2.35), vec3(-4.42, FLOOR_Y + 1.02, 1.75),
+    testBox(ro, rd, vec3(-4.48, FLOOR_Y + 0.42, -2.35), vec3(-3.92, FLOOR_Y + 1.02, 1.75),
             vec3(0.30, 0.38, 0.29), bestT, fCol, fN);
-    testBox(ro, rd, vec3(-4.85, FLOOR_Y + 0.42, -2.72), vec3(-3.35, FLOOR_Y + 0.68, -2.35),
+    testBox(ro, rd, vec3(-4.35, FLOOR_Y + 0.42, -2.72), vec3(-2.85, FLOOR_Y + 0.68, -2.35),
             vec3(0.30, 0.38, 0.29), bestT, fCol, fN);
-    testBox(ro, rd, vec3(-4.85, FLOOR_Y + 0.42, 1.75), vec3(-3.35, FLOOR_Y + 0.68, 2.12),
+    testBox(ro, rd, vec3(-4.35, FLOOR_Y + 0.42, 1.75), vec3(-2.85, FLOOR_Y + 0.68, 2.12),
             vec3(0.30, 0.38, 0.29), bestT, fCol, fN);
-    testBox(ro, rd, vec3(-4.42, FLOOR_Y + 0.42, -1.55), vec3(-4.18, FLOOR_Y + 0.78, -1.05),
+    testBox(ro, rd, vec3(-3.92, FLOOR_Y + 0.42, -1.55), vec3(-3.68, FLOOR_Y + 0.78, -1.05),
             vec3(0.84, 0.76, 0.60), bestT, fCol, fN);
-    testBox(ro, rd, vec3(-4.42, FLOOR_Y + 0.42, 0.35), vec3(-4.18, FLOOR_Y + 0.76, 0.90),
+    testBox(ro, rd, vec3(-3.92, FLOOR_Y + 0.42, 0.35), vec3(-3.68, FLOOR_Y + 0.76, 0.90),
             vec3(0.68, 0.33, 0.25), bestT, fCol, fN);
     testBox(ro, rd, vec3(2.76, FLOOR_Y, -3.42), vec3(2.84, 1.22, -3.34),
             vec3(0.20, 0.15, 0.11), bestT, fCol, fN);

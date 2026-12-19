@@ -240,8 +240,8 @@ void Simulation::generateTerrainInternal() {
             // while larger hills roll higher overall.
             float hBase = 4.9f + broad * 1.9f
                 + (detail - 0.5f) * 1.9f + (bump - 0.5f) * 2.9f;
-            float hv = hBase + hill * (7.2f + broad * 1.6f)
-                + mtn * (7.5f + ridge * 5.5f) + peak * 19.0f;
+            float hv = hBase + hill * (14.4f + broad * 3.2f)
+                + mtn * (15.0f + ridge * 11.0f) + peak * 38.0f;
             int h = static_cast<int>(hv + 0.5f);
             if (h < waterLevel + 1) h = waterLevel + 1;
 
@@ -267,7 +267,7 @@ void Simulation::generateTerrainInternal() {
                 if (h > riverH) h = riverH;
             }
             if (h < 1) h = 1;
-            int maxH = std::min(48, sy - 3);
+            int maxH = std::min(88, sy - 3);
             if (h > maxH) h = maxH;
 
             float temp = tempF.sample(ix, iz, tx, tz);
@@ -275,11 +275,11 @@ void Simulation::generateTerrainInternal() {
             uint8_t top;
             if (h < waterLevel) {
                 top = (h <= 2 || moist < 0.52f) ? kSand : kDirtDark;
-            } else if (h >= 24) {
+            } else if (h >= 48) {
                 top = temp < 0.50f ? kSnow : kStone;
-            } else if (h >= 16) {
+            } else if (h >= 32) {
                 top = kStone;
-            } else if (h >= 10) {
+            } else if (h >= 20) {
                 top = (moist > 0.60f && temp < 0.62f) ? kGrassForest : kStone;
             } else if (h <= waterLevel + 2 && (temp > 0.52f || moist < 0.42f)) {
                 top = kSand;
