@@ -151,6 +151,7 @@ object NativeSim {
     @JvmStatic external fun nativeWeather(handle: Long, rain: Boolean, duration: Float)
     @JvmStatic external fun nativeGenerateTerrain(handle: Long)
     @JvmStatic external fun nativeTerrainRevision(handle: Long): Int
+    @JvmStatic external fun nativeTerrainProgress(handle: Long): Float
     @JvmStatic external fun nativeTerrainChunkCount(handle: Long): Int
     @JvmStatic external fun nativeWaterBlockCount(handle: Long): Int
     @JvmStatic external fun nativeDownloadTerrainChunks(

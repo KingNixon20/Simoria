@@ -49,7 +49,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.simoria.rendering.PerfCounters
 import com.simoria.simulation.CreateElement
+import com.simoria.simulation.PerfPreset
 import com.simoria.simulation.SimSpeed
+import com.simoria.simulation.WaterQuality
 import com.simoria.simulation.SimTypes.AnimalKind
 import com.simoria.simulation.TerrainTool
 
@@ -340,6 +342,21 @@ fun HudOverlay(
     onOpenPauseMenu: () -> Unit,
     onResumeFromPause: () -> Unit,
     onReturnToMainMenu: () -> Unit,
+    settingsOpen: Boolean,
+    terrainLoading: Boolean,
+    terrainLoadProgress: Float,
+    perfPreset: PerfPreset,
+    waterQuality: WaterQuality,
+    simTickHz: Float,
+    shadowsEnabled: Boolean,
+    audioMuted: Boolean,
+    onOpenSettings: () -> Unit,
+    onCloseSettings: () -> Unit,
+    onSelectPerfPreset: (PerfPreset) -> Unit,
+    onSelectWaterQuality: (WaterQuality) -> Unit,
+    onSelectTickHz: (Float) -> Unit,
+    onToggleShadows: () -> Unit,
+    onToggleAudio: () -> Unit,
     onSelectElement: (CreateElement) -> Unit,
     onSelectAnimalKind: (AnimalKind) -> Unit,
     onSelectTerrainTool: (TerrainTool) -> Unit,
@@ -448,8 +465,33 @@ fun HudOverlay(
         if (pauseMenuOpen) {
             PauseMenuOverlay(
                 onResume = onResumeFromPause,
+                onOpenSettings = onOpenSettings,
                 onReturnToMainMenu = onReturnToMainMenu
             )
+        }
+
+        // --- Settings page (opened from the pause menu) -------------------
+        if (settingsOpen) {
+            SettingsOverlay(
+                perfPreset = perfPreset,
+                waterQuality = waterQuality,
+                simTickHz = simTickHz,
+                shadowsEnabled = shadowsEnabled,
+                audioMuted = audioMuted,
+                simSpeed = simSpeed,
+                onSelectPerfPreset = onSelectPerfPreset,
+                onSelectWaterQuality = onSelectWaterQuality,
+                onSelectTickHz = onSelectTickHz,
+                onToggleShadows = onToggleShadows,
+                onToggleAudio = onToggleAudio,
+                onSetSimSpeed = onSetSimSpeed,
+                onClose = onCloseSettings
+            )
+        }
+
+        // --- Terrain load curtain (covers HUD + settings) ------------------
+        if (terrainLoading) {
+            TerrainLoadingOverlay(progress = terrainLoadProgress)
         }
     }
     }
@@ -703,6 +745,7 @@ private fun PauseIconButton(onClick: () -> Unit) {
 @Composable
 private fun PauseMenuOverlay(
     onResume: () -> Unit,
+    onOpenSettings: () -> Unit,
     onReturnToMainMenu: () -> Unit
 ) {
     val scrimInteraction = remember { MutableInteractionSource() }
@@ -740,6 +783,11 @@ private fun PauseMenuOverlay(
                 label = "RESUME",
                 accent = Sage,
                 onClick = onResume
+            )
+            PauseMenuButton(
+                label = "SETTINGS",
+                accent = Amber,
+                onClick = onOpenSettings
             )
             PauseMenuButton(
                 label = "MAIN MENU",

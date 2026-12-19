@@ -207,6 +207,10 @@ class EcosystemSimulation(
     private var resyncHArr: ShortArray? = null
     private var resyncTArr: ShortArray? = null
 
+    // Observable loading state for the in-game loading screen.
+    @Volatile private var terrainLoadInFlight = false
+    @Volatile private var terrainLoadProgressValue = 0f
+
     init {
         wireWorld(world)
         NativeSim.nativeSetWaterQuality(handle, waterQualityValue.ordinal)
@@ -267,6 +271,12 @@ class EcosystemSimulation(
         resyncListeners.clear()
     }
 
+    /** True while an auto-generated terrain load (gen + mirror resync) runs. */
+    val isTerrainLoading: Boolean get() = terrainLoadInFlight
+
+    /** 0..1 progress of the terrain load, driven by native gen + mirror resync. */
+    val terrainLoadProgress: Float get() = terrainLoadProgressValue
+
     // ------------------------------------------------------------------
     // Render-thread frame handoff
     // ------------------------------------------------------------------
@@ -301,6 +311,8 @@ class EcosystemSimulation(
         NativeSim.nativeDrain(handle)
         pollDirtyAndDispatch()
         pollFrame()
+        // Sync mode has no frame loop: finish any terrain mirror resync now.
+        while (resyncActive) stepTerrainResync()
     }
 
     private fun pollDirtyAndDispatch(maxBatches: Int = MAX_DIRTY_BATCHES_PER_FRAME) {
@@ -406,6 +418,7 @@ class EcosystemSimulation(
             beginTerrainResync()
         }
         stepTerrainResync()
+        updateTerrainLoadProgress()
 
         val tickCount = frameBuffer.getInt(NativeSim.H_PROF_TICKS)
         val tickAvg = frameBuffer.getFloat(NativeSim.H_PROF_TICK_AVG_MS)
@@ -434,6 +447,30 @@ class EcosystemSimulation(
         resyncTotalChunks = 0
         resyncChunkOrdinal = 0
         resyncColStart = 0
+        terrainLoadInFlight = false
+        terrainLoadProgressValue = 0f
+    }
+
+    private fun updateTerrainLoadProgress() {
+        if (!terrainLoadInFlight) return
+        if (resyncActive) {
+            val chunkFrac = if (resyncTotalChunks > 0) {
+                resyncChunkOrdinal.toFloat() / resyncTotalChunks
+            } else {
+                1f
+            }
+            val cols = world.sizeX * world.sizeZ
+            val colFrac = if (cols > 0) resyncColStart.toFloat() / cols else 1f
+            terrainLoadProgressValue =
+                0.62f + 0.30f * (chunkFrac * 0.6f + colFrac * 0.4f)
+        } else {
+            val np = NativeSim.nativeTerrainProgress(handle)
+            if (np >= 0f) {
+                terrainLoadProgressValue = 0.04f + 0.56f * np.coerceIn(0f, 1f)
+            } else if (terrainLoadProgressValue < 0.03f) {
+                terrainLoadProgressValue = 0.03f
+            }
+        }
     }
 
     private fun beginTerrainResync() {
@@ -531,6 +568,10 @@ class EcosystemSimulation(
             campfireList = emptyList()
             resyncActive = false
             resyncPresent = null
+            if (terrainLoadInFlight) {
+                terrainLoadProgressValue = 0.94f
+                terrainLoadInFlight = false
+            }
             for (i in resyncListeners.indices) resyncListeners[i]()
         }
     }
@@ -608,6 +649,8 @@ class EcosystemSimulation(
 
     fun generateTerrain() {
         if (destroyed) return
+        terrainLoadInFlight = true
+        terrainLoadProgressValue = 0.02f
         NativeSim.nativeGenerateTerrain(handle)
         drainSyncAndPoll()
     }

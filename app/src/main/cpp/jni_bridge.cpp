@@ -173,6 +173,13 @@ Java_com_simoria_nativebridge_NativeSim_nativeTerrainRevision(JNIEnv*, jclass, j
     return s ? s->terrainRevision() : 0;
 }
 
+JNIEXPORT jfloat JNICALL
+Java_com_simoria_nativebridge_NativeSim_nativeTerrainProgress(JNIEnv*, jclass, jlong handle) {
+    auto* s = simFrom(handle);
+    if (!s || !s->terrainGenerating()) return -1.f;
+    return s->terrainGenProgress();
+}
+
 JNIEXPORT jint JNICALL
 Java_com_simoria_nativebridge_NativeSim_nativeWaterBlockCount(JNIEnv*, jclass, jlong handle) {
     auto* s = simFrom(handle);

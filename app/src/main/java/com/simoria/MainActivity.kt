@@ -32,6 +32,7 @@ import androidx.compose.ui.platform.ViewCompositionStrategy
 import androidx.core.content.ContextCompat
 import com.simoria.ar.ARWorldController
 import com.simoria.audio.HarmonicSynth
+import com.simoria.audio.MenuMusicPlayer
 import com.simoria.rendering.FreeCameraController
 import com.simoria.rendering.SceneRenderer
 import com.simoria.save.WorldStore
@@ -101,6 +102,17 @@ class MainActivity : ComponentActivity() {
     private var brushSize by mutableIntStateOf(CreateElement.DEFAULT_BRUSH)
     private var waterQuality by mutableStateOf(WaterQuality.MEDIUM)
     private var perfPreset by mutableStateOf(PerfPreset.BALANCED)
+    private var settingsOpen by mutableStateOf(false)
+    private var shadowsEnabled by mutableStateOf(true)
+    private var audioMuted by mutableStateOf(false)
+    private var simTickHz by mutableStateOf(10f)
+    private var terrainLoading by mutableStateOf(false)
+    private var terrainLoadProgress by mutableFloatStateOf(0f)
+    private var terrainLoadSeenActive = false
+    private var terrainLoadDoneAt = 0L
+    private var terrainLoadStartedAt = 0L
+    private var menuVisible = true
+    private val menuMusic = MenuMusicPlayer()
     private val hudState = HudState()
 
     private val permissionLauncher = registerForActivityResult(
@@ -123,8 +135,11 @@ class MainActivity : ComponentActivity() {
         window.statusBarColor = AndroidColor.TRANSPARENT
         window.navigationBarColor = AndroidColor.TRANSPARENT
 
+        loadSettings()
         simulation = EcosystemSimulation(startWorker = true)
         synth = HarmonicSynth()
+        synth.muted = audioMuted
+        menuMusic.setMuted(audioMuted)
         worldStore = WorldStore(applicationContext)
 
         showModePicker()
@@ -137,6 +152,10 @@ class MainActivity : ComponentActivity() {
 
     private fun showModePicker() {
         pauseMenuOpen = false
+        settingsOpen = false
+        terrainLoading = false
+        menuVisible = true
+        menuMusic.play(this)
         val picker = ComposeView(this).apply {
             setBackgroundColor(AndroidColor.TRANSPARENT)
             setViewCompositionStrategy(
@@ -151,7 +170,9 @@ class MainActivity : ComponentActivity() {
                             onLoadWorld = { info -> loadSaveFromMenu(info) },
                             saves = saves,
                             loadedName = loadedWorldName,
-                            onRefreshSaves = { saves = worldStore.listSaves() }
+                            onRefreshSaves = { saves = worldStore.listSaves() },
+                            audioMuted = audioMuted,
+                            onToggleAudio = { applyAudioMuted(!audioMuted) }
                         )
                     }
                 }
@@ -187,6 +208,8 @@ class MainActivity : ComponentActivity() {
     // ------------------------------------------------------------------
 
     private fun enterMode(arMode: Boolean) {
+        menuVisible = false
+        menuMusic.stop()
         freeMode = !arMode
         simulation.setActivityActive(true)
         Log.i(TAG, "enterMode: freeMode=$freeMode")
@@ -210,7 +233,10 @@ class MainActivity : ComponentActivity() {
         renderer.setBrushSize(brushSize)
         renderer.setWaterQuality(waterQuality)
         renderer.setPerfPreset(perfPreset)
+        renderer.setShadowsEnabled(shadowsEnabled)
         simulation.waterQuality = waterQuality
+        simulation.tickHz = simTickHz
+        synth.muted = audioMuted
 
         val root = FrameLayout(this)
 
@@ -250,8 +276,8 @@ class MainActivity : ComponentActivity() {
                     Box(
                         Modifier
                             .fillMaxSize()
-                            .pointerInput(freeMode, isPlaced, createMode, terrainMode, selectedElement, pauseMenuOpen) {
-                                if (pauseMenuOpen) return@pointerInput
+                            .pointerInput(freeMode, isPlaced, createMode, terrainMode, selectedElement, pauseMenuOpen, terrainLoading) {
+                                if (pauseMenuOpen || terrainLoading) return@pointerInput
                                 if ((createMode || terrainMode) && (isPlaced || freeMode)) {
                                     awaitEachGesture {
                                         val down = awaitFirstDown(requireUnconsumed = true)
@@ -312,8 +338,8 @@ class MainActivity : ComponentActivity() {
                                     }
                                 }
                             }
-                            .pointerInput(freeMode, isPlaced, createMode, terrainMode, pauseMenuOpen) {
-                                if (pauseMenuOpen) return@pointerInput
+                            .pointerInput(freeMode, isPlaced, createMode, terrainMode, pauseMenuOpen, terrainLoading) {
+                                if (pauseMenuOpen || terrainLoading) return@pointerInput
                                 if ((createMode || terrainMode) && (isPlaced || freeMode)) {
                                     // Paint-mode gestures are handled by the combined
                                     // tap/drag pointerInput above.
@@ -412,7 +438,7 @@ class MainActivity : ComponentActivity() {
                                 speedMode.paused -> "0/S"
                                 speedMode.multiplier > 1f ->
                                     "${speedMode.multiplier.toInt()}X RATE"
-                                else -> "${perfPreset.simTickHz.toInt()}/S"
+                                else -> "${simTickHz.toInt()}/S"
                             },
                             waterQualityLabel = waterQuality.label,
                             perfPresetLabel = perfPreset.label,
@@ -440,21 +466,7 @@ class MainActivity : ComponentActivity() {
                                 synth.playTone(196f, durationMs = 220, gain = 0.07f, partials = 2)
                             },
                             onCyclePerfPreset = {
-                                val next = perfPreset.next()
-                                perfPreset = next
-                                renderer.setPerfPreset(next)
-                                val msg = "PERF ${next.label} · shadow ${next.shadowMapSize} · " +
-                                    "${next.simTickHz.toInt()}Hz tick · " +
-                                    "scale ${(next.renderScale * 100).toInt()}%"
-                                statusHint = msg
-                                statusHintLockedUntil = SystemClock.elapsedRealtime() + 2_000L
-                                Log.i(TAG, "perf preset -> $msg")
-                                synth.playTone(
-                                    340f + next.ordinal * 70f,
-                                    durationMs = 160,
-                                    gain = 0.08f,
-                                    partials = 2
-                                )
+                                applyPerfPreset(perfPreset.next())
                             },
                             onSaveWorld = {
                                 val saveName = WorldStore.defaultName(System.currentTimeMillis())
@@ -499,6 +511,53 @@ class MainActivity : ComponentActivity() {
                             onOpenPauseMenu = { openPauseMenu() },
                             onResumeFromPause = { closePauseMenu() },
                             onReturnToMainMenu = { returnToMainMenu() },
+                            settingsOpen = settingsOpen,
+                            terrainLoading = terrainLoading,
+                            terrainLoadProgress = terrainLoadProgress,
+                            perfPreset = perfPreset,
+                            waterQuality = waterQuality,
+                            simTickHz = simTickHz,
+                            shadowsEnabled = shadowsEnabled,
+                            audioMuted = audioMuted,
+                            onOpenSettings = {
+                                settingsOpen = true
+                                synth.playTone(392f, durationMs = 140, gain = 0.06f, partials = 2)
+                            },
+                            onCloseSettings = {
+                                settingsOpen = false
+                                synth.playTone(294f, durationMs = 140, gain = 0.06f, partials = 2)
+                            },
+                            onSelectPerfPreset = { preset ->
+                                applyPerfPreset(preset)
+                            },
+                            onSelectWaterQuality = { quality ->
+                                applyWaterQuality(quality)
+                            },
+                            onSelectTickHz = { hz ->
+                                simTickHz = hz
+                                simulation.tickHz = hz
+                                persistSettings()
+                                statusHint = "TICK ${hz.toInt()}HZ"
+                                statusHintLockedUntil = SystemClock.elapsedRealtime() + 1_600L
+                                synth.playTone(330f + hz * 8f, durationMs = 130, gain = 0.07f, partials = 2)
+                            },
+                            onToggleShadows = {
+                                shadowsEnabled = !shadowsEnabled
+                                renderer.setShadowsEnabled(shadowsEnabled)
+                                persistSettings()
+                                statusHint = if (shadowsEnabled) "SHADOWS ON" else "SHADOWS OFF"
+                                statusHintLockedUntil = SystemClock.elapsedRealtime() + 1_600L
+                                synth.playTone(
+                                    if (shadowsEnabled) 440f else 294f,
+                                    durationMs = 140, gain = 0.07f, partials = 2
+                                )
+                            },
+                            onToggleAudio = {
+                                applyAudioMuted(!audioMuted)
+                                if (!audioMuted) {
+                                    synth.playTone(523.25f, durationMs = 160, gain = 0.08f, partials = 2)
+                                }
+                            },
                             onCreateToggle = {
                                 createMode = !createMode
                                 if (createMode) terrainMode = false
@@ -553,6 +612,11 @@ class MainActivity : ComponentActivity() {
                                 synth.playTone(330f, durationMs = 120, gain = 0.05f, partials = 2)
                             },
                             onGenerateTerrain = {
+                                terrainLoading = true
+                                terrainLoadProgress = 0.02f
+                                terrainLoadSeenActive = false
+                                terrainLoadDoneAt = 0L
+                                terrainLoadStartedAt = SystemClock.elapsedRealtime()
                                 glView?.queueEvent { simulation.generateTerrain() }
                                 statusHint = "GENERATING TERRAIN"
                                 statusHintLockedUntil = SystemClock.elapsedRealtime() + 3_000L
@@ -573,16 +637,7 @@ class MainActivity : ComponentActivity() {
                                 synth.playTone(293.66f, durationMs = 420, gain = 0.12f, partials = 3)
                             },
                             onCycleWaterQuality = {
-                                val next = waterQuality.next()
-                                waterQuality = next
-                                simulation.waterQuality = next
-                                renderer.setWaterQuality(next)
-                                val msg = "Water ${next.label} · ${next.tickHz.toInt()}Hz tick · " +
-                                    "${next.meshRebuildIntervalFrames}f mesh cadence"
-                                statusHint = msg
-                                statusHintLockedUntil = SystemClock.elapsedRealtime() + 2_000L
-                                Log.i(TAG, "water quality -> $msg")
-                                synth.playTone(330.0f + next.ordinal * 55f, durationMs = 160, gain = 0.08f, partials = 2)
+                                applyWaterQuality(waterQuality.next())
                             }
                         )
                     }
@@ -616,17 +671,20 @@ class MainActivity : ComponentActivity() {
         if (pauseMenuOpen) return
         speedBeforePauseMenu = speedMode
         pauseMenuOpen = true
+        settingsOpen = false
         if (!simulation.isPaused) simulation.isPaused = true
     }
 
     private fun closePauseMenu() {
         if (!pauseMenuOpen) return
         pauseMenuOpen = false
+        settingsOpen = false
         applySpeedMode(speedBeforePauseMenu)
     }
 
     private fun returnToMainMenu() {
         pauseMenuOpen = false
+        settingsOpen = false
         simulation.setActivityActive(false)
         glView?.onPause()
         if (!freeMode) arController?.pause()
@@ -752,9 +810,56 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                 }
-                delay(250)
+                updateTerrainLoading()
+                delay(if (terrainLoading) 60 else 250)
             }
         }
+    }
+
+    /** Drive the in-game loading curtain from sim progress + mesh streaming. */
+    private fun updateTerrainLoading() {
+        if (!terrainLoading) return
+        val now = SystemClock.elapsedRealtime()
+        val simLoading = simulation.isTerrainLoading
+        if (simLoading) terrainLoadSeenActive = true
+        if (!terrainLoadSeenActive) {
+            terrainLoadProgress = maxOf(terrainLoadProgress, 0.02f)
+            if (now - terrainLoadStartedAt > 5_000L) {
+                terrainLoading = false
+            }
+            return
+        }
+        if (simLoading) {
+            terrainLoadProgress = maxOf(
+                terrainLoadProgress,
+                simulation.terrainLoadProgress.coerceIn(0f, 0.94f)
+            )
+            return
+        }
+        // Generation + mirror resync finished; wait for the first LOD batches
+        // to stream in (bounded, so a slow device can never hang on loading).
+        val streaming = renderer.isInitialTerrainStreaming()
+        if (streaming && now - terrainLoadStartedAt < 12_000L) {
+            terrainLoadProgress = minOf(
+                0.995f,
+                maxOf(terrainLoadProgress, 0.94f) + 0.0022f
+            )
+            return
+        }
+        terrainLoadProgress = 1f
+        if (terrainLoadDoneAt == 0L) {
+            terrainLoadDoneAt = now
+        } else if (now - terrainLoadDoneAt > 280L) {
+            terrainLoading = false
+            terrainLoadDoneAt = 0L
+        }
+    }
+
+    private fun applyAudioMuted(muted: Boolean) {
+        audioMuted = muted
+        synth.muted = muted
+        menuMusic.setMuted(muted)
+        persistSettings()
     }
 
     private fun ensureCameraPermission() {
@@ -778,6 +883,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        if (menuVisible) menuMusic.play(this)
         if (glView != null) simulation.setActivityActive(true)
         if (!freeMode) {
             val ar = arController
@@ -794,6 +900,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onPause() {
+        menuMusic.pause()
         simulation.setActivityActive(false)
         glView?.onPause()
         if (!freeMode) {
@@ -805,13 +912,82 @@ class MainActivity : ComponentActivity() {
     override fun onDestroy() {
         simulation.clearTerrainListeners()
         simulation.destroy()
+        menuMusic.release()
         synth.release()
         arController?.destroy()
         uiScope.cancel()
         super.onDestroy()
     }
 
+    // ------------------------------------------------------------------
+    // Settings (persisted in SharedPreferences)
+    // ------------------------------------------------------------------
+
+    private fun applyPerfPreset(preset: PerfPreset) {
+        perfPreset = preset
+        renderer.setPerfPreset(preset)
+        persistSettings()
+        val msg = "PERF ${preset.label} · shadow ${preset.shadowMapSize} · " +
+            "LOD ${preset.lodStep} · scale ${(preset.renderScale * 100).toInt()}%"
+        statusHint = msg
+        statusHintLockedUntil = SystemClock.elapsedRealtime() + 2_000L
+        Log.i(TAG, "perf preset -> $msg")
+        synth.playTone(
+            340f + preset.ordinal * 70f,
+            durationMs = 160,
+            gain = 0.08f,
+            partials = 2
+        )
+    }
+
+    private fun applyWaterQuality(quality: WaterQuality) {
+        waterQuality = quality
+        simulation.waterQuality = quality
+        renderer.setWaterQuality(quality)
+        persistSettings()
+        val msg = "Water ${quality.label} · ${quality.tickHz.toInt()}Hz tick · " +
+            "${quality.meshRebuildIntervalFrames}f mesh cadence"
+        statusHint = msg
+        statusHintLockedUntil = SystemClock.elapsedRealtime() + 2_000L
+        Log.i(TAG, "water quality -> $msg")
+        synth.playTone(
+            330.0f + quality.ordinal * 55f,
+            durationMs = 160,
+            gain = 0.08f,
+            partials = 2
+        )
+    }
+
+    private fun loadSettings() {
+        val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+        perfPreset = runCatching {
+            PerfPreset.valueOf(prefs.getString(KEY_PERF_PRESET, PerfPreset.BALANCED.name)!!)
+        }.getOrDefault(PerfPreset.BALANCED)
+        waterQuality = runCatching {
+            WaterQuality.valueOf(prefs.getString(KEY_WATER_QUALITY, WaterQuality.MEDIUM.name)!!)
+        }.getOrDefault(WaterQuality.MEDIUM)
+        simTickHz = prefs.getFloat(KEY_SIM_TICK_HZ, 10f).coerceIn(5f, 15f)
+        shadowsEnabled = prefs.getBoolean(KEY_SHADOWS, true)
+        audioMuted = prefs.getBoolean(KEY_AUDIO_MUTED, false)
+    }
+
+    private fun persistSettings() {
+        getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit()
+            .putString(KEY_PERF_PRESET, perfPreset.name)
+            .putString(KEY_WATER_QUALITY, waterQuality.name)
+            .putFloat(KEY_SIM_TICK_HZ, simTickHz)
+            .putBoolean(KEY_SHADOWS, shadowsEnabled)
+            .putBoolean(KEY_AUDIO_MUTED, audioMuted)
+            .apply()
+    }
+
     companion object {
         private const val TAG = "SimoriaAR"
+        private const val PREFS_NAME = "simoria_settings"
+        private const val KEY_PERF_PRESET = "perf_preset"
+        private const val KEY_WATER_QUALITY = "water_quality"
+        private const val KEY_SIM_TICK_HZ = "sim_tick_hz"
+        private const val KEY_SHADOWS = "shadows"
+        private const val KEY_AUDIO_MUTED = "audio_muted"
     }
 }

@@ -180,6 +180,8 @@ public:
 
     // --- Terrain generator / full-world resync ------------------------------
     int terrainRevision() const { return terrainRevision_.load(std::memory_order_relaxed); }
+    bool terrainGenerating() const { return terrainGenerating_.load(std::memory_order_relaxed); }
+    float terrainGenProgress() const { return terrainGenProgress_.load(std::memory_order_relaxed); }
     int waterBlockCount();
     int terrainChunkCount();
     int downloadTerrainChunks(uint8_t* dst, int startOrdinal, int maxChunks);
@@ -382,6 +384,8 @@ private:
 
     uint32_t terrainGenCounter_ = 0;
     std::atomic<bool> generateRequested_{false};
+    std::atomic<bool> terrainGenerating_{false};
+    std::atomic<float> terrainGenProgress_{0.f};
 
     std::atomic<int> hudDirtyMeshed_{0};
     std::atomic<float> hudUploadMs_{0.f};

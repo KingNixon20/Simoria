@@ -25,6 +25,10 @@ class HarmonicSynth(
     private var track: AudioTrack? = null
     private var released = false
 
+    /** When true all chime output is suppressed (settings audio toggle). */
+    @Volatile
+    var muted: Boolean = false
+
     // Pentatonic-ish palette — frequencies in Hz, warm and consonant
     private val nodeFreqs = floatArrayOf(
         261.63f,  // C4
@@ -154,7 +158,7 @@ class HarmonicSynth(
 
     @Synchronized
     private fun writeBuffer(mono: FloatArray) {
-        if (released || mono.isEmpty()) return
+        if (released || muted || mono.isEmpty()) return
         val t = ensureTrack() ?: return
         val pcm = ShortArray(mono.size)
         for (i in mono.indices) {

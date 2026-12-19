@@ -86,7 +86,9 @@ fun MainMenuScreen(
     saves: List<WorldStore.SaveInfo>,
     loadedName: String?,
     onRefreshSaves: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    audioMuted: Boolean = false,
+    onToggleAudio: () -> Unit = {}
 ) {
     var showSaves by rememberSaveable { mutableStateOf(false) }
 
@@ -113,7 +115,9 @@ fun MainMenuScreen(
                 onOpenSaves = {
                     onRefreshSaves()
                     showSaves = true
-                }
+                },
+                audioMuted = audioMuted,
+                onToggleAudio = onToggleAudio
             )
         }
     }
@@ -125,12 +129,12 @@ private fun MenuHome(
     loadedName: String?,
     onStartAr: () -> Unit,
     onStartNonAr: () -> Unit,
-    onOpenSaves: () -> Unit
+    onOpenSaves: () -> Unit,
+    audioMuted: Boolean,
+    onToggleAudio: () -> Unit
 ) {
     var started by remember { mutableStateOf(false) }
     LaunchedEffect(Unit) { started = true }
-
-    var muted by rememberSaveable { mutableStateOf(false) }
 
     Box(Modifier.fillMaxSize()) {
         Column(
@@ -253,8 +257,8 @@ private fun MenuHome(
             )
             Spacer(Modifier.weight(1f))
             AudioToggle(
-                muted = muted,
-                onToggle = { muted = !muted }
+                muted = audioMuted,
+                onToggle = onToggleAudio
             )
         }
     }

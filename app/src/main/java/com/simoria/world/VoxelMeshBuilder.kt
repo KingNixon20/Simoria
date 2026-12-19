@@ -627,83 +627,96 @@ object VoxelMeshBuilder {
             val vHi = when (vAxis) { 0 -> maxX; 1 -> maxY + 1; else -> maxZ }
             val uLen = uHi - uLo
             val vLen = vHi - vLo
-            if (uLen <= 0 || vLen <= 0) continue
-            val mask = maskBuffer(uLen * vLen)
+            val sCount = sHi - sLo
+            if (uLen <= 0 || vLen <= 0 || sCount <= 0) continue
 
-            for (slice in sLo until sHi) {
-                java.util.Arrays.fill(mask, 0, uLen * vLen, -1)
-                sigCount = 0
+            val maskStride = uLen * vLen
+            val masks = maskBuffer(sCount * maskStride)
+            val sliceUsed = BooleanArray(sCount)
+            sigCount = 0
 
-                // --- Build the face mask; emit non-uniform faces directly ---
-                for (vi in 0 until vLen) {
-                    val V = vLo + vi
-                    val maskRow = vi * uLen
-                    for (ui in 0 until uLen) {
-                        val U = uLo + ui
-                        var bx = 0
-                        var by = 0
-                        var bz = 0
-                        when (nAxis) {
-                            0 -> bx = slice
-                            1 -> by = slice
-                            else -> bz = slice
+            // Scan every column once (top-down) instead of every face plane
+            // across the whole region volume — skips empty air and water
+            // columns entirely, which is far faster on tall generated terrain.
+            for (z in minZ until maxZ) {
+                for (x in minX until maxX) {
+                    var y = world.topAnyY(x, z)
+                    if (y < 0) continue
+                    if (y > maxY) y = maxY
+                    // Water pass: liquid only ever sits above the solid column
+                    // top, so skip dry columns and solid interiors entirely.
+                    val stopY = if (includeWater) world.solidHeight(x, z) else -1
+                    while (y > stopY) {
+                        val id = world.getBlockId(x, y, z)
+                        if (id != 0) {
+                            val type = BlockType.fromId(id)
+                            if (type.isLiquid == includeWater) {
+                                val otherId = world.getBlockId(x + nrmX, y + nrmY, z + nrmZ)
+                                val other = if (otherId == 0) BlockType.AIR else BlockType.fromId(otherId)
+                                val visible = other == BlockType.AIR ||
+                                    (other.isLiquid && !type.isLiquid) ||
+                                    (other.isTransparent && !type.isTransparent)
+                                if (visible && !(type.isLiquid && other.isSolid)) {
+                                    computeFaceAttrs(
+                                        world, type, x, y, z, face,
+                                        rgba, attr
+                                    )
+                                    if (isUniformAttr(attr)) {
+                                        val slice: Int
+                                        val uu: Int
+                                        val vv: Int
+                                        when (nAxis) {
+                                            0 -> { slice = x; uu = when (uAxis) { 1 -> y; 2 -> z; else -> x }; vv = when (vAxis) { 0 -> x; 1 -> y; else -> z } }
+                                            1 -> { slice = y; uu = when (uAxis) { 0 -> x; 2 -> z; else -> y }; vv = when (vAxis) { 0 -> x; 1 -> y; else -> z } }
+                                            else -> { slice = z; uu = when (uAxis) { 0 -> x; 1 -> y; else -> z }; vv = when (vAxis) { 0 -> x; 1 -> y; else -> z } }
+                                        }
+                                        val si = slice - sLo
+                                        if (si >= 0 && si < sCount) {
+                                            val base = si * maskStride
+                                            if (!sliceUsed[si]) {
+                                                java.util.Arrays.fill(masks, base, base + maskStride, -1)
+                                                sliceUsed[si] = true
+                                            }
+                                            masks[base + (vv - vLo) * uLen + (uu - uLo)] = internUniformSig(attr)
+                                        }
+                                    } else {
+                                        emitSingleFace(out, face, x, y, z, attr, overlap)
+                                    }
+                                }
+                            }
                         }
-                        when (uAxis) {
-                            0 -> bx = U
-                            1 -> by = U
-                            else -> bz = U
-                        }
-                        when (vAxis) {
-                            0 -> bx = V
-                            1 -> by = V
-                            else -> bz = V
-                        }
-
-                        val type = world.getBlock(bx, by, bz)
-                        if (type == BlockType.AIR) continue
-                        if (type.isLiquid != includeWater) continue
-
-                        val other = world.getBlock(bx + nrmX, by + nrmY, bz + nrmZ)
-                        val visible = other == BlockType.AIR ||
-                            (other.isLiquid && !type.isLiquid) ||
-                            (other.isTransparent && !type.isTransparent)
-                        if (!visible) continue
-                        if (type.isLiquid && other.isSolid) continue
-
-                        computeFaceAttrs(
-                            world, type, bx, by, bz, face,
-                            rgba, attr
-                        )
-                        if (isUniformAttr(attr)) {
-                            val id = internUniformSig(attr)
-                            mask[maskRow + ui] = id
-                        } else {
-                            emitSingleFace(out, face, bx, by, bz, attr, overlap)
-                        }
+                        y--
                     }
                 }
+            }
 
-                // --- Greedy merge uniform faces into rectangles -------------
-                val planeCoord = slice + planeOff
+            // Greedy merge uniform faces per touched plane.
+            for (si in 0 until sCount) {
+                if (!sliceUsed[si]) continue
+                val base = si * maskStride
+                val planeCoord = sLo + si + planeOff
                 for (vi in 0 until vLen) {
                     var ui = 0
+                    val rowBase = base + vi * uLen
                     while (ui < uLen) {
-                        val id = mask[vi * uLen + ui]
+                        val id = masks[rowBase + ui]
                         if (id < 0) {
                             ui++
                             continue
                         }
                         var w = 1
-                        while (ui + w < uLen && mask[vi * uLen + ui + w] == id) w++
+                        while (ui + w < uLen && masks[rowBase + ui + w] == id) w++
                         var h = 1
                         var extend = true
                         while (extend && vi + h < vLen) {
-                            val base = (vi + h) * uLen + ui
-                            for (k in 0 until w) {
-                                if (mask[base + k] != id) {
+                            val rbase = base + (vi + h) * uLen + ui
+                            var k = 0
+                            while (k < w) {
+                                if (masks[rbase + k] != id) {
                                     extend = false
                                     break
                                 }
+                                k++
                             }
                             if (extend) h++
                         }
@@ -714,8 +727,8 @@ object VoxelMeshBuilder {
                             id, overlap
                         )
                         for (hh in 0 until h) {
-                            val base = (vi + hh) * uLen + ui
-                            for (ww in 0 until w) mask[base + ww] = -1
+                            val rbase = base + (vi + hh) * uLen + ui
+                            for (ww in 0 until w) masks[rbase + ww] = -1
                         }
                         ui += w
                     }

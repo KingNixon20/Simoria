@@ -130,6 +130,8 @@ void Simulation::workerLoop() {
 }
 
 void Simulation::generateTerrainInternal() {
+    terrainGenerating_.store(true, std::memory_order_relaxed);
+    terrainGenProgress_.store(0.f, std::memory_order_relaxed);
     uint64_t seedSnap;
     uint64_t rngSnap;
     int sx, sy, sz;
@@ -185,6 +187,12 @@ void Simulation::generateTerrainInternal() {
             tempF.v[i] = fbm2(fx / 520.f + 11.f, fz / 520.f - 7.f, genSeed ^ 0x1234ULL, 2);
             moistF.v[i] = fbm2(fx / 430.f - 19.f, fz / 430.f + 23.f, genSeed ^ 0x77AAULL, 2);
         }
+        if ((iz & 7) == 0) {
+            terrainGenProgress_.store(
+                0.04f + 0.26f * (static_cast<float>(iz + 1) / static_cast<float>(gh)),
+                std::memory_order_relaxed
+            );
+        }
     }
 
     // Phase 2 (lock-free): resolve per-column heights/top blocks.
@@ -209,14 +217,23 @@ void Simulation::generateTerrainInternal() {
             float broad = broadF.sample(ix, iz, tx, tz);
             float detail = detailF.sample(ix, iz, tx, tz);
             float hf = broad * 0.72f + detail * 0.28f;
-            float hill = smoothstep(clampf((hf - 0.53f) / 0.24f, 0.f, 1.f));
+            // Slightly wider hill ramp = gentler flanks.
+            float hill = smoothstep(clampf((hf - 0.51f) / 0.30f, 0.f, 1.f));
             float mtnMask = mtnMaskF.sample(ix, iz, tx, tz);
-            float mtn = smoothstep(clampf((mtnMask - 0.58f) / 0.07f, 0.f, 1.f));
+            // Much wider mountain ramp than the old cliff-like threshold:
+            // slopes ease in gradually instead of jumping up at a hard edge.
+            float mtnRaw = clampf((mtnMask - 0.52f) / 0.30f, 0.f, 1.f);
+            float mtn = mtnRaw * mtnRaw * (3.f - 2.f * mtnRaw);
             float ridge = mtn > 0.01f ? ridgeF.sample(ix, iz, tx, tz) : 0.5f;
+            // Pointy summit profile: ridged (cusp-shaped) crests concentrate
+            // height into sharp tips instead of a broad flat plateau.
+            float crest = 1.f - std::fabs(clampf(ridge, 0.f, 1.f) * 2.f - 1.f);
+            float detCrest = 1.f - std::fabs(clampf(detail, 0.f, 1.f) * 2.f - 1.f);
+            float peak = mtn * mtn * crest * (0.45f + 0.55f * detCrest);
             // Lower, flatter lowlands keep lake/stream basins readable while
-            // hills and mountains rise sharply above them.
+            // hills and mountains rise gradually above them.
             float hBase = 4.6f + broad * 1.6f + (detail - 0.5f) * 1.0f;
-            float hv = hBase + hill * 4.6f + mtn * (13.f + ridge * 21.f);
+            float hv = hBase + hill * 4.3f + mtn * (7.0f + ridge * 5.0f) + peak * 20.0f;
             int h = static_cast<int>(hv + 0.5f);
             if (h < waterLevel + 1) h = waterLevel + 1;
 
@@ -270,11 +287,20 @@ void Simulation::generateTerrainInternal() {
             heights[row + x] = static_cast<int16_t>(h);
             tops[row + x] = top;
         }
+        if ((z & 15) == 0) {
+            terrainGenProgress_.store(
+                0.30f + 0.50f * (static_cast<float>(z + 1) / static_cast<float>(sz)),
+                std::memory_order_relaxed
+            );
+        }
     }
 
     // Phase 3: install into the world under the state lock.
+    terrainGenProgress_.store(0.82f, std::memory_order_relaxed);
     std::lock_guard<std::mutex> lk(stateMutex_);
     generateTerrainApply(heights.data(), tops.data(), sx, sy, sz, waterLevel);
+    terrainGenProgress_.store(1.0f, std::memory_order_relaxed);
+    terrainGenerating_.store(false, std::memory_order_relaxed);
 }
 
 void Simulation::generateTerrainApply(
@@ -284,6 +310,7 @@ void Simulation::generateTerrainApply(
         return; // world dimensions changed mid-generation (reset/load)
     }
     world_.buildTerrain(heights, tops, waterLevel);
+    terrainGenProgress_.store(0.90f, std::memory_order_relaxed);
     world_.clearAllDirty();
     {
         std::lock_guard<std::mutex> dlk(dirtyMutex_);
@@ -308,6 +335,7 @@ void Simulation::generateTerrainApply(
         }
         if (water_.cellCount() >= waterCellCap) break;
     }
+    terrainGenProgress_.store(0.96f, std::memory_order_relaxed);
     waterTickAccum_ = 0.f;
     waterFlowSteps_ = 0;
     waterGraceTimer_ = 0.f;
@@ -383,6 +411,8 @@ void Simulation::resetLocked(uint64_t seed, int sx, int sy, int sz, int waterLev
     nextResourceId_ = 100;
     ambienceSpawned_ = false;
     aiAccumulator_ = 0.f;
+    terrainGenerating_.store(false, std::memory_order_relaxed);
+    terrainGenProgress_.store(0.f, std::memory_order_relaxed);
     waterTickAccum_ = 0.f;
     waterFlowSteps_ = 0;
     waterGraceTimer_ = 0.f;

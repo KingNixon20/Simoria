@@ -51,6 +51,8 @@ uniform float uEmissiveBoost;
 uniform float uAlpha;
 uniform float uTime;
 uniform float uVoxelTerrain;
+uniform float uWoodGrain;
+uniform float uWoodScale;
 
 uniform sampler2D uShadowMap;
 uniform mat4 uLightVP;
@@ -97,6 +99,31 @@ void main() {
         float vary = mix(1.0, 0.93 + 0.14 * vh, detail);
         float seam = mix(1.0, 0.82, seamLine * detail);
         albedo *= vary * seam;
+    }
+
+    // --- Antique wood grain (table pass only) ----------------------------
+    if (uWoodGrain > 0.5) {
+        vec3 q = vLocalPos;
+        vec3 an = abs(normalize(vLocalNormal));
+        float along;
+        float across;
+        if (an.y > 0.5) { along = q.x; across = q.z; }
+        else if (an.x > 0.5) { along = q.z; across = q.y; }
+        else { along = q.x; across = q.y; }
+        float normAcross = across * uWoodScale;
+        float normAlong = along * uWoodScale;
+        float warp = sin(normAcross * 34.0 + sin(normAlong * 9.0) * 1.8);
+        float grain = 0.5 + 0.5 * sin(normAlong * 120.0 + warp * 3.0 + normAcross * 17.0);
+        float ring = smoothstep(0.22, 0.85, grain);
+        float plank;
+        if (an.y > 0.5) {
+            float p = fract(normAcross * 13.0);
+            plank = smoothstep(0.0, 0.055, min(p, 1.0 - p));
+        } else {
+            float p = fract(normAcross * 8.0);
+            plank = 0.55 + 0.45 * smoothstep(0.0, 0.06, min(p, 1.0 - p));
+        }
+        albedo *= (0.82 + 0.26 * ring) * mix(0.62, 1.0, plank);
     }
 
     vec3 l = normalize(uLightDir);
@@ -294,52 +321,311 @@ void main() {
 
     val SKY_FRAGMENT = """
 #version 300 es
-precision mediump float;
+precision highp float;
 in vec3 vRayDir;
+
 uniform vec3 uSkyTint;
 uniform vec3 uLightDir;
 uniform vec3 uLightColor;
 uniform float uAmbient;
 uniform float uTime;
+uniform vec3 uCamPos;
+
 out vec4 fragColor;
 
-float hash13(vec3 p) {
-    p = fract(p * 0.1031);
-    p += dot(p, p.yzx + 33.33);
-    return fract((p.x + p.y) * p.z);
+const float ROOM_RX = 5.2;
+const float ROOM_RZ = 5.2;
+const float FLOOR_Y = -0.75;
+const float CEIL_Y = 2.75;
+
+float hash21(vec2 p) {
+    p = fract(p * vec2(123.34, 456.21));
+    p += dot(p, p + 45.32);
+    return fract(p.x * p.y);
+}
+
+float boxHit(vec3 ro, vec3 rd, vec3 mn, vec3 mx) {
+    vec3 r = vec3(
+        abs(rd.x) < 1e-4 ? (rd.x < 0.0 ? -1e-4 : 1e-4) : rd.x,
+        abs(rd.y) < 1e-4 ? (rd.y < 0.0 ? -1e-4 : 1e-4) : rd.y,
+        abs(rd.z) < 1e-4 ? (rd.z < 0.0 ? -1e-4 : 1e-4) : rd.z
+    );
+    vec3 inv = 1.0 / r;
+    vec3 t0 = (mn - ro) * inv;
+    vec3 t1 = (mx - ro) * inv;
+    vec3 tsm = min(t0, t1);
+    vec3 tbg = max(t0, t1);
+    float tn = max(max(tsm.x, tsm.y), tsm.z);
+    float tf = min(min(tbg.x, tbg.y), tbg.z);
+    if (tf < max(tn, 0.0)) return 1e5;
+    return tn > 0.001 ? tn : 1e5;
+}
+
+vec3 boxNormal(vec3 p, vec3 mn, vec3 mx) {
+    if (abs(p.x - mn.x) < 0.003) return vec3(-1.0, 0.0, 0.0);
+    if (abs(p.x - mx.x) < 0.003) return vec3(1.0, 0.0, 0.0);
+    if (abs(p.y - mn.y) < 0.003) return vec3(0.0, -1.0, 0.0);
+    if (abs(p.y - mx.y) < 0.003) return vec3(0.0, 1.0, 0.0);
+    if (abs(p.z - mn.z) < 0.003) return vec3(0.0, 0.0, -1.0);
+    return vec3(0.0, 0.0, 1.0);
+}
+
+void testBox(
+    vec3 ro, vec3 rd, vec3 mn, vec3 mx, vec3 col,
+    inout float bestT, inout vec3 bestCol, inout vec3 bestN
+) {
+    float t = boxHit(ro, rd, mn, mx);
+    if (t < bestT) {
+        vec3 p = ro + rd * t;
+        bestT = t;
+        bestCol = col;
+        bestN = boxNormal(p, mn, mx);
+    }
 }
 
 void main() {
+    vec3 ro = uCamPos;
     vec3 rd = normalize(vRayDir);
-    float h = clamp(rd.y * 0.5 + 0.5, 0.0, 1.0);
+    vec3 safeRd = vec3(
+        abs(rd.x) < 1e-4 ? (rd.x < 0.0 ? -1e-4 : 1e-4) : rd.x,
+        abs(rd.y) < 1e-4 ? (rd.y < 0.0 ? -1e-4 : 1e-4) : rd.y,
+        abs(rd.z) < 1e-4 ? (rd.z < 0.0 ? -1e-4 : 1e-4) : rd.z
+    );
 
-    vec3 zenith  = uSkyTint * vec3(0.34, 0.60, 1.05);
-    vec3 horizon = mix(uSkyTint, vec3(1.0, 0.98, 0.92), 0.35) + vec3(0.04, 0.03, 0.02);
-    vec3 col = mix(horizon, zenith, smoothstep(0.02, 0.62, h));
+    float tx = ((rd.x > 0.0 ? ROOM_RX : -ROOM_RX) - ro.x) / safeRd.x;
+    float ty = ((rd.y > 0.0 ? CEIL_Y : FLOOR_Y) - ro.y) / safeRd.y;
+    float tz = ((rd.z > 0.0 ? ROOM_RZ : -ROOM_RZ) - ro.z) / safeRd.z;
+    if (tx <= 0.0) tx = 1e5;
+    if (ty <= 0.0) ty = 1e5;
+    if (tz <= 0.0) tz = 1e5;
 
-    // Ground-side haze so the lower hemisphere is not a hard cut
-    if (rd.y < 0.0) {
-        vec3 ground = uSkyTint * vec3(0.55, 0.65, 0.75);
-        col = mix(col, ground, smoothstep(0.0, -0.35, rd.y));
+    float tRoom = min(tx, min(ty, tz));
+    vec3 p = ro + rd * tRoom;
+    vec3 n;
+    vec3 albedo;
+    bool windowPane = false;
+    bool isFloor = false;
+
+    if (ty <= tx && ty <= tz) {
+        n = rd.y < 0.0 ? vec3(0.0, 1.0, 0.0) : vec3(0.0, -1.0, 0.0);
+        if (rd.y < 0.0) {
+            isFloor = true;
+            albedo = vec3(0.50, 0.355, 0.23);
+            float row = floor(p.z * 3.4);
+            float stagger = hash21(vec2(row, 7.3));
+            float px = p.x * 0.75 + stagger * 1.7;
+            float plankId = floor(px);
+            float seamX = abs(fract(px + 0.5) - 0.5);
+            float seamZ = abs(fract(p.z * 3.4 + 0.5) - 0.5);
+            float seam = smoothstep(0.455, 0.5, max(seamX, seamZ));
+            float tone = 0.84 + 0.28 * hash21(vec2(plankId, row));
+            float grain = 0.93 + 0.07 * sin(px * 22.0 + p.z * 5.0 + stagger * 8.0);
+            albedo *= tone * grain * (1.0 - 0.42 * seam);
+
+            float rugX = abs(p.x) / 2.35;
+            float rugZ = abs(p.z) / 1.90;
+            float rugD = max(rugX, rugZ);
+            if (rugD < 1.0) {
+                vec3 rugA = vec3(0.44, 0.19, 0.15);
+                vec3 rugB = vec3(0.80, 0.69, 0.51);
+                vec3 rugC = vec3(0.21, 0.34, 0.37);
+                float diamond = abs(fract((p.x + p.z) * 0.62) - 0.5) +
+                                abs(fract((p.x - p.z) * 0.86) - 0.5);
+                float motif = smoothstep(0.48, 0.56, diamond);
+                vec3 rug = mix(rugA, rugB, motif * 0.32);
+                float medallion = 1.0 - smoothstep(0.22, 0.30, max(rugX, rugZ) * 0.8);
+                rug = mix(rug, rugC, medallion * 0.55);
+                float border = smoothstep(0.80, 0.84, rugD) *
+                               (1.0 - smoothstep(0.92, 0.95, rugD));
+                rug = mix(rug, rugB, border * 0.6);
+                albedo = mix(albedo, rug, 1.0 - smoothstep(0.975, 1.0, rugD));
+            }
+
+            vec2 q = vec2(max(abs(p.x) - 0.92, 0.0), max(abs(p.z) - 0.92, 0.0));
+            float shadow = 1.0 - smoothstep(0.0, 0.40, length(q));
+            albedo *= 1.0 - 0.42 * shadow;
+        } else {
+            albedo = vec3(0.86, 0.84, 0.78);
+            if (abs(p.x) > ROOM_RX - 0.28 || abs(p.z) > ROOM_RZ - 0.28) {
+                albedo = vec3(0.80, 0.77, 0.70);
+            }
+        }
+    } else {
+        if (tx <= tz) {
+            n = rd.x < 0.0 ? vec3(1.0, 0.0, 0.0) : vec3(-1.0, 0.0, 0.0);
+        } else {
+            n = rd.z < 0.0 ? vec3(0.0, 0.0, 1.0) : vec3(0.0, 0.0, -1.0);
+        }
+        float uWall = abs(n.x) > 0.5 ? p.z : p.x;
+
+        albedo = vec3(0.85, 0.79, 0.67);
+        albedo *= 0.97 + 0.03 * sin(uWall * 46.0);
+        albedo *= 0.97 + 0.05 * hash21(vec2(floor(uWall * 23.0), floor(p.y * 23.0)));
+
+        if (p.y < FLOOR_Y + 0.85) {
+            albedo = vec3(0.40, 0.29, 0.19);
+            float panel = abs(fract(uWall * 1.6 + 0.25) - 0.5);
+            albedo *= 0.88 + 0.12 * smoothstep(0.45, 0.49, panel);
+            albedo *= 0.94 + 0.06 * sin(p.y * 55.0);
+            if (p.y > FLOOR_Y + 0.80) albedo = vec3(0.50, 0.375, 0.245);
+        }
+        if (p.y < FLOOR_Y + 0.12) {
+            albedo = vec3(0.24, 0.175, 0.12);
+        }
+
+        if (n.z > 0.5) {
+            float wx = p.x;
+            float wy = p.y;
+            if (wx > -2.35 && wx < 1.0 && wy > 0.42 && wy < 2.15) {
+                bool frame = wx < -2.23 || wx > 0.88 || wy < 0.54 || wy > 2.03;
+                bool mullion = abs(wx + 0.675) < 0.035 || abs(wy - 1.285) < 0.035;
+                if (frame || mullion) {
+                    albedo = vec3(0.30, 0.21, 0.14);
+                } else {
+                    float vy = clamp((wy - 0.54) / 1.49, 0.0, 1.0);
+                    vec3 skyLow = vec3(1.0, 0.93, 0.78);
+                    vec3 skyHigh = vec3(0.46, 0.69, 0.87);
+                    albedo = mix(skyLow, skyHigh, smoothstep(0.05, 0.85, vy));
+                    float hillBase = 0.72 + 0.06 * sin(wx * 3.1);
+                    float hill = smoothstep(hillBase, hillBase + 0.04, wy);
+                    albedo = mix(albedo, vec3(0.55, 0.70, 0.52), hill * 0.55);
+                    windowPane = true;
+                }
+            }
+            if (wy > 0.30 && wy < 2.32 &&
+                ((wx > -2.80 && wx < -2.35) || (wx > 1.0 && wx < 1.45))) {
+                float fold = 0.80 + 0.20 * sin(wx * 62.0);
+                albedo = vec3(0.72, 0.62, 0.47) * fold;
+            }
+            if (wy > 2.32 && wy < 2.39 && wx > -2.90 && wx < 1.55) {
+                albedo = vec3(0.23, 0.17, 0.12);
+            }
+            if (wx > 1.60 && wx < 3.60 && wy > FLOOR_Y + 0.12 && wy < 2.05) {
+                if (wx < 1.68 || wx > 3.52 || wy > 1.97) {
+                    albedo = vec3(0.24, 0.17, 0.11);
+                } else {
+                    float sy = (wy - FLOOR_Y) * 1.72;
+                    float shelfRow = floor(sy);
+                    float inRow = fract(sy);
+                    float bookPos = (wx - 1.68) * 13.0;
+                    float bookId = floor(bookPos);
+                    float bh = hash21(vec2(bookId, shelfRow));
+                    float bookLine = fract(bookPos);
+                    if (inRow < 0.09) {
+                        albedo = vec3(0.25, 0.175, 0.115);
+                    } else if (bookLine > 0.12 && inRow > 0.12 + 0.16 * bh && inRow < 0.92) {
+                        vec3 bcol = 0.5 + 0.5 * cos(6.2831 * (bh + vec3(0.0, 0.33, 0.67)));
+                        albedo = bcol * 0.62;
+                    } else {
+                        albedo = vec3(0.13, 0.10, 0.08);
+                    }
+                }
+            }
+        }
+
+        if (n.x > 0.5) {
+            float wz = p.z;
+            float wy = p.y;
+            if (wz > -1.70 && wz < 0.50 && wy > 0.55 && wy < 1.95) {
+                bool frame = wz < -1.58 || wz > 0.38 || wy < 0.67 || wy > 1.83;
+                if (frame) {
+                    albedo = vec3(0.25, 0.17, 0.11);
+                } else {
+                    float t = clamp((wy - 0.67) / 1.16, 0.0, 1.0);
+                    albedo = mix(vec3(0.96, 0.88, 0.68), vec3(0.45, 0.63, 0.76),
+                                 smoothstep(0.30, 1.0, t));
+                    vec2 sunPos = vec2(wz + 0.05, wy - 1.48);
+                    float sun = 1.0 - smoothstep(0.06, 0.13, length(sunPos));
+                    albedo = mix(albedo, vec3(0.98, 0.86, 0.55), sun);
+                    float h1 = 0.86 + 0.07 * sin(wz * 2.6 + 0.6);
+                    float hill1 = smoothstep(h1, h1 + 0.02, wy);
+                    albedo = mix(albedo, vec3(0.36, 0.52, 0.38), hill1);
+                    float h2 = 0.96 + 0.05 * sin(wz * 4.1 + 2.0);
+                    float hill2 = smoothstep(h2, h2 + 0.02, wy);
+                    albedo = mix(albedo, vec3(0.28, 0.42, 0.30), hill2);
+                }
+            }
+            vec2 c = vec2(wz - 2.10, wy - 1.78);
+            float cr = length(c);
+            if (cr < 0.36) {
+                if (cr > 0.31) {
+                    albedo = vec3(0.25, 0.17, 0.11);
+                } else {
+                    albedo = vec3(0.92, 0.88, 0.78);
+                    float handA = atan(c.y, c.x);
+                    float hourHand = 1.0 - smoothstep(0.0, 0.05, abs(sin(handA - 1.9)) * cr);
+                    float minHand = 1.0 - smoothstep(0.0, 0.035, abs(sin(handA + 0.7)) * cr);
+                    if (cr < 0.19 && hourHand + minHand > 0.75) {
+                        albedo = vec3(0.16, 0.12, 0.09);
+                    }
+                }
+            }
+        }
     }
 
-    // Sun / moon glow along the day-cycle light direction
-    vec3 sunDir = normalize(uLightDir);
-    float sun = max(dot(rd, sunDir), 0.0);
-    col += uLightColor * pow(sun, 32.0) * 0.65;
-    col += uLightColor * pow(sun, 6.0) * 0.14;
+    float bestT = 1e5;
+    vec3 fCol = vec3(0.0);
+    vec3 fN = vec3(0.0);
+    testBox(ro, rd, vec3(-4.85, FLOOR_Y, -2.35), vec3(-3.35, FLOOR_Y + 0.42, 1.75),
+            vec3(0.34, 0.43, 0.33), bestT, fCol, fN);
+    testBox(ro, rd, vec3(-4.98, FLOOR_Y + 0.42, -2.35), vec3(-4.42, FLOOR_Y + 1.02, 1.75),
+            vec3(0.30, 0.38, 0.29), bestT, fCol, fN);
+    testBox(ro, rd, vec3(-4.85, FLOOR_Y + 0.42, -2.72), vec3(-3.35, FLOOR_Y + 0.68, -2.35),
+            vec3(0.30, 0.38, 0.29), bestT, fCol, fN);
+    testBox(ro, rd, vec3(-4.85, FLOOR_Y + 0.42, 1.75), vec3(-3.35, FLOOR_Y + 0.68, 2.12),
+            vec3(0.30, 0.38, 0.29), bestT, fCol, fN);
+    testBox(ro, rd, vec3(-4.42, FLOOR_Y + 0.42, -1.55), vec3(-4.18, FLOOR_Y + 0.78, -1.05),
+            vec3(0.84, 0.76, 0.60), bestT, fCol, fN);
+    testBox(ro, rd, vec3(-4.42, FLOOR_Y + 0.42, 0.35), vec3(-4.18, FLOOR_Y + 0.76, 0.90),
+            vec3(0.68, 0.33, 0.25), bestT, fCol, fN);
+    testBox(ro, rd, vec3(2.76, FLOOR_Y, -3.42), vec3(2.84, 1.22, -3.34),
+            vec3(0.20, 0.15, 0.11), bestT, fCol, fN);
+    testBox(ro, rd, vec3(2.48, 1.22, -3.68), vec3(3.12, 1.62, -3.04),
+            vec3(0.93, 0.82, 0.62), bestT, fCol, fN);
+    testBox(ro, rd, vec3(2.48, FLOOR_Y, -3.68), vec3(3.12, FLOOR_Y + 0.05, -3.04),
+            vec3(0.22, 0.16, 0.11), bestT, fCol, fN);
 
-    // Sparse stars once the sky is dim
-    float night = 1.0 - smoothstep(0.18, 0.52, uAmbient);
-    if (night > 0.02 && rd.y > 0.02) {
-        vec3 cell = floor(rd * 90.0);
-        float s = hash13(cell);
-        float twinkle = 0.55 + 0.45 * sin(uTime * 1.7 + s * 40.0);
-        float star = smoothstep(0.992, 1.0, s) * night * smoothstep(0.02, 0.3, rd.y);
-        col += vec3(0.85, 0.9, 1.0) * star * twinkle;
+    if (bestT < tRoom) {
+        p = ro + rd * bestT;
+        n = fN;
+        albedo = fCol;
+        windowPane = false;
+        isFloor = false;
+        albedo *= 0.94 + 0.06 * hash21(floor(p.xz * 55.0 + p.y * 37.0));
     }
 
-    fragColor = vec4(col, 1.0);
+    vec3 nrm = normalize(n);
+    vec3 ldir = normalize(uLightDir);
+    float ndl = max(dot(nrm, ldir), 0.0);
+    float wrap = 0.60 + 0.40 * ndl;
+    float dayF = clamp(uAmbient, 0.12, 1.15);
+    vec3 roomAmb = mix(vec3(0.17, 0.16, 0.20), vec3(0.66, 0.61, 0.53), clamp(dayF, 0.0, 1.0));
+    vec3 lit = albedo * (roomAmb * 0.74 + uLightColor * wrap * (0.20 + 0.16 * dayF));
+    lit += albedo * max(nrm.y, 0.0) * 0.06;
+
+    if (windowPane) {
+        lit = albedo * (1.02 + 0.22 * dayF);
+    }
+
+    if (!windowPane && n.z > 0.5 && !isFloor) {
+        vec2 wc = vec2(p.x + 0.675, p.y - 1.285);
+        float glow = exp(-dot(wc, wc) * 0.30);
+        lit += vec3(1.0, 0.88, 0.64) * glow * 0.20 * dayF;
+    }
+    float lampD = length(p - vec3(2.80, 1.42, -3.36));
+    float lamp = 1.0 / (1.0 + lampD * lampD * 2.4);
+    lit += vec3(1.0, 0.72, 0.40) * lamp * 0.50 * (1.10 - 0.55 * clamp(dayF, 0.0, 1.0));
+
+    if (isFloor) {
+        vec2 sp = vec2(p.x * 0.92 + p.z * 0.38 + 0.4, p.z * 0.92 - p.x * 0.38);
+        float sunPatch = 1.0 - smoothstep(0.55, 1.15,
+                        length((sp - vec2(-0.2, 1.55)) * vec2(0.72, 0.48)));
+        lit += uLightColor * sunPatch * 0.18 * dayF;
+    }
+
+    lit *= mix(1.0, 0.78, smoothstep(2.5, 8.0, tRoom));
+
+    fragColor = vec4(lit, 1.0);
 }
 """.trimIndent()
 
