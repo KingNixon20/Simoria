@@ -877,11 +877,14 @@ void main() {
 """.trimIndent()
 
     /**
-     * Oval atmosphere dome over the diorama: a superellipsoid shell whose
-     * apex sits above the cloud layer. Only the far/inner surface is shaded
-     * (front side discarded), so from outside the island the shell reads as
-     * a bluish fog bubble with a dense horizon band, and from inside as a
-     * sky tint. Local voxel coordinates; drawn with the island model matrix.
+     * Atmosphere VOLUME over the diorama: a full ellipsoid whose footprint
+     * spills past the table edges. The mesh only supplies one fragment per
+     * covered pixel (the wall the ray enters through); the fragment then
+     * integrates a soft-bottomed haze density along the analytic ray–
+     * ellipsoid chord and resolves it with Beer–Lambert alpha. Tangent rays
+     * get vanishing chords, so every silhouette edge dissolves gradually —
+     * a volume of air, not a soap bubble. Local voxel coordinates; drawn
+     * with the island model matrix before the opaque map.
      */
     val ATMO_VERTEX = """
 #version 300 es
@@ -914,43 +917,81 @@ in vec3 vNormal;
 in vec3 vLocalPos;
 
 uniform vec3 uCamPos;
+uniform vec3 uCamLocal;
 uniform vec3 uLightDir;
 uniform vec3 uLightColor;
 uniform float uAmbient;
-uniform float uAtmoRy;
+uniform vec3 uAtmoR;
+uniform vec3 uAtmoCenter;
 uniform float uAtmoStrength;
 
 out vec4 fragColor;
 
 void main() {
     vec3 n = normalize(vNormal);
-    vec3 v = normalize(vWorldPos - uCamPos);
-    // Keep only the far/inner shell: from outside that is the backdrop
-    // around the island, from inside the canopy overhead. The near outer
-    // wall (between camera and island) is discarded so the dome never
-    // films over the scene.
-    if (dot(n, v) < 0.0) discard;
 
-    float hn = clamp(vLocalPos.y / uAtmoRy, 0.0, 1.0);
-    // Dense pale haze hugging the horizon, thinning blue with altitude.
-    // The lowest few percent dissolve to zero so the rim never ends in a
-    // hard arc where it floats past the table edge.
-    float band = (1.0 - smoothstep(0.0, 0.55, hn)) *
-                 smoothstep(0.0, 0.07, hn);
-    // Grazing rays travel through more atmosphere.
-    float graze = 1.0 - abs(dot(n, v));
-    float dens = (0.25 + 0.75 * band) * (0.45 + 0.55 * graze);
+    // Local-space eye ray (model = rotate + uniform scale + translate).
+    vec3 toFrag = vLocalPos - uCamLocal;
+    float dd = dot(toFrag, toFrag);
+    if (dd < 1e-12) discard;
+    vec3 rd = toFrag * inversesqrt(dd);
+    vec3 ro = uCamLocal;
+
+    // Keep only the wall the ray ENTERS the volume through: the near wall
+    // from outside, the exit wall when the eye is inside. Every pixel the
+    // volume projects onto gets exactly one fragment, so the chord integral
+    // below is applied once (no double-blend with the far wall).
+    float camR = length((ro - uAtmoCenter) / uAtmoR);
+    float facing = dot(n, normalize(vWorldPos - uCamPos));
+    bool keep = camR > 1.0 ? (facing < 0.0) : (facing > 0.0);
+    if (!keep) discard;
+
+    // Analytic ray–ellipsoid chord in local space.
+    vec3 inv = 1.0 / uAtmoR;
+    vec3 oc = (ro - uAtmoCenter) * inv;
+    vec3 nd = rd * inv;
+    float a = dot(nd, nd);
+    float b = 2.0 * dot(oc, nd);
+    float c = dot(oc, oc) - 1.0;
+    float disc = b * b - 4.0 * a * c;
+    if (disc <= 0.0) discard;
+    float sq = sqrt(disc);
+    float t0 = max((-b - sq) / (2.0 * a), 0.0);
+    float t1 = (-b + sq) / (2.0 * a);
+    if (t1 <= t0) discard;
+
+    // Fixed-step midpoint integration of a soft-bottomed haze layer: the
+    // density dissolves below the tabletop rim (so the volume melts onto
+    // the floor past the table edges) and thins with altitude. No band or
+    // graze terms — those brightened the tangent rim and made the shell
+    // read as a bubble.
+    const int STEPS = 7;
+    float dt = (t1 - t0) / float(STEPS);
+    float ry = uAtmoR.y;
+    float sumD = 0.0;
+    vec3 colW = vec3(0.0);
+    for (int i = 0; i < STEPS; i++) {
+        vec3 sp = ro + rd * (t0 + (float(i) + 0.5) * dt);
+        float hn = clamp((sp.y - uAtmoCenter.y + ry) / (2.0 * ry), 0.0, 1.0);
+        float d = smoothstep(0.0, 0.15, hn) * exp(-hn * 2.4);
+        sumD += d;
+        colW += mix(vec3(0.74, 0.82, 0.94), vec3(0.42, 0.60, 0.90),
+                    smoothstep(0.25, 0.85, hn)) * d;
+    }
+    float dens = sumD * dt;
+
+    // Beer–Lambert opacity scaled by chord length (local rx reference).
+    float optical = dens / uAtmoR.x * uAtmoStrength;
+    float alpha = clamp(1.0 - exp(-optical), 0.0, 0.75);
 
     float dayF = clamp(uAmbient, 0.15, 1.2);
-    vec3 hazeCol = vec3(0.74, 0.82, 0.94);
-    vec3 blueCol = vec3(0.42, 0.60, 0.90);
-    vec3 col = mix(hazeCol, blueCol, smoothstep(0.12, 0.80, hn));
+    vec3 col = colW / max(sumD, 1e-4);
     col *= 0.32 + 0.78 * dayF;
-    // Forward sun scattering brightens the shell toward the sun.
+    // Forward sun scattering brightens the air toward the sun.
+    vec3 v = normalize(vWorldPos - uCamPos);
     float sunGlow = pow(max(dot(v, normalize(uLightDir)), 0.0), 5.0);
-    col += uLightColor * sunGlow * 0.50 * dayF;
+    col += uLightColor * sunGlow * 0.45 * dayF;
 
-    float alpha = clamp(dens * uAtmoStrength, 0.0, 0.75);
     fragColor = vec4(col, alpha);
 }
 """.trimIndent()

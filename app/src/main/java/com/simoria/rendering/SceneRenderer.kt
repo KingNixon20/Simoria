@@ -33,8 +33,6 @@ import javax.microedition.khronos.opengles.GL10
 import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.max
-import kotlin.math.pow
-import kotlin.math.sign
 import kotlin.math.sin
 import kotlin.math.sqrt
 
@@ -126,15 +124,14 @@ class SceneRenderer(
         private const val LIGHT_SAMPLE_EVERY_N_FRAMES = 6
 
         /**
-         * Atmosphere dome: superellipsoid apex height and footprint pad as a
-         * fraction of the map span. Pad 2.0 keeps the shell well above the
-         * cloud band even at the island corners (the dome tapers toward its
-         * rim: corner height ≈ 0.78 × apex), and 0.26 × span clears both the
-         * cloud tops (≤ 0.157 × span) and the tallest small-world peaks.
+         * Atmosphere volume: a full ellipsoid (upper + lower half) whose
+         * footprint is [ATMOS_PAD]× the island so it clearly spills past the
+         * table edges, apex at [ATMOS_HEIGHT_FRAC] × span. At the padded
+         * island corners the shell still stands at ≈0.81 × apex = 0.21 span,
+         * clearing the cloud band (≤ 0.157 span).
          */
         private const val ATMOS_HEIGHT_FRAC = 0.26f
-        private const val ATMOS_PAD = 2.0f
-        private const val ATMOS_SUPER_N = 3.2f
+        private const val ATMOS_PAD = 2.4f
 
         /** Parallel sun shafts drawn over the island (1 draw call). */
         private const val BEAM_COUNT = 6
@@ -1613,6 +1610,14 @@ class SceneRenderer(
             GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, shadowTex)
         }
 
+        // 0) Atmosphere volume over the background, BEFORE the opaque map:
+        //    the entry-wall chord integral blends onto the room/floor (haze
+        //    spills past the table edges), then terrain/table replace it so
+        //    the diorama stays crisp. No depth writes; clouds still draw in
+        //    front later.
+        drawAtmosphere(ldx, ldy, ldz, lr, lg, lb, amb)
+        prog.use() // dome switched programs; rebind for terrain/table
+
         // 1) Opaque terrain: mega-chunk batches, frustum + distance culled,
         //    far batches swap to the coarse LOD mesh.
         drawTerrainBatches(preset, water = false)
@@ -1649,12 +1654,6 @@ class SceneRenderer(
         prog.setFloat("uEmissiveBoost", nf * 0.4f)
         val em = entityMesh
         if (em != null && em.draw()) drawCallsThisFrame++
-
-        // 2b) Oval atmosphere dome — far shell only, drawn behind the cloud
-        //     layer so clouds composite in front of the haze. Apex sits
-        //     above the cloud band.
-        drawAtmosphere(ldx, ldy, ldz, lr, lg, lb, amb)
-        prog.use() // dome switched programs; rebind for clouds + water
 
         // 3) Soft semi-transparent clouds before water, no shadow lookup.
         //    Depth writes are off so overlapping puffs blend smoothly.
@@ -1696,17 +1695,17 @@ class SceneRenderer(
     }
 
     /**
-     * Superellipsoid dome in local voxel space: rounded-rectangle footprint
-     * (n = 3.2) that contains the rectangular island corners, apex at
-     * [ATMOS_HEIGHT_FRAC] × span — above the cloud band. Outward normals
-     * from the implicit gradient; the fragment shader keeps only the
-     * far/inner shell so winding never matters.
+     * Full ellipsoid shell in local voxel space: footprint [ATMOS_PAD]× the
+     * island (past the table edges), spanning ±[ATMOS_HEIGHT_FRAC] × span so
+     * the volume wraps below the tabletop too — near-side rays that dive
+     * under table level still pass through it. Outward normals from the
+     * implicit gradient; the fragment shader keeps only the entry wall, so
+     * winding never matters. This matches the ray–ellipsoid chord the
+     * fragment integrates exactly (no carrier/integration mismatch).
      */
     private fun buildAtmosphereMesh(w: TerrainWorld): VoxelMeshBuilder.MeshData {
         val lonSegs = 48
-        val latSegs = 16
-        val n = ATMOS_SUPER_N
-        val e = 2f / n
+        val latSegs = 24
         val cx = w.centerX
         val cz = w.centerZ
         val span = maxOf(w.sizeX, w.sizeZ).toFloat().coerceAtLeast(1f)
@@ -1715,25 +1714,21 @@ class SceneRenderer(
         val ry = span * ATMOS_HEIGHT_FRAC
         val vertCount = (lonSegs + 1) * (latSegs + 1)
         val verts = FloatArray(vertCount * 10)
-        val halfPi = (Math.PI / 2.0).toFloat()
+        val pi = Math.PI.toFloat()
         val twoPi = (Math.PI * 2.0).toFloat()
         var o = 0
         for (lat in 0..latSegs) {
-            val phi = (lat.toFloat() / latSegs) * halfPi
+            val phi = (lat.toFloat() / latSegs) * pi
             val cosP = cos(phi)
             val sinP = sin(phi)
             for (lon in 0..lonSegs) {
                 val th = (lon.toFloat() / lonSegs) * twoPi
-                val ct = cos(th)
-                val st = sin(th)
-                val px = sign(ct) * abs(ct).pow(e)
-                val pz = sign(st) * abs(st).pow(e)
-                val ux = rx * px * cosP
-                val uy = ry * sinP
-                val uz = rz * pz * cosP
-                val gx = n * sign(ux) * abs(ux / rx).pow(n - 1f) / rx
-                val gy = n * sign(uy) * abs(uy / ry).pow(n - 1f) / ry
-                val gz = n * sign(uz) * abs(uz / rz).pow(n - 1f) / rz
+                val ux = rx * sinP * cos(th)
+                val uy = ry * cosP
+                val uz = rz * sinP * sin(th)
+                val gx = ux / (rx * rx)
+                val gy = uy / (ry * ry)
+                val gz = uz / (rz * rz)
                 val gl = sqrt(gx * gx + gy * gy + gz * gz).coerceAtLeast(1e-6f)
                 verts[o++] = cx + ux
                 verts[o++] = uy
@@ -1762,7 +1757,7 @@ class SceneRenderer(
         return VoxelMeshBuilder.MeshData(verts, idx, vertCount, ii)
     }
 
-    /** Draws the atmosphere shell (far surface only, no depth writes). */
+    /** Draws the atmosphere volume (entry wall only, no depth writes). */
     private fun drawAtmosphere(
         ldx: Float, ldy: Float, ldz: Float,
         lr: Float, lg: Float, lb: Float,
@@ -1777,18 +1772,23 @@ class SceneRenderer(
         }
         val mesh = atmoMesh ?: return
         if (mesh.isEmpty) return
+        val span = maxOf(w.sizeX, w.sizeZ).toFloat().coerceAtLeast(1f)
         prog.use()
         prog.setMat4("uMvp", mvp)
         prog.setMat4("uModel", model)
         prog.setVec3("uCamPos", camWorldX, camWorldY, camWorldZ)
+        prog.setVec3("uCamLocal", camLocalX, camLocalY, camLocalZ)
         prog.setVec3("uLightDir", ldx, ldy, ldz)
         prog.setVec3("uLightColor", lr, lg, lb)
         prog.setFloat("uAmbient", amb)
-        prog.setFloat(
-            "uAtmoRy",
-            maxOf(w.sizeX, w.sizeZ).toFloat().coerceAtLeast(1f) * ATMOS_HEIGHT_FRAC
+        prog.setVec3(
+            "uAtmoR",
+            w.sizeX * 0.5f * ATMOS_PAD,
+            span * ATMOS_HEIGHT_FRAC,
+            w.sizeZ * 0.5f * ATMOS_PAD
         )
-        prog.setFloat("uAtmoStrength", 0.45f)
+        prog.setVec3("uAtmoCenter", w.centerX.toFloat(), 0f, w.centerZ.toFloat())
+        prog.setFloat("uAtmoStrength", 0.5f)
         GLES30.glDepthMask(false)
         if (mesh.draw()) drawCallsThisFrame++
         GLES30.glDepthMask(true)
