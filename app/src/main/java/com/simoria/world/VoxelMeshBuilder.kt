@@ -317,10 +317,17 @@ object VoxelMeshBuilder {
                         attr[2] = if (nAxis == 2) nrmZ.toFloat() else 0f
                         attr[3] = rgba[0]; attr[4] = rgba[1]; attr[5] = rgba[2]
                         attr[6] = if (type.isLiquid) 1f else rgba[3]
+                        val planeCoord = when (nAxis) {
+                            0 -> minX + (slice + planeOff) * step
+                            1 -> (slice + planeOff) * step
+                            else -> minZ + (slice + planeOff) * step
+                        }
+                        val uBase = when (uAxis) { 0 -> minX; 2 -> minZ; else -> 0 }
+                        val vBase = when (vAxis) { 0 -> minX; 2 -> minZ; else -> 0 }
                         emitLodQuad(
-                            out, face, (slice + planeOff) * step,
-                            ui * step, (ui + w) * step,
-                            vi * step, (vi + h) * step,
+                            out, face, planeCoord,
+                            uBase + ui * step, uBase + (ui + w) * step,
+                            vBase + vi * step, vBase + (vi + h) * step,
                             attr
                         )
                         for (hh in 0 until h) {
