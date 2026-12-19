@@ -78,13 +78,18 @@ class SceneRenderer(
         private const val DRAW_WORLD_ONLY_WHEN_PLACED = true
 
         /** Fine terrain rebuild unit (XZ micro-voxel blocks). */
-        private const val FINE_CHUNK_BLOCKS = 96
+        private const val FINE_CHUNK_BLOCKS = 48
 
-        /** Fine chunks per mega-chunk side: 4×4 = 384 blocks per draw call. */
-        private const val MEGA_FINE_FACTOR = 4
+        /**
+         * Fine chunks per mega-chunk side: 8×8 = 384 blocks per draw call.
+         * Kept at 384 after the 96→48 fine split so the mega grid (draw
+         * calls, shadow pass, LOD streaming, debug partition count) stays
+         * byte-identical — only the meshing/edit granularity halves.
+         */
+        private const val MEGA_FINE_FACTOR = 8
 
         /** Max fine chunk meshes rebuilt per frame — keeps edits hitch-free. */
-        private const val MAX_CHUNK_REBUILDS_PER_FRAME = 4
+        private const val MAX_CHUNK_REBUILDS_PER_FRAME = 8
 
         /** Local voxel radius around the camera that gets full micro-voxel meshes. */
         private const val FINE_STREAM_RADIUS = 1100f
@@ -134,10 +139,10 @@ class SceneRenderer(
         private const val ATMOS_PAD = 2.4f
 
         /** Parallel sun shafts drawn over the island (1 draw call). */
-        private const val BEAM_COUNT = 6
+        private const val BEAM_COUNT = 8
 
         /** How much of the direct sun is occluded inside cast shadows. */
-        private const val SHADOW_STRENGTH = 0.80f
+        private const val SHADOW_STRENGTH = 0.90f
 
         /** Opaque blue-sky background — never dark/muddy when the feed lapses. */
         private const val CLEAR_R = 0.55f
@@ -1788,7 +1793,9 @@ class SceneRenderer(
             w.sizeZ * 0.5f * ATMOS_PAD
         )
         prog.setVec3("uAtmoCenter", w.centerX.toFloat(), 0f, w.centerZ.toFloat())
-        prog.setFloat("uAtmoStrength", 0.5f)
+        // CPU-measured: with 0.5, typical background chords land at 8-12%
+        // alpha (invisible over the room). 3.0 puts them at ~35-45%.
+        prog.setFloat("uAtmoStrength", 3.0f)
         GLES30.glDepthMask(false)
         if (mesh.draw()) drawCallsThisFrame++
         GLES30.glDepthMask(true)
@@ -1808,7 +1815,7 @@ class SceneRenderer(
         // Strongest with the sun low; fades out overhead; gone at night.
         val sunAmt = smoothstep01(0.05f, 0.16f, ldy) *
             (1f - 0.55f * smoothstep01(0.35f, 0.95f, ldy))
-        val strength = sunAmt * 0.35f * (0.45f + 0.55f * amb.coerceIn(0f, 1f))
+        val strength = sunAmt * 0.55f * (0.45f + 0.55f * amb.coerceIn(0f, 1f))
         if (strength < 0.01f) return
 
         // Model's linear part is rotation × uniform scale, so dots with the
@@ -2452,7 +2459,7 @@ class SceneRenderer(
             waterMeshFrameCounter++
             val interval = if (initialTerrainStreaming) 1 else q.meshRebuildIntervalFrames.coerceAtLeast(1)
             if (waterMeshFrameCounter % interval == 0) {
-                var waterBudget = if (initialTerrainStreaming) 16 else q.meshRebuildBudget
+                var waterBudget = if (initialTerrainStreaming) 48 else q.meshRebuildBudget
                 val waterTimeBudget = if (initialTerrainStreaming) {
                     FULL_REBUILD_TIME_BUDGET_NS
                 } else {
@@ -2794,9 +2801,10 @@ class SceneRenderer(
     // ------------------------------------------------------------------
 
     /**
-     * Thin coloured quads tracing each mega partition. Green = fine
-     * micro-voxel batch, orange = coarse LOD. Built on toggle/edit so
-     * seams can be verified directly on device.
+     * Thin coloured quads tracing each FINE chunk (48-block meshing unit).
+     * Green = chunk sits inside a fine micro-voxel mega, orange = coarse
+     * LOD. Built on toggle/edit so seams and the chunk grid can be
+     * verified directly on device.
      */
     private fun rebuildChunkBoundsDebug() {
         val w = meshedWorld
@@ -2807,42 +2815,43 @@ class SceneRenderer(
             debugBoundsDirty = false
             return
         }
-        val blocks = MEGA_FINE_FACTOR * FINE_CHUNK_BLOCKS
-        val batch = VoxelMeshBuilder.BoxBatch(megaCols * megaRows * 4)
+        val blocks = FINE_CHUNK_BLOCKS
+        val batch = VoxelMeshBuilder.BoxBatch(fineCols * fineRows * 4)
         val color = FloatArray(4)
-        for (mi in 0 until megaCols * megaRows) {
-            val mx = mi % megaCols
-            val mz = mi / megaCols
-            val minX = mx * blocks
-            val minZ = mz * blocks
-            val maxX = (minX + blocks).coerceAtMost(w.sizeX)
-            val maxZ = (minZ + blocks).coerceAtMost(w.sizeZ)
-            if (maxX <= minX || maxZ <= minZ) continue
-            // Lift the outline just above the local surface so it stays visible.
-            var top = w.waterLevel
-            for (z in minZ until maxZ step 4) {
-                for (x in minX until maxX step 4) {
-                    val h = w.topAnyY(x, z)
-                    if (h > top) top = h
+        for (fz in 0 until fineRows) {
+            for (fx in 0 until fineCols) {
+                val minX = fx * blocks
+                val minZ = fz * blocks
+                val maxX = (minX + blocks).coerceAtMost(w.sizeX)
+                val maxZ = (minZ + blocks).coerceAtMost(w.sizeZ)
+                if (maxX <= minX || maxZ <= minZ) continue
+                // Lift the outline just above the local surface so it stays visible.
+                var top = w.waterLevel
+                for (z in minZ until maxZ step 4) {
+                    for (x in minX until maxX step 4) {
+                        val h = w.topAnyY(x, z)
+                        if (h > top) top = h
+                    }
                 }
+                val y = (top + 2).toFloat()
+                val mi = (fz / MEGA_FINE_FACTOR) * megaCols + (fx / MEGA_FINE_FACTOR)
+                val fine = mi in fineActiveMega.indices && fineActiveMega[mi]
+                if (fine) {
+                    color[0] = 0.25f; color[1] = 1f; color[2] = 0.35f; color[3] = 1f
+                } else {
+                    color[0] = 1f; color[1] = 0.55f; color[2] = 0.1f; color[3] = 1f
+                }
+                // 4 edge bars (1 block thick, 0.35 tall) around the footprint.
+                val t = 0.35f
+                val x0 = minX.toFloat()
+                val x1 = maxX.toFloat()
+                val z0 = minZ.toFloat()
+                val z1 = maxZ.toFloat()
+                batch.addBox((x0 + x1) * 0.5f, y, z0 + t * 0.5f, x1 - x0, t, t, color)
+                batch.addBox((x0 + x1) * 0.5f, y, z1 - t * 0.5f, x1 - x0, t, t, color)
+                batch.addBox(x0 + t * 0.5f, y, (z0 + z1) * 0.5f, t, t, z1 - z0, color)
+                batch.addBox(x1 - t * 0.5f, y, (z0 + z1) * 0.5f, t, t, z1 - z0, color)
             }
-            val y = (top + 2).toFloat()
-            val fine = mi in fineActiveMega.indices && fineActiveMega[mi]
-            if (fine) {
-                color[0] = 0.25f; color[1] = 1f; color[2] = 0.35f; color[3] = 1f
-            } else {
-                color[0] = 1f; color[1] = 0.55f; color[2] = 0.1f; color[3] = 1f
-            }
-            // 4 edge bars (1 block thick, 0.35 tall) around the footprint.
-            val t = 0.35f
-            val x0 = minX.toFloat()
-            val x1 = maxX.toFloat()
-            val z0 = minZ.toFloat()
-            val z1 = maxZ.toFloat()
-            batch.addBox((x0 + x1) * 0.5f, y, z0 + t * 0.5f, x1 - x0, t, t, color)
-            batch.addBox((x0 + x1) * 0.5f, y, z1 - t * 0.5f, x1 - x0, t, t, color)
-            batch.addBox(x0 + t * 0.5f, y, (z0 + z1) * 0.5f, t, t, z1 - z0, color)
-            batch.addBox(x1 - t * 0.5f, y, (z0 + z1) * 0.5f, t, t, z1 - z0, color)
         }
         val mesh = batch.toMesh()
         debugBoundsMesh = if (mesh.vertexCount > 0) GLMesh(mesh, dynamic = false) else null

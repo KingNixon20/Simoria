@@ -161,7 +161,7 @@ void main() {
         vec3 proj = sc.xyz / sc.w * 0.5 + 0.5;
         if (proj.x > 0.002 && proj.x < 0.998 && proj.y > 0.002 && proj.y < 0.998 &&
             proj.z < 0.999) {
-            float bias = 0.0016 + 0.0040 * (1.0 - ndl);
+            float bias = 0.0008 + 0.0022 * (1.0 - ndl);
             float sum = 0.0;
             for (int ix = -1; ix <= 1; ix++) {
                 for (int iy = -1; iy <= 1; iy++) {
@@ -1042,9 +1042,11 @@ void main() {
     float across = vParam.x;
     float along = vParam.y;
     float seed = vParam.z;
-    // Soft gaussian core across the shaft, faded at both ends.
-    float core = exp(-across * across * 5.0);
-    float ends = smoothstep(0.0, 0.14, along) * (1.0 - smoothstep(0.50, 1.0, along));
+    // Soft gaussian core across the shaft, faded at both ends. Wider core
+    // and a longer tail than the first pass — the shafts were too faint
+    // to read against the bright room/sky.
+    float core = exp(-across * across * 4.0);
+    float ends = smoothstep(0.0, 0.10, along) * (1.0 - smoothstep(0.58, 1.0, along));
     float shimmer = 0.82 + 0.18 * sin(uTime * 0.9 + along * 7.0 + seed * 6.2831);
     // Fade when the camera is about to fly through a shaft.
     float dist = length(vWorldPos - uCamPos);

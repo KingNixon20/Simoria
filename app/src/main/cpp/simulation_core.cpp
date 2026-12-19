@@ -163,7 +163,7 @@ void Simulation::generateTerrainInternal() {
     const int gh = static_cast<int>(std::floor(fzMax * kFieldInvStep)) + 2;
 
     CoarseField broadF, detailF, mtnMaskF, ridgeF, lakeMaskF, riverF, tempF, moistF, bumpF;
-    CoarseField emberF, frostF, mireF;
+    CoarseField emberF, frostF, mireF, coneF;
     broadF.init(gw, gh);
     detailF.init(gw, gh);
     mtnMaskF.init(gw, gh);
@@ -176,6 +176,7 @@ void Simulation::generateTerrainInternal() {
     emberF.init(gw, gh);
     frostF.init(gw, gh);
     mireF.init(gw, gh);
+    coneF.init(gw, gh);
 
     // Phase 1 (lock-free): evaluate every noise field on the coarse grid.
     for (int iz = 0; iz < gh; ++iz) {
@@ -193,10 +194,15 @@ void Simulation::generateTerrainInternal() {
             tempF.v[i] = fbm2(fx / 520.f + 11.f, fz / 520.f - 7.f, genSeed ^ 0x1234ULL, 2);
             moistF.v[i] = fbm2(fx / 430.f - 19.f, fz / 430.f + 23.f, genSeed ^ 0x77AAULL, 2);
             bumpF.v[i] = fbm2(fx / 24.f + 9.7f, fz / 24.f - 13.4f, genSeed ^ 0x4E21ULL, 2);
-            // Low-frequency biome region masks: Ember Wastes, Frozen Reach, Mire.
-            emberF.v[i] = fbm2(fx / 235.f + 7.f, fz / 235.f - 11.f, genSeed ^ 0xE3B1ULL, 2);
-            frostF.v[i] = fbm2(fx / 255.f - 43.f, fz / 255.f + 19.f, genSeed ^ 0x4F9DULL, 2);
-            mireF.v[i] = fbm2(fx / 215.f + 61.f, fz / 215.f - 29.f, genSeed ^ 0x7C2AULL, 2);
+            // Biome region masks: long-wavelength single-octave noise so each
+            // biome forms a few large contiguous territories instead of the
+            // old speckle (short 2-octave masks at a high floor shattered into
+            // dozens of ~45x45 patches). Wavelengths ~1.5x the old ones.
+            emberF.v[i] = fbm2(fx / 360.f + 7.f, fz / 360.f - 11.f, genSeed ^ 0xE3B1ULL, 1);
+            frostF.v[i] = fbm2(fx / 390.f - 43.f, fz / 390.f + 19.f, genSeed ^ 0x4F9DULL, 1);
+            mireF.v[i] = fbm2(fx / 340.f + 61.f, fz / 340.f - 29.f, genSeed ^ 0x7C2AULL, 1);
+            // Mid-frequency cinder-cone field for Ember Wastes landforms.
+            coneF.v[i] = fbm2(fx / 72.f - 17.f, fz / 72.f + 41.f, genSeed ^ 0x3A71ULL, 2);
         }
         if ((iz & 7) == 0) {
             terrainGenProgress_.store(
@@ -260,31 +266,86 @@ void Simulation::generateTerrainInternal() {
             float ember = emberF.sample(ix, iz, tx, tz);
             float frost = frostF.sample(ix, iz, tx, tz);
             float mire = mireF.sample(ix, iz, tx, tz);
-            float biomeFloor = 0.535f;
+            float biomeFloor = 0.525f;
             int biome = 0; // 0 classic, 1 Ember Wastes, 2 Frozen Reach, 3 Mire
             float biomeBest = biomeFloor;
             if (ember > biomeBest && h < 40) { biome = 1; biomeBest = ember; }
             if (frost > biomeBest) { biome = 2; biomeBest = frost; }
             if (mire > biomeBest && mtn < 0.45f) { biome = 3; biomeBest = mire; }
 
+            float temp = tempF.sample(ix, iz, tx, tz);
+            float moist = moistF.sample(ix, iz, tx, tz);
+            float lavaCrater = 0.f; // Ember caldera glow (top-block rule)
+            bool duneZone = false;  // Classic hot-dry dune band (top = sand)
+
             if (biome == 1) {
                 // Ember Wastes: rugged volcanic benches lifted above the basin.
+                float emberStr = clampf((ember - biomeFloor) / 0.06f, 0.f, 1.f);
                 float lift = clampf((ember - biomeFloor) / 0.08f, 0.f, 1.f);
                 h += static_cast<int>(std::lround(lift * (2.f + bump * 4.f)));
+                // Cinder cones: rounded mid-frequency swells with a crater
+                // rim; the crater center digs back down and pools lava.
+                float cone = coneF.sample(ix, iz, tx, tz);
+                float coneUp = smoothstep(clampf((cone - 0.54f) / 0.16f, 0.f, 1.f));
+                lavaCrater = smoothstep(clampf((cone - 0.74f) / 0.10f, 0.f, 1.f));
+                h += static_cast<int>(std::lround(
+                    coneUp * coneUp * (9.f + detail * 7.f) * emberStr));
+                h -= static_cast<int>(std::lround(lavaCrater * 11.f * emberStr));
+                // Basalt bench terraces: partial quantization into flat
+                // volcanic shelves instead of uniform slope.
+                float bench = std::floor(h / 5.f) * 5.f;
+                h = static_cast<int>(std::lround(
+                    h + (bench - h) * 0.5f * emberStr));
             } else if (biome == 2) {
                 // Frozen Reach: wind-scoured terraces with slight relief.
+                float frostStr = clampf((frost - biomeFloor) / 0.06f, 0.f, 1.f);
+                // Sastrugi: long wind-drift ridges along the ridge field
+                // (sampled directly — the mountain `ridge` is 0.5 off-range).
+                float fRidge = ridgeF.sample(ix, iz, tx, tz);
+                float drift = 1.f - std::fabs(clampf(fRidge, 0.f, 1.f) * 2.f - 1.f);
+                h += static_cast<int>(std::lround(drift * 3.4f * frostStr));
+                // Glacial steps: broad wind-cut shelves.
+                float bench = std::floor(h / 4.f) * 4.f;
+                h = static_cast<int>(std::lround(
+                    h + (bench - h) * 0.45f * frostStr));
                 h += static_cast<int>(std::lround((bump - 0.5f) * 2.4f));
             } else if (biome == 3) {
                 // Mire: depress the water table into shallow marsh pools.
+                float mireStr = clampf((mire - biomeFloor) / 0.06f, 0.f, 1.f);
                 float depth = clampf((mire - biomeFloor) / 0.07f, 0.f, 1.f);
                 h -= static_cast<int>(std::lround(depth * 3.6f));
+                // Bog pools: sharp low-bump dips that sink below the water
+                // table and hold standing black water.
+                if (bump < 0.42f) {
+                    h -= static_cast<int>(std::lround(
+                        (0.42f - bump) * 14.f * mireStr));
+                }
+                // Peat hummocks: dry tussock islands raised out of the pools.
+                if (bump > 0.66f) {
+                    h += static_cast<int>(std::lround(
+                        (bump - 0.66f) * 12.f * mireStr));
+                }
+                // Peat shelves: gentle partial terracing of the bog floor.
+                float bench = std::floor(h / 6.f) * 6.f;
+                h = static_cast<int>(std::lround(
+                    h + (bench - h) * 0.35f * mireStr));
             }
             if (h < waterLevel + 1 && biome != 3) h = waterLevel + 1;
 
+            // Classic hot-dry lowlands: rolling sand dunes (ripple relief).
+            if (biome == 0 && temp > 0.60f && moist < 0.46f &&
+                h >= waterLevel + 2 && h <= waterLevel + 9) {
+                h += static_cast<int>(std::lround((bump - 0.45f) * 4.0f));
+                if (h < waterLevel + 1) h = waterLevel + 1;
+                duneZone = true;
+            }
+
             // Carve lake basins in lowland areas (wider mask => real lakes).
+            // Ember stays dry (lava lives in its craters); Frozen and Mire
+            // get frozen ponds and marsh open water.
             float lakeMask = lakeMaskF.sample(ix, iz, tx, tz);
             float lake = smoothstep(clampf((lakeMask - 0.76f) / 0.05f, 0.f, 1.f));
-            if (lake > 0.01f && mtn < 0.45f && hill < 0.55f && biome == 0) {
+            if (lake > 0.01f && mtn < 0.45f && hill < 0.55f && biome != 1) {
                 int lakeH = static_cast<int>(std::floor(
                     waterLevel - 1.f - lake * 3.5f));
                 lakeH = std::max(1, lakeH);
@@ -299,6 +360,9 @@ void Simulation::generateTerrainInternal() {
             if (riverBand > 0.05f && mtn < 0.68f && h < 46) {
                 int riverH = static_cast<int>(std::floor(
                     waterLevel - 1.f - riverBand * 1.6f));
+                // Glacial cuts and mire channels run deeper than the
+                // classic stream bed.
+                if (biome == 2 || biome == 3) riverH -= 1;
                 riverH = std::max(1, riverH);
                 if (h > riverH) h = riverH;
             }
@@ -306,23 +370,31 @@ void Simulation::generateTerrainInternal() {
             int maxH = std::min(124, sy - 3);
             if (h > maxH) h = maxH;
 
-            float temp = tempF.sample(ix, iz, tx, tz);
-            float moist = moistF.sample(ix, iz, tx, tz);
             uint8_t top;
             if (biome == 1 && h >= waterLevel) {
-                // Ashen flats, dark basalt ridges and glowing magma veins.
-                if (bump > 0.60f && (detail > 0.54f || h < 14)) top = kMagma;
+                // Ashen flats, dark basalt ridges, glowing caldera pools and
+                // magma veins.
+                if (lavaCrater > 0.45f) top = kMagma;
+                else if (bump > 0.60f && (detail > 0.54f || h < 14)) top = kMagma;
                 else if (bump > 0.48f) top = kBasalt;
+                else if (detCrest > 0.72f) top = kBasalt;
                 else top = kAsh;
             } else if (biome == 2) {
-                // Packed frost with glacier-blue ice sheets and frozen ponds.
+                // Packed frost with glacier-blue ice sheets, frozen ponds
+                // and glazed wind-crust on the drift crests.
                 if (h < waterLevel) top = kIce;
                 else if (bump > 0.56f || (detail > 0.60f && h > waterLevel + 2))
                     top = kIce;
+                else if (detCrest > 0.76f) top = kIce;
                 else top = kFrost;
             } else if (biome == 3) {
-                // Peat mud and mossy banks; submerged columns stay muddy.
-                top = (h < waterLevel || bump < 0.54f) ? kMud : kMoss;
+                // Standing water and peat mud in the pools, mossy hummocks
+                // and banks above the waterline.
+                if (h < waterLevel) top = kMud;
+                else if (bump > 0.66f) top = kMoss;
+                else top = (bump < 0.54f) ? kMud : kMoss;
+            } else if (duneZone) {
+                top = kSand;
             } else if (h < waterLevel) {
                 top = (h <= 2 || moist < 0.52f) ? kSand : kDirtDark;
             } else if (h >= 48) {
