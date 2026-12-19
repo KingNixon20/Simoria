@@ -421,7 +421,7 @@ void Simulation::startTreeFall(int resIdx, float fromX, float fromZ, float fromY
     if (resIdx < 0 || resIdx >= reCount_ || !reAlive_[resIdx]) return;
     if (reKind_[resIdx] != TREE) return;
 
-    int sx = world_.sizeX(), sy = world_.sizeY(), sz = world_.sizeZ();
+    int sx = world_.sizeX(), sz = world_.sizeZ();
     int tx = static_cast<int>(std::lround(reX_[resIdx]));
     int tz = static_cast<int>(std::lround(reZ_[resIdx]));
     float baseY = reY_[resIdx];
@@ -446,18 +446,22 @@ void Simulation::startTreeFall(int resIdx, float fromX, float fromZ, float fromY
     if (canopyR < 3.f) canopyR = 3.f;
 
     // Clear the standing tree from the world; the falling-tree entity mesh
-    // takes over visually until it lands.
+    // takes over visually until it lands. Walk each column down from its top
+    // solid block instead of scanning the whole rad×rad×height volume:
+    // ground columns cost one probe and stop immediately, canopy columns stop
+    // at the first non-tree block (air gap or ground below the roots).
     int rad = static_cast<int>(std::ceil(canopyR)) + 3;
-    int yTop = std::min(sy - 1, static_cast<int>(baseY + trunkH) + 14);
     int x0 = std::max(1, tx - rad), x1 = std::min(sx - 2, tx + rad);
     int z0 = std::max(1, tz - rad), z1 = std::min(sz - 2, tz + rad);
     int y0 = std::max(1, static_cast<int>(baseY));
     for (int z = z0; z <= z1; ++z) {
         for (int x = x0; x <= x1; ++x) {
-            for (int y = y0; y <= yTop; ++y) {
+            for (int y = world_.surfaceY(x, z); y >= y0; --y) {
                 uint8_t b = world_.getBlockId(x, y, z);
                 if (b == kWood || b == kWoodDark || isTreeLeafBlock(b)) {
                     setBlockTracked(x, y, z, kAir);
+                } else {
+                    break;
                 }
             }
         }
@@ -1309,6 +1313,12 @@ bool Simulation::selectHouseSite(int& bx, int& bz) {
 
 bool Simulation::planNewHouse() {
     if (houseCount_ >= kMaxHouses) return false;
+    // The full-ring site scan is ~100 candidate footprints × 121 surface
+    // probes; every jobless villager used to run it on every tick while the
+    // 9×9 flat-site rule kept failing on hilly terrain. One scan per 32
+    // ticks keeps house growth responsive without the per-tick cost.
+    if (houseScanCooldown_ > 0) return false;
+    houseScanCooldown_ = 32;
     int bx = 0, bz = 0;
     if (!selectHouseSite(bx, bz)) return false;
     int sy = world_.sizeY();
@@ -3767,6 +3777,7 @@ void Simulation::tickOnce(float dt) {
     for (int i = 0; i < viCount_; ++i) {
         if (viMateCd_[i] > 0) --viMateCd_[i];
     }
+    if (houseScanCooldown_ > 0) --houseScanCooldown_;
 
     // Weather hook: rain restores thirst and speeds grass regrowth.
     if (raining_) {

@@ -515,6 +515,9 @@ private:
     int houseOre_[kMaxHouses];
     int houseFood_[kMaxHouses];    // stored food
     int houseResidents_[kMaxHouses];
+    // Ticks until the next full house-site ring scan (rate-limits
+    // selectHouseSite when flat 9×9 sites keep being rejected).
+    int houseScanCooldown_ = 0;
 
     // Death event broadcast (latest human death for HUD notification).
     int deathSerial_ = 0;

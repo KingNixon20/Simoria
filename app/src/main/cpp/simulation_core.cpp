@@ -425,6 +425,7 @@ void Simulation::generateTerrainApply(
     mateWeekTicks_ = 0;
     mateCheckedWeek_ = false;
     mateCheckCount_ = 0;
+    houseScanCooldown_ = 0;
     birthCount_ = 0;
     eggCount_ = 0;
     nextEggId_ = 1;
@@ -528,6 +529,7 @@ void Simulation::resetLocked(uint64_t seed, int sx, int sy, int sz, int waterLev
     mateWeekTicks_ = 0;
     mateCheckedWeek_ = false;
     mateCheckCount_ = 0;
+    houseScanCooldown_ = 0;
     birthCount_ = 0;
     eggCount_ = 0;
     nextEggId_ = 1;
@@ -587,7 +589,7 @@ void Simulation::resetLocked(uint64_t seed, int sx, int sy, int sz, int waterLev
         dirtyPending_.store(0, std::memory_order_relaxed);
     }
     // Renderer full-rebuilds on reset; drop any leftover dirty chunks.
-    for (int ci = 0; ci < world_.totalChunks(); ++ci) world_.clearDirty(ci);
+    world_.clearAllDirty();
 
     spawnAmbience();
     ambienceSpawned_ = true;

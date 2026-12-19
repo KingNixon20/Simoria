@@ -98,8 +98,24 @@ class SceneRenderer(
         /** Initial world streaming budget — allows faster first-fill. */
         private const val FULL_REBUILD_TIME_BUDGET_NS = 12_000_000L
 
+        /**
+         * Hard cap on high-budget streaming mode. Water-flow churn can keep
+         * the exit condition dirty indefinitely; without this cap every frame
+         * keeps paying the unthrottled LOD + 16-chunk water budgets forever.
+         * Matches the loading screen's 12 s streaming bound.
+         */
+        private const val STREAMING_MAX_NS = 12_000_000_000L
+
         /** Minimum gap between lazy LOD mesh builds — avoids hitching on edits. */
         private const val LOD_BUILD_MIN_INTERVAL_NS = 100_000_000L
+
+        /**
+         * Minimum gap between shadow re-renders that are triggered only by the
+         * dirty flag (entity motion, chunk edits). Sun/pose changes still pass
+         * through immediately. Matches the 10 Hz sim tick, so shadows track
+         * entities without paying a second full geometry pass every frame.
+         */
+        private const val SHADOW_DIRTY_MIN_INTERVAL_NS = 100_000_000L
 
         /** Light-estimation samples are throttled — room lighting changes slowly. */
         private const val LIGHT_SAMPLE_EVERY_N_FRAMES = 6
@@ -188,6 +204,7 @@ class SceneRenderer(
     private var shadowLastDz = 0f
     private val shadowLastModel = FloatArray(16)
     private var shadowHasLastModel = false
+    private var shadowLastPassNs = 0L
 
     private var entityMesh: GLMesh? = null
     private var cloudMesh: GLMesh? = null
@@ -207,6 +224,7 @@ class SceneRenderer(
     private val fineBestDist = FloatArray(MAX_FINE_MEGAS)
     @Volatile
     private var initialTerrainStreaming = false
+    private var streamingStartedNs = 0L
 
     // Directional shadow map (depth-only FBO rendered from the sun)
     private var shadowFbo = 0
@@ -1618,6 +1636,17 @@ class SceneRenderer(
         if (shadowCacheValid && !shadowDirty && lightDelta < 0.02f && modelDelta < 1e-4f) {
             return true
         }
+        // Dirty-only refreshes (entity rebuilds every 2 frames, chunk edits)
+        // are rate-limited: a 100 ms-old depth map is visually identical at
+        // the 10 Hz sim tick, and this drops the second full geometry pass
+        // from ~30+/s to ≤10/s. shadowDirty stays set so a later frame
+        // performs the deferred pass; sun/pose changes still pass immediately.
+        if (shadowCacheValid && lightDelta < 0.02f && modelDelta < 1e-4f &&
+            SystemClock.elapsedRealtimeNanos() - shadowLastPassNs < SHADOW_DIRTY_MIN_INTERVAL_NS
+        ) {
+            return true
+        }
+        shadowLastPassNs = SystemClock.elapsedRealtimeNanos()
         shadowDirty = false
         profShadowPasses++
 
@@ -1837,6 +1866,7 @@ class SceneRenderer(
         pendingFullRebuild = false
         fullRebuildActive = false
         initialTerrainStreaming = true
+        streamingStartedNs = SystemClock.elapsedRealtimeNanos()
         shadowCacheValid = false
         shadowDirty = true
     }
@@ -1862,6 +1892,7 @@ class SceneRenderer(
             appliedLodStep = preset.lodStep
             java.util.Arrays.fill(lodDirty, true)
             initialTerrainStreaming = true
+            streamingStartedNs = frameStart
         }
         updateFineActiveMegas()
 
@@ -1961,7 +1992,9 @@ class SceneRenderer(
                 lastLodBuildNs = SystemClock.elapsedRealtimeNanos()
                 if (SystemClock.elapsedRealtimeNanos() - frameStart > FULL_REBUILD_TIME_BUDGET_NS) break
             }
-            if (!anyDirty(lodDirty) && !anyDirty(waterDirtyFine)) {
+            if ((!anyDirty(lodDirty) && !anyDirty(waterDirtyFine)) ||
+                nowLod - streamingStartedNs > STREAMING_MAX_NS
+            ) {
                 initialTerrainStreaming = false
             }
         } else if (nowLod - lastLodBuildNs >= LOD_BUILD_MIN_INTERVAL_NS) {

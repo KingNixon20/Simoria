@@ -768,6 +768,7 @@ void Simulation::importState(const uint8_t* data, size_t len) {
     mateWeekTicks_ = 0;
     mateCheckedWeek_ = false;
     mateCheckCount_ = 0;
+    houseScanCooldown_ = 0;
     birthCount_ = 0;
     barnSitePending_ = false;
     barnReservedWood_ = 0;
