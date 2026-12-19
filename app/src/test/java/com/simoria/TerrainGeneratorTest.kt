@@ -18,14 +18,15 @@ class TerrainGeneratorTest {
 
         assertEquals(0, sim.villagerCount)
         assertEquals(0, sim.animalCount)
-        assertEquals(0, sim.waterCellCount)
+        assertTrue("lakes should register water cells", sim.waterCellCount > 0)
 
         val w = sim.world
         var minH = Int.MAX_VALUE
         var maxH = Int.MIN_VALUE
         var grass = 0
-        for (z in 0 until w.sizeZ step 48) {
-            for (x in 0 until w.sizeX step 48) {
+        var waterSamples = 0
+        for (z in 0 until w.sizeZ step 24) {
+            for (x in 0 until w.sizeX step 24) {
                 val h = w.surfaceY(x, z)
                 if (h < minH) minH = h
                 if (h > maxH) maxH = h
@@ -36,10 +37,19 @@ class TerrainGeneratorTest {
                 ) {
                     grass++
                 }
+                for (y in h + 1..minOf(8, w.sizeY - 1)) {
+                    if (w.getBlock(x, y, z) == com.simoria.world.BlockType.WATER) {
+                        waterSamples++
+                        break
+                    }
+                }
             }
         }
-        println("generated terrain h=$minH..$maxH grass=$grass")
+        println("generated terrain h=$minH..$maxH grass=$grass waterBlocks=${w.waterBlocks} waterSamples=$waterSamples")
         assertTrue("terrain should have varied elevation", maxH - minH >= 4)
         assertTrue("terrain should include grass biomes", grass > 0)
+        assertTrue("terrain should include mountains", maxH >= 16)
+        assertTrue("terrain should include lake water", w.waterBlocks > 0)
+        assertTrue("lake water should be sampled in columns", waterSamples > 0)
     }
 }

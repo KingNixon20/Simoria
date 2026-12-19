@@ -115,6 +115,7 @@ void Simulation::generateTerrainInternal() {
     uint64_t genSeed = seed_ ^ (0x9E3779B97F4A7C15ULL * terrainGenCounter_);
     genSeed ^= rng_.exportState() * 0xBF58476D1CE4E5B9ULL;
 
+    const int waterLevel = std::min(5, sy - 2);
     const float worldScaleX = 2112.f / static_cast<float>(std::max(1, sx));
     const float worldScaleZ = 2112.f / static_cast<float>(std::max(1, sz));
     for (int z = 0; z < sz; ++z) {
@@ -122,28 +123,49 @@ void Simulation::generateTerrainInternal() {
         size_t row = static_cast<size_t>(z) * sx;
         for (int x = 0; x < sx; ++x) {
             float fx = static_cast<float>(x) * worldScaleX;
-            float broad = fbm2(fx / 310.f, fz / 310.f, genSeed, 4);
-            float detail = fbm2(fx / 92.f + 17.3f, fz / 92.f - 9.1f, genSeed ^ 0xA1B2ULL, 3);
+            float broad = fbm2(fx / 340.f, fz / 340.f, genSeed, 3);
+            float detail = fbm2(fx / 108.f + 17.3f, fz / 108.f - 9.1f, genSeed ^ 0xA1B2ULL, 2);
             float hf = broad * 0.72f + detail * 0.28f;
-            float hill = smoothstep(clampf((hf - 0.38f) / 0.46f, 0.f, 1.f));
-            float ridge = fbm2(fx / 140.f - 31.f, fz / 140.f + 23.f, genSeed ^ 0x51C3ULL, 3);
-            float hv = hill * (0.72f + 0.28f * ridge);
-            int h = 3 + static_cast<int>(hv * 11.f + 0.5f);
-            if (h < 2) h = 2;
-            if (h > std::min(14, sy - 2)) h = std::min(14, sy - 2);
+            float hill = smoothstep(clampf((hf - 0.52f) / 0.30f, 0.f, 1.f));
+            float mtnMask = fbm2(fx / 400.f + 51.f, fz / 400.f - 37.f, genSeed ^ 0x6D2BULL, 2);
+            float mtn = smoothstep(clampf((mtnMask - 0.67f) / 0.08f, 0.f, 1.f));
+            float ridge = mtn > 0.01f
+                ? fbm2(fx / 150.f - 31.f, fz / 150.f + 23.f, genSeed ^ 0x51C3ULL, 2)
+                : 0.5f;
+            float hBase = 5.f + broad * 2.2f + (detail - 0.5f) * 1.4f;
+            float hv = hBase + hill * 2.5f + mtn * (9.f + ridge * 13.f);
+            int h = static_cast<int>(hv + 0.5f);
+            if (h < waterLevel + 1) h = waterLevel + 1;
 
-            float temp = fbm2(fx / 520.f + 11.f, fz / 520.f - 7.f, genSeed ^ 0x1234ULL, 3);
-            float moist = fbm2(fx / 430.f - 19.f, fz / 430.f + 23.f, genSeed ^ 0x77AAULL, 3);
+            // Carve lake basins in lowland areas.
+            float lakeMask = fbm2(fx / 260.f + 77.f, fz / 260.f - 63.f, genSeed ^ 0x1A4EULL, 2);
+            float lake = smoothstep(clampf((lakeMask - 0.87f) / 0.05f, 0.f, 1.f));
+            if (lake > 0.01f && mtn < 0.35f) {
+                int lakeH = static_cast<int>(std::floor(
+                    waterLevel - 1.f - lake * 4.0f));
+                lakeH = std::max(1, lakeH);
+                if (h > lakeH) h = lakeH;
+            }
+            if (h < 1) h = 1;
+            int maxH = std::min(30, sy - 2);
+            if (h > maxH) h = maxH;
+
+            float temp = fbm2(fx / 520.f + 11.f, fz / 520.f - 7.f, genSeed ^ 0x1234ULL, 2);
+            float moist = fbm2(fx / 430.f - 19.f, fz / 430.f + 23.f, genSeed ^ 0x77AAULL, 2);
             uint8_t top;
-            if (h >= 12) {
-                top = temp < 0.48f ? kSnow : kStone;
-            } else if (h >= 9) {
-                top = moist > 0.56f ? kGrassForest : kStone;
-            } else if (h <= 3 && (temp > 0.56f || moist < 0.38f)) {
+            if (h < waterLevel) {
+                top = (h <= 2 || moist < 0.52f) ? kSand : kDirtDark;
+            } else if (h >= 24) {
+                top = temp < 0.50f ? kSnow : kStone;
+            } else if (h >= 16) {
+                top = kStone;
+            } else if (h >= 10) {
+                top = (moist > 0.60f && temp < 0.62f) ? kGrassForest : kStone;
+            } else if (h <= waterLevel + 2 && (temp > 0.52f || moist < 0.42f)) {
                 top = kSand;
-            } else if (temp > 0.63f && moist < 0.45f) {
+            } else if (temp > 0.65f && moist < 0.45f) {
                 top = kSand;
-            } else if (moist > 0.54f) {
+            } else if (moist > 0.55f) {
                 top = kGrassForest;
             } else if (moist < 0.36f) {
                 top = kGrassLight;
@@ -155,7 +177,7 @@ void Simulation::generateTerrainInternal() {
         }
     }
 
-    world_.buildTerrain(genHeights_.get(), genTop_.get());
+    world_.buildTerrain(genHeights_.get(), genTop_.get(), waterLevel);
     world_.clearAllDirty();
     {
         std::lock_guard<std::mutex> dlk(dirtyMutex_);
@@ -164,11 +186,28 @@ void Simulation::generateTerrainInternal() {
     }
 
     water_.reset();
+    // Register generated lake water as inactive cells so it sits still until
+    // the player disturbs it.
+    int waterCellCap = std::min(WaterSystem::kCapacity, 60000);
+    for (int z = 0; z < sz; ++z) {
+        size_t row = static_cast<size_t>(z) * sx;
+        for (int x = 0; x < sx; ++x) {
+            int h = genHeights_[row + x];
+            if (h >= waterLevel) continue;
+            for (int y = h + 1; y <= waterLevel; ++y) {
+                if (water_.cellCount() >= waterCellCap) break;
+                water_.addCell(world_.linearIndex(x, y, z), sx, sy, sz);
+            }
+            if (water_.cellCount() >= waterCellCap) break;
+        }
+        if (water_.cellCount() >= waterCellCap) break;
+    }
     waterTickAccum_ = 0.f;
     waterFlowSteps_ = 0;
     waterGraceTimer_ = 0.f;
     waterRecheckAccum_ = 0.f;
     waterMovedThisStep_ = false;
+    grassHead_ = grassTail_ = grassCount_ = 0;
     anCount_ = 0;
     viCount_ = 0;
     ptCount_ = 0;
@@ -176,6 +215,19 @@ void Simulation::generateTerrainInternal() {
     reCount_ = 0;
     spCount_ = 0;
     cfCount_ = 0;
+    spileCount_ = 0;
+    barnCount_ = 0;
+    barnSitePending_ = false;
+    barnReservedWood_ = 0;
+    barnSiteX_ = barnSiteZ_ = 0;
+    barnBuilderId_ = -1;
+    mateWeekTicks_ = 0;
+    mateCheckedWeek_ = false;
+    mateCheckCount_ = 0;
+    birthCount_ = 0;
+    shoreDirty_ = true;
+    lastShoreRebuildTick_ = 0;
+    shoreGrid_.clear();
     prevVisV_.count = nextVisV_.count = 0;
     prevVisA_.count = nextVisA_.count = 0;
     nextVillagerId_ = 0;
@@ -193,6 +245,8 @@ void Simulation::resetLocked(uint64_t seed, int sx, int sy, int sz, int waterLev
     world_.resetDimensions(sx, sy, sz);
     world_.resetFlat(kInitialRockLayers, kStoneDark, kStone);
     ensureGenBuffers(sx, sz);
+    if (!grassQueue_) grassQueue_.reset(new int32_t[kGrassQueueCap]);
+    grassHead_ = grassTail_ = grassCount_ = 0;
     water_.reset();
     seed_ = seed;
     rng_.importState(seed ^ 0xA5A5A5A5ULL);
@@ -216,6 +270,10 @@ void Simulation::resetLocked(uint64_t seed, int sx, int sy, int sz, int waterLev
     hudAnimals_ = 0;
     hudTrees_ = 0;
     hudFood_ = 0.f;
+    hudStoredWood_ = 0;
+    hudStoredFood_ = 0;
+    hudBarns_ = 0;
+    hudStockpiles_ = 0;
     activeEntityCount_ = 0;
     hudDirtyMeshed_.store(0, std::memory_order_relaxed);
     hudUploadMs_.store(0.f, std::memory_order_relaxed);
@@ -229,6 +287,19 @@ void Simulation::resetLocked(uint64_t seed, int sx, int sy, int sz, int waterLev
     cfCount_ = 0;
     clCount_ = 0;
     ffCount_ = 0;
+    spileCount_ = 0;
+    barnCount_ = 0;
+    barnSitePending_ = false;
+    barnReservedWood_ = 0;
+    barnSiteX_ = barnSiteZ_ = 0;
+    barnBuilderId_ = -1;
+    mateWeekTicks_ = 0;
+    mateCheckedWeek_ = false;
+    mateCheckCount_ = 0;
+    birthCount_ = 0;
+    shoreDirty_ = true;
+    lastShoreRebuildTick_ = 0;
+    shoreBits_.reset();
     prevVisV_.count = 0;
     nextVisV_.count = 0;
     prevVisA_.count = 0;
@@ -243,6 +314,10 @@ void Simulation::resetLocked(uint64_t seed, int sx, int sy, int sz, int waterLev
     threatGrid_.configure(sx, sz);
     foodGrid_.configure(sx, sz);
     treeGrid_.configure(sx, sz);
+    shoreGrid_.configure(sx, sz);
+    barnFreeGrid_.configure(sx, sz);
+    stockpileFreeGrid_.configure(sx, sz);
+    storageFoodGrid_.configure(sx, sz);
     for (int k = 0; k < ANIMAL_KIND_COUNT; ++k) {
         herdCX_[k] = 0.f;
         herdCZ_[k] = 0.f;
@@ -380,7 +455,8 @@ void Simulation::processCommands() {
         switch (c.type) {
             case CMD_SPAWN_ELEMENT: {
                 int element = c.i0;
-                if (element < 0 || element > 2) break;
+                if (element != SAND && element != DIRT && element != WATER_ELEM &&
+                    element != GRASS_ELEM) break;
                 if (ptCount_ >= kMaxParticles) break;
                 int sx = world_.sizeX(), sy = world_.sizeY(), sz = world_.sizeZ();
                 float spread = c.d;
@@ -654,6 +730,9 @@ void Simulation::depositElement(int kind, int ix, int iz, int top, int brush) {
     } else if (kind == DIRT) {
         // Flat earth pad that spreads over the surrounding terrain.
         stampMound(ix, iz, 6.5f + b * 1.25f, 0.08f, kDirt);
+    } else if (kind == GRASS_ELEM) {
+        // Flat green pad that seeds the 50% dirt-spread frontier.
+        stampMound(ix, iz, 6.0f + b * 1.15f, 0.09f, kGrass);
     } else if (kind == WATER_ELEM) {
         float radius = 2.5f + b * 0.45f;
         int height = std::max(2, static_cast<int>(2 + b * 0.8f));
@@ -692,6 +771,7 @@ void Simulation::stampMound(int cx, int cz, float radius, float slope, uint8_t t
                         waterRecheckAccum_ = 0.f;
                     }
                     world_.setBlockId(x, y, z, type);
+                    if (type == kGrass) enqueueGrassCell(x, y, z);
                     wakeWaterAround(x, y, z);
                     ++y;
                 } else {
@@ -711,8 +791,8 @@ void Simulation::stampWater(int cx, int cz, int topY, float radius, int height) 
     int maxX = std::min(sx - 2, cx + lim);
     int minZ = std::max(1, cz - lim);
     int maxZ = std::min(sz - 2, cz + lim);
-    int maxCells = std::min(16000, waterQualityInfo(
-        waterQuality_.load(std::memory_order_relaxed)).maxCells);
+    int qMax = waterQualityInfo(waterQuality_.load(std::memory_order_relaxed)).maxCells;
+    int maxCells = std::min(60000, std::max(qMax, water_.cellCount() + 2048));
     bool placedAny = false;
     for (int z = minZ; z <= maxZ; ++z) {
         int dz = z - cz;
@@ -751,6 +831,7 @@ void Simulation::stampWater(int cx, int cz, int topY, float radius, int height) 
     if (placedAny) {
         waterGraceTimer_ = kWaterSettleGraceSeconds;
         waterRecheckAccum_ = 0.f;
+        shoreDirty_ = true;
     }
 }
 
@@ -772,7 +853,7 @@ void Simulation::spreadGrass(int cx, int cz, float radius) {
             if (top < 1 || top >= world_.sizeY() - 1) continue;
             uint8_t b = world_.getBlockId(x, top, z);
             if (b == kDirt || b == kDirtDark || b == kSand || b == kStone || b == kStoneDark) {
-                world_.setBlockId(x, top, z, kGrass);
+                if (world_.setBlockId(x, top, z, kGrass)) enqueueGrassCell(x, top, z);
             }
         }
     }
@@ -841,6 +922,7 @@ void Simulation::placeHumanCamp(int cx, int cz, int baseY) {
             cfZ_[ci] = static_cast<float>(fz);
         }
     }
+    ensureStockpilesNear(static_cast<float>(cx) + 0.5f, static_cast<float>(cz) + 0.5f);
     (void)sy;
 }
 
@@ -855,6 +937,7 @@ void Simulation::setBlockTracked(int x, int y, int z, uint8_t type) {
     if (isLiquid(old) || isLiquid(type)) {
         waterGraceTimer_ = kWaterSettleGraceSeconds;
         waterRecheckAccum_ = 0.f;
+        shoreDirty_ = true;
     }
     wakeWaterAround(x, y, z);
 }
@@ -886,6 +969,7 @@ void Simulation::moveWater(int x, int y, int z, int nx, int ny, int nz) {
     waterMovedThisStep_ = true;
     waterGraceTimer_ = kWaterSettleGraceSeconds;
     waterRecheckAccum_ = 0.f;
+    shoreDirty_ = true;
 }
 
 void Simulation::stepWaterFlow(int budget) {
@@ -1142,6 +1226,53 @@ void Simulation::downloadColumnMaps(int16_t* heights, int16_t* tops, int startCo
     if (!heights || !tops || count <= 0) return;
     std::lock_guard<std::mutex> lk(stateMutex_);
     world_.copyColumnMaps(startCol, count, heights, tops);
+}
+
+
+void Simulation::enqueueGrassCell(int x, int y, int z) {
+    if (!grassQueue_) return;
+    if (grassCount_ >= kGrassQueueCap) return;
+    int32_t idx = world_.linearIndex(x, y, z);
+    grassQueue_[grassTail_] = idx;
+    grassTail_ = (grassTail_ + 1) % kGrassQueueCap;
+    ++grassCount_;
+}
+
+void Simulation::processGrassSpread(int budget) {
+    int sx = world_.sizeX(), sy = world_.sizeY(), sz = world_.sizeZ();
+    static constexpr int dx4[4] = {1, -1, 0, 0};
+    static constexpr int dz4[4] = {0, 0, 1, -1};
+    int processed = 0;
+    while (grassCount_ > 0 && processed < budget) {
+        int32_t idx = grassQueue_[grassHead_];
+        grassHead_ = (grassHead_ + 1) % kGrassQueueCap;
+        --grassCount_;
+        ++processed;
+        int x = idx % sx;
+        int rest = idx / sx;
+        int z = rest % sz;
+        int y = rest / sz;
+        if (y < 0 || y >= sy) continue;
+        if (world_.getBlockId(x, y, z) != kGrass) continue;
+        for (int d = 0; d < 4; ++d) {
+            int nx = x + dx4[d];
+            int nz = z + dz4[d];
+            if (nx < 1 || nx >= sx - 1 || nz < 1 || nz >= sz - 1) continue;
+            int ny = world_.surfaceY(nx, nz);
+            if (ny < 0 || std::abs(ny - y) > 1) continue;
+            uint8_t b = world_.getBlockId(nx, ny, nz);
+            if (b != kDirt && b != kDirtDark) continue;
+            if (rng_.nextFloat() < 0.5f) {
+                setBlockTracked(nx, ny, nz, kGrass);
+                enqueueGrassCell(nx, ny, nz);
+            }
+        }
+    }
+}
+
+int Simulation::waterBlockCount() {
+    std::lock_guard<std::mutex> lk(stateMutex_);
+    return world_.waterBlocks();
 }
 
 void Simulation::awardXp(int amount) {

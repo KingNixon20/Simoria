@@ -813,7 +813,9 @@ class SceneRenderer(
                     "ar=%.2f/%.2f sim=%.2f/%.2f mesh=%.2f/%.2f entity=%.2f/%.2f " +
                     "shadow=%.2f/%.2f draw=%.2f/%.2f ms (avg/max) | " +
                     "drawCalls=%.1f/%d simTicks=%d tickAvg=%.2f tickMax=%.2f " +
-                    "aiAvg=%.2f waterAvg=%.2f activeEntities=%d " +
+                    "aiAvg=%.2f waterAvg=%.2f activeEntities=%d humans=%d " +
+                    "storedWood=%d storedFood=%d barns=%d stockpiles=%d " +
+                    "births=%d mateChecks=%d " +
                     "dirtyMeshed=%.2f/%d jniPoll=%.2f/%.2fms mirror=%.2f/%.2fms | " +
                     "uiRecomp=%d uiRecompMaxGap=%.0fms | " +
                     "shadowRes=%d shadowPasses=%d lodBuilds=%d megaCombines=%d " +
@@ -844,6 +846,13 @@ class SceneRenderer(
                 aiAvgMs,
                 waterAvgMs,
                 activeEntities,
+                sim.hudVillagers,
+                sim.hudStoredWood,
+                sim.hudStoredFood,
+                sim.hudBarns,
+                sim.hudStockpiles,
+                sim.hudBirths,
+                sim.hudMateChecks,
                 dirtyMeshedAvg,
                 profDirtyMeshedMax,
                 jniPollAvgMs,
@@ -1722,13 +1731,17 @@ class SceneRenderer(
             if (waterMeshFrameCounter % interval == 0) {
                 var waterBudget = q.meshRebuildBudget
                 var wi = 0
+                var waterDone = 0
                 while (wi < waterDirtyFine.size && waterBudget > 0) {
                     if (waterDirtyFine[wi]) {
                         rebuildWaterFine(wi)
                         waterDirtyFine[wi] = false
                         waterBudget--
+                        waterDone++
                         dirtyChunksMeshedThisFrame++
-                        if (SystemClock.elapsedRealtimeNanos() - frameStart > REBUILD_TIME_BUDGET_NS) break
+                        if (waterDone >= 1 &&
+                            SystemClock.elapsedRealtimeNanos() - frameStart > REBUILD_TIME_BUDGET_NS
+                        ) break
                     }
                     wi++
                 }

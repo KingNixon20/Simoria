@@ -10,8 +10,8 @@ namespace sim {
 // open-chain hash maps linear cell index -> slot. No allocations after init.
 class WaterSystem {
 public:
-    static constexpr int kCapacity = 16384;
-    static constexpr int kHashSize = 65536; // power of two
+    static constexpr int kCapacity = 65536;
+    static constexpr int kHashSize = 131072; // power of two
 
     WaterSystem();
 

@@ -19,5 +19,9 @@ class HudState {
     var villagerCount by mutableIntStateOf(0)
     var animalCount by mutableIntStateOf(0)
     var treesAlive by mutableIntStateOf(0)
+    var storedWood by mutableIntStateOf(0)
+    var storedFood by mutableIntStateOf(0)
+    var barnCount by mutableIntStateOf(0)
+    var births by mutableIntStateOf(0)
     var fps by mutableFloatStateOf(0f)
 }

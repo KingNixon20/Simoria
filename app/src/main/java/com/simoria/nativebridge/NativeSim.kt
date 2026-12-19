@@ -71,6 +71,12 @@ object NativeSim {
     const val H_ACTIVE_ENTITIES = 148
     const val H_UPLOAD_MS = 152
     const val H_TERRAIN_REVISION = 156
+    const val H_STORED_WOOD = 160
+    const val H_STORED_FOOD = 164
+    const val H_BARN_COUNT = 168
+    const val H_BIRTHS = 172
+    const val H_MATE_CHECKS = 176
+    const val H_STOCKPILES = 180
 
     @JvmStatic external fun nativeCreate(
         seed: Long, sizeX: Int, sizeY: Int, sizeZ: Int, startWorker: Boolean
@@ -119,6 +125,7 @@ object NativeSim {
     @JvmStatic external fun nativeGenerateTerrain(handle: Long)
     @JvmStatic external fun nativeTerrainRevision(handle: Long): Int
     @JvmStatic external fun nativeTerrainChunkCount(handle: Long): Int
+    @JvmStatic external fun nativeWaterBlockCount(handle: Long): Int
     @JvmStatic external fun nativeDownloadTerrainChunks(
         handle: Long, directBuffer: java.nio.ByteBuffer, startOrdinal: Int, maxChunks: Int
     ): Int

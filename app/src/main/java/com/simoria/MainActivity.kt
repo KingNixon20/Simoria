@@ -650,6 +650,8 @@ class MainActivity : ComponentActivity() {
 
     private fun startHudPolling() {
         uiScope.launch {
+            var lastBirths = 0
+            var lastMateChecks = 0
             while (true) {
                 // Read published scalar stats only — never touch the live
                 // simulation lists from the UI thread. Throttled to ~4 Hz and
@@ -658,6 +660,25 @@ class MainActivity : ComponentActivity() {
                 hudState.villagerCount = simulation.hudVillagers
                 hudState.animalCount = simulation.hudAnimals
                 hudState.treesAlive = simulation.hudTrees
+                hudState.storedWood = simulation.hudStoredWood
+                hudState.storedFood = simulation.hudStoredFood
+                hudState.barnCount = simulation.hudBarns
+                hudState.births = simulation.hudBirths
+                val births = simulation.hudBirths
+                val mateChecks = simulation.hudMateChecks
+                if (births != lastBirths || mateChecks != lastMateChecks) {
+                    Log.i(
+                        TAG,
+                        "HUMAN events births=$births mateChecks=$mateChecks " +
+                            "humans=${simulation.hudVillagers} " +
+                            "storedWood=${simulation.hudStoredWood} " +
+                            "storedFood=${simulation.hudStoredFood} " +
+                            "barns=${simulation.hudBarns} " +
+                            "stockpiles=${simulation.hudStockpiles}"
+                    )
+                    lastBirths = births
+                    lastMateChecks = mateChecks
+                }
                 hudState.xp = simulation.hudXp
                 hudState.level = simulation.hudLevel
                 hudState.fps = renderer.currentFps

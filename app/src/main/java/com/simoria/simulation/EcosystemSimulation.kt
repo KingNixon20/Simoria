@@ -119,6 +119,12 @@ class EcosystemSimulation(
     @Volatile private var hudVillagersValue = 0
     @Volatile private var hudAnimalsValue = 0
     @Volatile private var hudTreesValue = 0
+    @Volatile private var hudStoredWoodValue = 0
+    @Volatile private var hudStoredFoodValue = 0
+    @Volatile private var hudBarnsValue = 0
+    @Volatile private var hudBirthsValue = 0
+    @Volatile private var hudMateChecksValue = 0
+    @Volatile private var hudStockpilesValue = 0
     @Volatile private var hudXpValue = 0
     @Volatile private var hudLevelValue = 1
     @Volatile private var waterCellCountValue = 0
@@ -314,6 +320,12 @@ class EcosystemSimulation(
         hudVillagersValue = frameBuffer.getInt(NativeSim.H_VILLAGERS)
         hudAnimalsValue = frameBuffer.getInt(NativeSim.H_ANIMALS)
         hudTreesValue = frameBuffer.getInt(NativeSim.H_TREES)
+        hudStoredWoodValue = frameBuffer.getInt(NativeSim.H_STORED_WOOD)
+        hudStoredFoodValue = frameBuffer.getInt(NativeSim.H_STORED_FOOD)
+        hudBarnsValue = frameBuffer.getInt(NativeSim.H_BARN_COUNT)
+        hudBirthsValue = frameBuffer.getInt(NativeSim.H_BIRTHS)
+        hudMateChecksValue = frameBuffer.getInt(NativeSim.H_MATE_CHECKS)
+        hudStockpilesValue = frameBuffer.getInt(NativeSim.H_STOCKPILES)
         hudXpValue = frameBuffer.getInt(NativeSim.H_XP)
         hudLevelValue = frameBuffer.getInt(NativeSim.H_LEVEL)
         waterCellCountValue = frameBuffer.getInt(NativeSim.H_WATER_CELLS)
@@ -392,7 +404,7 @@ class EcosystemSimulation(
             newWorld.applySyncColumnMaps(start, hArr, tArr, n)
             start += n
         }
-        newWorld.adoptWaterBlockCount(0)
+        newWorld.adoptWaterBlockCount(NativeSim.nativeWaterBlockCount(handle))
         newWorld.markTerrainVersionForSync()
         val oldWorld = gen.world
         oldWorld.onLocalEdit = null
@@ -505,7 +517,7 @@ class EcosystemSimulation(
             val v = snapVillagers.next()
             v.id = frameBuffer.getInt(off)
             v.state = VillagerState.entries.getOrElse(frameBuffer.getInt(off + 4)) {
-                VillagerState.WANDER
+                VillagerState.ROAM
             }
             v.x = frameBuffer.getFloat(off + 8)
             v.y = frameBuffer.getFloat(off + 12)
@@ -516,6 +528,7 @@ class EcosystemSimulation(
             v.health = frameBuffer.getFloat(off + 32)
             v.moving = frameBuffer.getInt(off + 36) != 0
             v.bobPhase = frameBuffer.getFloat(off + 40)
+            v.thirst = frameBuffer.getFloat(off + 44)
             off += NativeSim.VILLAGER_STRIDE_FLOATS * 4
         }
 
@@ -631,6 +644,12 @@ class EcosystemSimulation(
     val hudVillagers: Int get() = hudVillagersValue
     val hudAnimals: Int get() = hudAnimalsValue
     val hudTrees: Int get() = hudTreesValue
+    val hudStoredWood: Int get() = hudStoredWoodValue
+    val hudStoredFood: Int get() = hudStoredFoodValue
+    val hudBarns: Int get() = hudBarnsValue
+    val hudBirths: Int get() = hudBirthsValue
+    val hudMateChecks: Int get() = hudMateChecksValue
+    val hudStockpiles: Int get() = hudStockpilesValue
     val hudXp: Int get() = hudXpValue
     val hudLevel: Int get() = hudLevelValue
 

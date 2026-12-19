@@ -150,6 +150,12 @@ Java_com_simoria_nativebridge_NativeSim_nativeTerrainRevision(JNIEnv*, jclass, j
 }
 
 JNIEXPORT jint JNICALL
+Java_com_simoria_nativebridge_NativeSim_nativeWaterBlockCount(JNIEnv*, jclass, jlong handle) {
+    auto* s = simFrom(handle);
+    return s ? s->waterBlockCount() : 0;
+}
+
+JNIEXPORT jint JNICALL
 Java_com_simoria_nativebridge_NativeSim_nativeTerrainChunkCount(JNIEnv*, jclass, jlong handle) {
     auto* s = simFrom(handle);
     return s ? s->terrainChunkCount() : 0;

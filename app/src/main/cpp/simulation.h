@@ -38,6 +38,27 @@ constexpr int kInitialRockLayers = 2;
 
 constexpr float kAiStaggerDt = 2.f; // 2 cohorts -> each entity updates every 2 ticks
 
+// --- Human survival / persistent economy tuning -----------------------------
+constexpr int kMaxStockpiles = 32;
+constexpr int kMaxBarns = 8;
+constexpr int kCarryCapacity = 8;      // total wood + apples + meat per human
+constexpr int kStockpileCapacity = 16; // total units per ground stockpile
+constexpr int kBarnCapacity = 120;     // total units per barn
+constexpr int kBarnWoodCost = 24;      // wood reserved to construct a barn
+constexpr int kWoodReserveTarget = 32; // village wood stock target
+constexpr float kThirstCritical = 35.f;
+constexpr float kThirstSatisfied = 92.f;
+constexpr float kHungerCritical = 35.f;
+constexpr float kHungerSatisfied = 92.f;
+constexpr float kHumanHungerDecayPerSec = 0.75f;
+constexpr float kHumanThirstDecayPerSec = 1.05f;
+constexpr float kBarnBuildSeconds = 4.f;
+constexpr float kHumanDrinkRatePerSec = 55.f;
+constexpr float kHumanEatAppleRestore = 42.f;
+constexpr float kHumanEatMeatRestore = 58.f;
+constexpr int kHumanMeatPerKill = 2;
+constexpr int kMateCooldownTicks = 8400; // ~1 in-game week (7 days * 120 s * 10 Hz)
+
 enum CommandType : int {
     CMD_SPAWN_ELEMENT = 0,
     CMD_PLACE_OBJECT = 1,
@@ -61,7 +82,7 @@ struct VisualVillagers {
     uint8_t moving[kMaxVillagers];
     float x[kMaxVillagers], y[kMaxVillagers], z[kMaxVillagers];
     float yaw[kMaxVillagers], hunger[kMaxVillagers], energy[kMaxVillagers];
-    float health[kMaxVillagers], bobPhase[kMaxVillagers];
+    float health[kMaxVillagers], bobPhase[kMaxVillagers], thirst[kMaxVillagers];
 };
 
 struct VisualAnimals {
@@ -128,6 +149,7 @@ public:
 
     // --- Terrain generator / full-world resync ------------------------------
     int terrainRevision() const { return terrainRevision_.load(std::memory_order_relaxed); }
+    int waterBlockCount();
     int terrainChunkCount();
     int downloadTerrainChunks(uint8_t* dst, int startOrdinal, int maxChunks);
     void downloadColumnMaps(int16_t* heights, int16_t* tops, int startCol, int count);
@@ -159,6 +181,8 @@ private:
 
     void wakeWaterAround(int x, int y, int z);
     void wakeWaterCell(int x, int y, int z);
+    void enqueueGrassCell(int x, int y, int z);
+    void processGrassSpread(int budget);
     void stepWaterFlow(int budget);
     void moveWater(int x, int y, int z, int nx, int ny, int nz);
 
@@ -191,10 +215,37 @@ private:
     int acornGroundY(int x, int z, int fromY) const;
     bool tryGerminateAcorn(int ix, int iz, int groundTop);
     void harvestResource(int resIdx, int kind, float fromX, float fromZ);
-    void placeHutBlock(int x, int z);
     void placeCampfireCluster(int fx, int baseY, int fz);
     void spawnAmbience();
     void awardXp(int amount);
+
+    // Human survival / persistent economy helpers
+    void rebuildShoreGrid();
+    bool hasAdjacentWater(float x, float z, int shoreY) const;
+    void villageCenter(float& cx, float& cz) const;
+    int createStockpile(int cx, int cz);
+    void ensureStockpilesNear(float cx, float cz);
+    void refreshStockpileVisual(int idx);
+    int totalStoredWood() const;
+    int totalStoredFood() const;
+    int totalStorageCapacity() const;
+    int totalFreeStorage() const;
+    bool storageNearlyFull() const;
+    void storageAdd(bool isBarn, int idx, int wood, int food);
+    bool storageFree(bool isBarn, int idx) const;
+    bool storageTakeFood(bool isBarn, int idx);
+    void removeWoodFromStorage(int amount);
+    void addWoodToStorage(int amount);
+    bool findFreeStorage(float x, float z, bool& isBarn, int& idx,
+                         float& tx, float& tz);
+    bool findFoodStorage(float x, float z, bool& isBarn, int& idx,
+                         float& tx, float& tz);
+    bool selectBarnSite(int& bx, int& bz);
+    void finishBarnConstruction(int bx, int bz);
+    void refundBarnReservation();
+    int findEligiblePartner(int viIdx) const;
+    void tryWeeklyMate(int viIdx);
+    int spawnChild(int parentIdx);
 
     // Snapshot / frame / day tint
     void updateDayTint(float phase);
@@ -263,7 +314,14 @@ private:
     // HUD scalar cache
     int hudVillagers_ = 0, hudAnimals_ = 0, hudTrees_ = 0;
     float hudFood_ = 0.f;
+    int hudStoredWood_ = 0, hudStoredFood_ = 0, hudBarns_ = 0, hudStockpiles_ = 0;
     int activeEntityCount_ = 0;
+    static constexpr int kGrassQueueCap = 16384;
+    std::unique_ptr<int32_t[]> grassQueue_;
+    int grassHead_ = 0;
+    int grassTail_ = 0;
+    int grassCount_ = 0;
+
     std::unique_ptr<int16_t[]> genHeights_;
     std::unique_ptr<uint8_t[]> genTop_;
     int genCols_ = 0;
@@ -294,19 +352,49 @@ private:
     int viCount_ = 0;
     int viId_[kMaxVillagers];
     int viState_[kMaxVillagers];
+    uint8_t viSex_[kMaxVillagers]; // HumanSex
     uint8_t viMoving_[kMaxVillagers];
+    uint8_t viCarryWood_[kMaxVillagers];
+    uint8_t viCarryApple_[kMaxVillagers];
+    uint8_t viCarryMeat_[kMaxVillagers];
     float viX_[kMaxVillagers], viY_[kMaxVillagers], viZ_[kMaxVillagers];
-    float viYaw_[kMaxVillagers], viHunger_[kMaxVillagers], viEnergy_[kMaxVillagers];
+    float viYaw_[kMaxVillagers], viHunger_[kMaxVillagers], viThirst_[kMaxVillagers];
+    float viEnergy_[kMaxVillagers];
     float viHealth_[kMaxVillagers], viBobPhase_[kMaxVillagers];
     float viTargetX_[kMaxVillagers], viTargetZ_[kMaxVillagers];
+    int viTargetId_[kMaxVillagers];
     float viStateTimer_[kMaxVillagers], viGatherTimer_[kMaxVillagers];
+    float viBuildTimer_[kMaxVillagers];
     float viHomeX_[kMaxVillagers], viHomeZ_[kMaxVillagers];
-    float viPreferredWood_[kMaxVillagers];
+    int32_t viMateCd_[kMaxVillagers];
     uint64_t viRng_[kMaxVillagers];
-    int viHarvestReq_[kMaxVillagers];
-    int viHarvestKind_[kMaxVillagers];
-    int viHutReqX_[kMaxVillagers];
-    int viHutReqZ_[kMaxVillagers];
+
+    // Persistent ground stockpiles (small capacity, near settlement center).
+    int spileCount_ = 0;
+    int spileX_[kMaxStockpiles], spileZ_[kMaxStockpiles];
+    int spileWood_[kMaxStockpiles], spileFood_[kMaxStockpiles];
+
+    // Built barns (large persistent storage).
+    int barnCount_ = 0;
+    int barnX_[kMaxBarns], barnY_[kMaxBarns], barnZ_[kMaxBarns];
+    int barnWood_[kMaxBarns], barnFood_[kMaxBarns];
+
+    // Barn construction reservation/site state.
+    bool barnSitePending_ = false;
+    int barnReservedWood_ = 0;
+    int barnSiteX_ = 0, barnSiteZ_ = 0;
+    int barnBuilderId_ = -1;
+
+    // Weekly mating + event counters.
+    uint32_t mateWeekTicks_ = 0;
+    bool mateCheckedWeek_ = false;
+    int mateCheckCount_ = 0;
+    int birthCount_ = 0;
+
+    // Shoreline tile cache (rebuilt lazily from water cells).
+    bool shoreDirty_ = true;
+    uint64_t lastShoreRebuildTick_ = 0;
+    std::unique_ptr<uint8_t[]> shoreBits_;
 
     // Water particles / acorns
     int ptCount_ = 0;
@@ -352,6 +440,10 @@ private:
     SpatialGrid threatGrid_;
     SpatialGrid foodGrid_;
     SpatialGrid treeGrid_;
+    SpatialGrid shoreGrid_;
+    SpatialGrid barnFreeGrid_;
+    SpatialGrid stockpileFreeGrid_;
+    SpatialGrid storageFoodGrid_;
     float herdCX_[ANIMAL_KIND_COUNT];
     float herdCZ_[ANIMAL_KIND_COUNT];
     int herdCount_[ANIMAL_KIND_COUNT];

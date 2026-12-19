@@ -9,6 +9,7 @@ namespace {
 constexpr float kSandColor[3] = {0.88f, 0.76f, 0.52f};
 constexpr float kDirtColor[3] = {0.62f, 0.42f, 0.24f};
 constexpr float kWaterColor[3] = {0.16f, 0.48f, 0.86f};
+constexpr float kGrassColor[3] = {0.40f, 0.70f, 0.29f};
 inline void putU32(uint8_t* buf, int off, uint32_t v) {
     std::memcpy(buf + off, &v, 4);
 }
@@ -74,6 +75,7 @@ void Simulation::captureSnapshot() {
         nextVisV_.energy[o] = viEnergy_[i];
         nextVisV_.health[o] = viHealth_[i];
         nextVisV_.bobPhase[o] = viBobPhase_[i];
+        nextVisV_.thirst[o] = viThirst_[i];
     }
 
     std::swap(prevVisA_, nextVisA_);
@@ -114,6 +116,10 @@ void Simulation::captureSnapshot() {
     hudAnimals_ = aliveA;
     hudTrees_ = trees;
     hudFood_ = food;
+    hudStoredWood_ = totalStoredWood();
+    hudStoredFood_ = totalStoredFood();
+    hudBarns_ = barnCount_;
+    hudStockpiles_ = spileCount_;
     activeEntityCount_ = aliveV + aliveA;
 }
 
@@ -173,6 +179,7 @@ void Simulation::publishFrame() {
         putF32(buf, o + 32, nextVisV_.health[i]);
         putI32(buf, o + 36, nextVisV_.moving[i] ? 1 : 0);
         putF32(buf, o + 40, bob);
+        putF32(buf, o + 44, nextVisV_.thirst[i]);
         ++vWritten;
     }
     putI32(buf, 68, vWritten);
@@ -230,9 +237,11 @@ void Simulation::publishFrame() {
     };
     for (int i = 0; i < ptCount_; ++i) {
         const float* col = ptKind_[i] == SAND ? kSandColor
-                            : ptKind_[i] == DIRT ? kDirtColor : kWaterColor;
+                            : ptKind_[i] == DIRT ? kDirtColor
+                            : ptKind_[i] == GRASS_ELEM ? kGrassColor : kWaterColor;
         float grain = ptKind_[i] == SAND ? 1.6f + ptBrush_[i] * 0.55f
                       : ptKind_[i] == DIRT ? 1.8f + ptBrush_[i] * 0.62f
+                      : ptKind_[i] == GRASS_ELEM ? 1.8f + ptBrush_[i] * 0.62f
                                            : 2.2f + ptBrush_[i] * 0.75f;
         emitParticle(ptX_[i], ptY_[i], ptZ_[i], col[0], col[1], col[2], 1.f, grain);
     }
@@ -313,6 +322,13 @@ void Simulation::publishFrame() {
     putI32(buf, 148, activeEntityCount_);
     putF32(buf, 152, hudUploadMs_.load(std::memory_order_relaxed));
     putI32(buf, 156, terrainRevision_.load(std::memory_order_relaxed));
+    // Persistent resource economy + human debug telemetry.
+    putI32(buf, 160, hudStoredWood_);
+    putI32(buf, 164, hudStoredFood_);
+    putI32(buf, 168, hudBarns_);
+    putI32(buf, 172, birthCount_);
+    putI32(buf, 176, mateCheckCount_);
+    putI32(buf, 180, hudStockpiles_);
 
     std::lock_guard<std::mutex> lk(frameMutex_);
     frameActive_ = write;
@@ -400,7 +416,7 @@ std::vector<uint8_t> Simulation::exportState() {
     std::lock_guard<std::mutex> lk(stateMutex_);
     std::vector<uint8_t> out;
     out.reserve(1 << 16);
-    int32_t version = 1;
+    int32_t version = 2;
     writeVal(out, version);
     writeVal(out, seed_);
     writeVal(out, timeOfDay_);
@@ -422,6 +438,17 @@ std::vector<uint8_t> Simulation::exportState() {
     writeVal(out, aiTickCounter_);
     int32_t pendingSnapshot = dirtyPending_.load(std::memory_order_relaxed);
     writeVal(out, pendingSnapshot);
+    writeVal(out, mateWeekTicks_);
+    uint8_t mcw = mateCheckedWeek_ ? 1 : 0;
+    writeVal(out, mcw);
+    writeVal(out, mateCheckCount_);
+    writeVal(out, birthCount_);
+    uint8_t bsp = barnSitePending_ ? 1 : 0;
+    writeVal(out, bsp);
+    writeVal(out, barnReservedWood_);
+    writeVal(out, barnSiteX_);
+    writeVal(out, barnSiteZ_);
+    writeVal(out, barnBuilderId_);
 
     int32_t n = ptCount_;
     writeVal(out, n);
@@ -436,21 +463,24 @@ std::vector<uint8_t> Simulation::exportState() {
     writeVal(out, n);
     for (int i = 0; i < viCount_; ++i) {
         writeVal(out, viId_[i]);
+        uint8_t sx = viSex_[i];
+        writeVal(out, sx);
         int32_t st = viState_[i];
         writeVal(out, st);
         uint8_t mv = viMoving_[i];
         writeVal(out, mv);
         writeVal(out, viX_[i]); writeVal(out, viY_[i]); writeVal(out, viZ_[i]);
-        writeVal(out, viYaw_[i]); writeVal(out, viHunger_[i]); writeVal(out, viEnergy_[i]);
-        writeVal(out, viHealth_[i]); writeVal(out, viBobPhase_[i]);
+        writeVal(out, viYaw_[i]); writeVal(out, viHunger_[i]); writeVal(out, viThirst_[i]);
+        writeVal(out, viEnergy_[i]); writeVal(out, viHealth_[i]); writeVal(out, viBobPhase_[i]);
         writeVal(out, viTargetX_[i]); writeVal(out, viTargetZ_[i]);
+        writeVal(out, viTargetId_[i]);
         writeVal(out, viStateTimer_[i]); writeVal(out, viGatherTimer_[i]);
+        writeVal(out, viBuildTimer_[i]);
         writeVal(out, viHomeX_[i]); writeVal(out, viHomeZ_[i]);
-        writeVal(out, viPreferredWood_[i]); writeVal(out, viRng_[i]);
-        writeVal(out, viHarvestReq_[i]);
-        int32_t hk = viHarvestKind_[i];
-        writeVal(out, hk);
-        writeVal(out, viHutReqX_[i]); writeVal(out, viHutReqZ_[i]);
+        writeVal(out, viCarryWood_[i]); writeVal(out, viCarryApple_[i]);
+        writeVal(out, viCarryMeat_[i]);
+        writeVal(out, viMateCd_[i]);
+        writeVal(out, viRng_[i]);
     }
 
     n = anCount_;
@@ -523,6 +553,20 @@ std::vector<uint8_t> Simulation::exportState() {
         writeVal(out, ffPhase_[i]); writeVal(out, ffSpeed_[i]);
     }
 
+    n = spileCount_;
+    writeVal(out, n);
+    for (int i = 0; i < spileCount_; ++i) {
+        writeVal(out, spileX_[i]); writeVal(out, spileZ_[i]);
+        writeVal(out, spileWood_[i]); writeVal(out, spileFood_[i]);
+    }
+
+    n = barnCount_;
+    writeVal(out, n);
+    for (int i = 0; i < barnCount_; ++i) {
+        writeVal(out, barnX_[i]); writeVal(out, barnY_[i]); writeVal(out, barnZ_[i]);
+        writeVal(out, barnWood_[i]); writeVal(out, barnFood_[i]);
+    }
+
     n = water_.cellCount();
     writeVal(out, n);
     for (int i = 0; i < water_.cellCount(); ++i) {
@@ -540,7 +584,9 @@ void Simulation::importState(const uint8_t* data, size_t len) {
     const uint8_t* p = data;
     const uint8_t* end = data + len;
     int32_t version = 0;
-    if (!readVal(p, end, version) || version != 1) return;
+    if (!readVal(p, end, version)) return;
+    const bool legacyV1 = (version == 1);
+    if (version != 1 && version != 2) return;
 
     readVal(p, end, seed_);
     readVal(p, end, timeOfDay_);
@@ -565,6 +611,29 @@ void Simulation::importState(const uint8_t* data, size_t len) {
     readVal(p, end, aiTickCounter_);
     int32_t pendingPlaceholder = 0;
     readVal(p, end, pendingPlaceholder);
+    mateWeekTicks_ = 0;
+    mateCheckedWeek_ = false;
+    mateCheckCount_ = 0;
+    birthCount_ = 0;
+    barnSitePending_ = false;
+    barnReservedWood_ = 0;
+    barnSiteX_ = barnSiteZ_ = 0;
+    barnBuilderId_ = -1;
+    if (!legacyV1) {
+        readVal(p, end, mateWeekTicks_);
+        uint8_t mcw = 0;
+        readVal(p, end, mcw);
+        mateCheckedWeek_ = mcw != 0;
+        readVal(p, end, mateCheckCount_);
+        readVal(p, end, birthCount_);
+        uint8_t bsp = 0;
+        readVal(p, end, bsp);
+        barnSitePending_ = bsp != 0;
+        readVal(p, end, barnReservedWood_);
+        readVal(p, end, barnSiteX_);
+        readVal(p, end, barnSiteZ_);
+        readVal(p, end, barnBuilderId_);
+    }
 
     anCount_ = 0;
     viCount_ = 0;
@@ -575,7 +644,12 @@ void Simulation::importState(const uint8_t* data, size_t len) {
     cfCount_ = 0;
     clCount_ = 0;
     ffCount_ = 0;
+    spileCount_ = 0;
+    barnCount_ = 0;
     water_.reset();
+    shoreDirty_ = true;
+    lastShoreRebuildTick_ = 0;
+    shoreGrid_.clear();
     prevVisV_.count = nextVisV_.count = 0;
     prevVisA_.count = nextVisA_.count = 0;
 
@@ -597,24 +671,63 @@ void Simulation::importState(const uint8_t* data, size_t len) {
     if (n > kMaxVillagers) n = kMaxVillagers;
     for (int i = 0; i < n; ++i) {
         readVal(p, end, viId_[i]);
-        int32_t st = 0;
-        readVal(p, end, st);
-        viState_[i] = st;
-        uint8_t mv = 0;
-        readVal(p, end, mv);
-        viMoving_[i] = mv;
-        readVal(p, end, viX_[i]); readVal(p, end, viY_[i]); readVal(p, end, viZ_[i]);
-        readVal(p, end, viYaw_[i]); readVal(p, end, viHunger_[i]); readVal(p, end, viEnergy_[i]);
-        readVal(p, end, viHealth_[i]); readVal(p, end, viBobPhase_[i]);
-        readVal(p, end, viTargetX_[i]); readVal(p, end, viTargetZ_[i]);
-        readVal(p, end, viStateTimer_[i]); readVal(p, end, viGatherTimer_[i]);
-        readVal(p, end, viHomeX_[i]); readVal(p, end, viHomeZ_[i]);
-        readVal(p, end, viPreferredWood_[i]); readVal(p, end, viRng_[i]);
-        readVal(p, end, viHarvestReq_[i]);
-        int32_t hk = 0;
-        readVal(p, end, hk);
-        viHarvestKind_[i] = hk;
-        readVal(p, end, viHutReqX_[i]); readVal(p, end, viHutReqZ_[i]);
+        if (legacyV1) {
+            int32_t st = 0;
+            readVal(p, end, st);
+            // Legacy states: 0 WANDER,1 GATHER_FOOD,2 CHOP_WOOD,3 BUILD,4 REST,5 FLEE
+            viState_[i] = st == 5 ? H_FLEE : st == 1 ? H_EAT : st == 2 ? H_GATHER_WOOD : H_ROAM;
+            uint8_t mv = 0;
+            readVal(p, end, mv);
+            viMoving_[i] = mv;
+            readVal(p, end, viX_[i]); readVal(p, end, viY_[i]); readVal(p, end, viZ_[i]);
+            readVal(p, end, viYaw_[i]); readVal(p, end, viHunger_[i]); readVal(p, end, viEnergy_[i]);
+            viHunger_[i] = clampf((1.f - viHunger_[i]) * 100.f, 0.f, 100.f);
+            readVal(p, end, viHealth_[i]); readVal(p, end, viBobPhase_[i]);
+            readVal(p, end, viTargetX_[i]); readVal(p, end, viTargetZ_[i]);
+            readVal(p, end, viStateTimer_[i]); readVal(p, end, viGatherTimer_[i]);
+            readVal(p, end, viHomeX_[i]); readVal(p, end, viHomeZ_[i]);
+            float legacyPrefWood = 0.f;
+            readVal(p, end, legacyPrefWood);
+            readVal(p, end, viRng_[i]);
+            int32_t legacyHarvest = 0;
+            readVal(p, end, legacyHarvest);
+            int32_t legacyHarvestKind = 0;
+            readVal(p, end, legacyHarvestKind);
+            int32_t legacyHutX = 0, legacyHutZ = 0;
+            readVal(p, end, legacyHutX); readVal(p, end, legacyHutZ);
+            viSex_[i] = (viId_[i] & 1) ? SEX_FEMALE : SEX_MALE;
+            viThirst_[i] = 75.f;
+            viTargetId_[i] = -1;
+            viBuildTimer_[i] = 0.f;
+            viCarryWood_[i] = 0;
+            viCarryApple_[i] = 0;
+            viCarryMeat_[i] = 0;
+            viMateCd_[i] = 0;
+        } else {
+            uint8_t sx = 0;
+            readVal(p, end, sx);
+            viSex_[i] = sx;
+            int32_t st = 0;
+            readVal(p, end, st);
+            viState_[i] = st;
+            uint8_t mv = 0;
+            readVal(p, end, mv);
+            viMoving_[i] = mv;
+            readVal(p, end, viX_[i]); readVal(p, end, viY_[i]); readVal(p, end, viZ_[i]);
+            readVal(p, end, viYaw_[i]); readVal(p, end, viHunger_[i]);
+            readVal(p, end, viThirst_[i]);
+            readVal(p, end, viEnergy_[i]); readVal(p, end, viHealth_[i]);
+            readVal(p, end, viBobPhase_[i]);
+            readVal(p, end, viTargetX_[i]); readVal(p, end, viTargetZ_[i]);
+            readVal(p, end, viTargetId_[i]);
+            readVal(p, end, viStateTimer_[i]); readVal(p, end, viGatherTimer_[i]);
+            readVal(p, end, viBuildTimer_[i]);
+            readVal(p, end, viHomeX_[i]); readVal(p, end, viHomeZ_[i]);
+            readVal(p, end, viCarryWood_[i]); readVal(p, end, viCarryApple_[i]);
+            readVal(p, end, viCarryMeat_[i]);
+            readVal(p, end, viMateCd_[i]);
+            readVal(p, end, viRng_[i]);
+        }
         viCount_ = i + 1;
     }
 
@@ -705,6 +818,25 @@ void Simulation::importState(const uint8_t* data, size_t len) {
         ffCount_ = i + 1;
     }
 
+    if (!legacyV1) {
+        if (!readVal(p, end, n)) return;
+        if (n < 0) n = 0;
+        if (n > kMaxStockpiles) n = kMaxStockpiles;
+        for (int i = 0; i < n; ++i) {
+            readVal(p, end, spileX_[i]); readVal(p, end, spileZ_[i]);
+            readVal(p, end, spileWood_[i]); readVal(p, end, spileFood_[i]);
+            spileCount_ = i + 1;
+        }
+        if (!readVal(p, end, n)) return;
+        if (n < 0) n = 0;
+        if (n > kMaxBarns) n = kMaxBarns;
+        for (int i = 0; i < n; ++i) {
+            readVal(p, end, barnX_[i]); readVal(p, end, barnY_[i]); readVal(p, end, barnZ_[i]);
+            readVal(p, end, barnWood_[i]); readVal(p, end, barnFood_[i]);
+            barnCount_ = i + 1;
+        }
+    }
+
     if (!readVal(p, end, n)) return;
     if (n < 0) n = 0;
     int sx = world_.sizeX(), sy = world_.sizeY(), sz = world_.sizeZ();
@@ -717,8 +849,16 @@ void Simulation::importState(const uint8_t* data, size_t len) {
         if (act) water_.wakeCell(idx);
     }
     if (water_.cellCount() > 0 && waterGraceTimer_ > 0.f) water_.wakeAll();
+    (void)sy;
 
     world_.rebuildMapsFromChunks();
+    if (legacyV1) {
+        if (viCount_ > 0 && spileCount_ == 0) {
+            ensureStockpilesNear(viHomeX_[0], viHomeZ_[0]);
+        }
+    } else {
+        for (int i = 0; i < spileCount_; ++i) refreshStockpileVisual(i);
+    }
     updateDayTint(timeOfDay_);
     captureSnapshot();
     flushDirty();

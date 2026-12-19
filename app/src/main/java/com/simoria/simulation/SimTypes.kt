@@ -11,12 +11,15 @@ import com.simoria.math.Vec3
  */
 object SimTypes {
 
+    /** Ordinals mirror HumanState in sim_types.h. */
     enum class VillagerState {
-        WANDER,
-        GATHER_FOOD,
-        CHOP_WOOD,
-        BUILD_SHELTER,
-        REST,
+        DRINK,
+        EAT,
+        DEPOSIT_RESOURCES,
+        BUILD_BARN,
+        GATHER_WOOD,
+        MATE,
+        ROAM,
         FLEE
     }
 
@@ -91,8 +94,9 @@ object SimTypes {
         var y: Float = 0f,
         var z: Float = 0f,
         var yaw: Float = 0f,
-        var state: VillagerState = VillagerState.WANDER,
+        var state: VillagerState = VillagerState.ROAM,
         var hunger: Float = 0f,
+        var thirst: Float = 0f,
         var energy: Float = 0f,
         var health: Float = 1f,
         var moving: Boolean = false,

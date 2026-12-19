@@ -9,7 +9,7 @@ namespace sim {
 // arrays. Callers reuse one grid per entity category; clear() is O(cells).
 class SpatialGrid {
 public:
-    static constexpr int kCapacity = 1024;
+    static constexpr int kCapacity = 4096;
     static constexpr int kMaxHeads = 64 * 64;
 
     explicit SpatialGrid(float cellSize = 96.f) : cellSize_(cellSize) {

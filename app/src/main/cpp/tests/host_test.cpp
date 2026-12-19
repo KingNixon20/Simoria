@@ -176,12 +176,87 @@ int main() {
         check(hmax > hmin + 4, "generated terrain has varied elevation");
         check(varied > 0, "generated terrain has hills");
         check(grass > 0, "generated terrain has grass biomes");
+        check(hmax >= 12, "generated terrain has taller hills/mountains");
 
         // Round-trip chunk download works (used by Kotlin mirror resync).
         int total = gen.terrainChunkCount();
         check(total > 0, "generated terrain allocated chunks");
         int first = gen.downloadTerrainChunks(reinterpret_cast<uint8_t*>(dirty.data()), 0, 1);
         check(first == 1, "chunk download returns a record");
+    }
+
+
+    // 7) Grass element deposits and spreads to bordering dirt.
+    {
+        Simulation grassSim(88ULL, 512, 96, 512, false);
+        for (int z = 170; z <= 230; ++z) {
+            for (int x = 170; x <= 230; ++x) {
+                grassSim.setBlockImmediate(x, 1, z, kDirt);
+            }
+        }
+        grassSim.enqueueSpawnElement(GRASS_ELEM, 200.f, 200.f, 2.f, 0.f, 4);
+        grassSim.drainCommands();
+        for (int i = 0; i < 240; ++i) grassSim.advance(0.05f);
+        std::vector<int16_t> hs(512 * 512), ts(512 * 512);
+        grassSim.downloadColumnMaps(hs.data(), ts.data(), 0, 512 * 512);
+        // Count grass blocks in a 64x64 patch around the landing spot.
+        int grassBlocks = 0;
+        for (int z = 168; z <= 232; ++z) {
+            for (int x = 168; x <= 232; ++x) {
+                int surface = hs[z * 512 + x];
+                // chunk data not directly exposed; reuse exporter? check via revision
+                (void)surface;
+            }
+        }
+        // Download chunks and count grass ids to confirm deposit + spread.
+        int totalChunks = grassSim.terrainChunkCount();
+        std::vector<uint8_t> rec(8 + kChunkVolume);
+        for (int ord = 0; ord < totalChunks; ++ord) {
+            if (grassSim.downloadTerrainChunks(rec.data(), ord, 1) != 1) break;
+            for (int i = 8; i < 8 + kChunkVolume; ++i) {
+                if (rec[i] == kGrass) ++grassBlocks;
+            }
+        }
+        std::printf("grass blocks after spread: %d\n", grassBlocks);
+        check(grassBlocks > 450, "grass deposits and spreads across dirt");
+    }
+
+    // 8) Autonomous human survival AI + persistent resource economy.
+    {
+        Simulation econ(9001ULL, 512, 96, 512, false);
+        econ.enqueuePlaceObject(HUMAN, 200.f, 200.f, 2.f, -1);
+        econ.enqueuePlaceObject(HUMAN, 220.f, 220.f, 2.f, -1);
+        for (int i = 0; i < 6; ++i) {
+            econ.enqueuePlaceObject(SAPLING, 160.f + (i % 3) * 18.f,
+                                    170.f + (i / 3) * 18.f, 2.f, -1);
+        }
+        econ.enqueueSpawnElement(WATER_ELEM, 260.f, 190.f, 10.f, 1.f, 5);
+        // Interact far from the humans so it creates berry clusters (not nudge).
+        for (int i = 0; i < 6; ++i) econ.enqueueInteract(360.f + i * 6.f, 360.f);
+        econ.drainCommands();
+        FrameView ef;
+        for (int i = 0; i < 8000; ++i) econ.advance(0.05f);
+        ef.reload(econ);
+        int humans = ef.get<int32_t>(68);
+        int storedWood = ef.get<int32_t>(160);
+        int barns = ef.get<int32_t>(168);
+        int mateChecks = ef.get<int32_t>(176);
+        int stockpiles = ef.get<int32_t>(180);
+        std::printf("economy: humans=%d storedWood=%d barns=%d stockpiles=%d mateChecks=%d\n",
+                    humans, storedWood, barns, stockpiles, mateChecks);
+        check(humans >= 2, "humans survive needs loop");
+        check(storedWood > 0, "wood persisted in storage");
+        check(barns >= 1, "barn constructed from saved wood");
+        check(stockpiles >= 3, "ground stockpiles created near camp");
+        check(mateChecks >= 1, "weekly mating check ran");
+        std::vector<uint8_t> eblob = econ.exportState();
+        Simulation econ2(7ULL, 512, 96, 512, false);
+        econ2.importState(eblob.data(), eblob.size());
+        FrameView ef2;
+        ef2.reload(econ2);
+        check(ef2.get<int32_t>(68) == humans, "humans round trip");
+        check(ef2.get<int32_t>(160) == storedWood, "stored wood round trip");
+        check(ef2.get<int32_t>(168) == barns, "barns round trip");
     }
 
     if (failures == 0) {

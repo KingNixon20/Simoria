@@ -61,6 +61,11 @@ constexpr uint8_t kLeavesOak = 35;
 constexpr uint8_t kLeavesOakLight = 36;
 constexpr uint8_t kLeavesOliveLight = 37;
 constexpr uint8_t kLeavesAmberLight = 38;
+constexpr uint8_t kStockpile = 39;
+constexpr uint8_t kBarnWall = 40;
+constexpr uint8_t kBarnRoof = 41;
+constexpr uint8_t kStockWood = 42;
+constexpr uint8_t kStockFood = 43;
 
 inline bool isLiquid(uint8_t id) { return id == kWater; }
 inline bool isAir(uint8_t id) { return id == kAir; }
@@ -124,12 +129,20 @@ enum AnimalKind : int {
 };
 
 enum AnimalState : int { GRAZE = 0, WANDER_A = 1, FLEE = 2, HUNT = 3, REST = 4 };
-enum VillagerState : int {
-    V_WANDER = 0, V_GATHER_FOOD = 1, V_CHOP_WOOD = 2,
-    V_BUILD_SHELTER = 3, V_REST = 4, V_FLEE = 5
+enum HumanSex : int { SEX_MALE = 0, SEX_FEMALE = 1 };
+// Priority-ordered survival states (ordinals mirrored by Kotlin VillagerState).
+enum HumanState : int {
+    H_DRINK = 0,
+    H_EAT = 1,
+    H_DEPOSIT = 2,
+    H_BUILD_BARN = 3,
+    H_GATHER_WOOD = 4,
+    H_MATE = 5,
+    H_ROAM = 6,
+    H_FLEE = 7
 };
 enum ResourceKind : int { BERRY = 0, CROP = 1, TREE = 2, WOOD = 3, ROCK = 4 };
-enum CreateElement : int { SAND = 0, DIRT = 1, WATER_ELEM = 2, SAPLING = 3, ANIMAL_ELEM = 4, HUMAN = 5 };
+enum CreateElement : int { SAND = 0, DIRT = 1, WATER_ELEM = 2, SAPLING = 3, ANIMAL_ELEM = 4, HUMAN = 5, GRASS_ELEM = 6 };
 enum TerrainTool : int { TOOL_SMOOTH = 0, TOOL_RAISE = 1, TOOL_LOWER = 2, TOOL_REMOVE = 3 };
 
 struct AnimalKindInfo {

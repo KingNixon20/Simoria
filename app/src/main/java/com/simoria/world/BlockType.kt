@@ -67,7 +67,14 @@ enum class BlockType(
     LEAVES_OAK(35, 0xFF3F8A3C.toInt(), isFoliage = true),
     LEAVES_OAK_LIGHT(36, 0xFF66AC4C.toInt(), isFoliage = true),
     LEAVES_OLIVE_LIGHT(37, 0xFF86BB63.toInt(), isFoliage = true),
-    LEAVES_AMBER_LIGHT(38, 0xFFE8B04A.toInt(), isFoliage = true);
+    LEAVES_AMBER_LIGHT(38, 0xFFE8B04A.toInt(), isFoliage = true),
+
+    // Persistent settlement economy: stockpile pads, barn, stored-item pips
+    STOCKPILE(39, 0xFF9C8A6B.toInt(), isTerrain = true),
+    BARN_WALL(40, 0xFF8E5B36.toInt()),
+    BARN_ROOF(41, 0xFF6B3F28.toInt()),
+    STOCK_WOOD(42, 0xFFA8764A.toInt()),
+    STOCK_FOOD(43, 0xFFD8B84E.toInt());
 
     companion object {
         private val byId: Array<BlockType?> = arrayOfNulls<BlockType>(48).also { arr ->

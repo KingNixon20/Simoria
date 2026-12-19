@@ -18,9 +18,9 @@ enum class WaterQuality(
     /** Water chunks rebuilt per allowed batch. */
     val meshRebuildBudget: Int
 ) {
-    LOW("LOW", 15f, 350, 4000, 6, 1),
-    MEDIUM("MED", 20f, 800, 9000, 3, 2),
-    HIGH("HIGH", 30f, 1600, 16000, 1, 2);
+    LOW("LOW", 15f, 350, 4000, 2, 2),
+    MEDIUM("MED", 20f, 800, 9000, 1, 4),
+    HIGH("HIGH", 30f, 1600, 16000, 1, 8);
 
     fun next(): WaterQuality = entries[(ordinal + 1) % entries.size]
 }

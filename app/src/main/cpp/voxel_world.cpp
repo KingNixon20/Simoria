@@ -274,7 +274,7 @@ void VoxelWorld::clearAllDirty() {
     dirtyCount_ = 0;
 }
 
-void VoxelWorld::buildTerrain(const int16_t* heights, const uint8_t* topIds) {
+void VoxelWorld::buildTerrain(const int16_t* heights, const uint8_t* topIds, int waterLevel) {
     clearAllChunks();
     int maxCy = chunksY_ - 1;
     for (int cz = 0; cz < chunksZ_; ++cz) {
@@ -288,7 +288,8 @@ void VoxelWorld::buildTerrain(const int16_t* heights, const uint8_t* topIds) {
                 size_t row = static_cast<size_t>(z) * sx_;
                 for (int x = xStart; x < xEnd; ++x) {
                     int h = heights[row + x];
-                    if (h > maxH) maxH = h;
+                    int colTop = h < waterLevel ? waterLevel : h;
+                    if (colTop > maxH) maxH = colTop;
                 }
             }
             if (maxH < 1) continue;
@@ -311,11 +312,15 @@ void VoxelWorld::buildTerrain(const int16_t* heights, const uint8_t* topIds) {
                         if (x >= sx_) break;
                         int h = heights[colRow + x];
                         uint8_t top = topIds[colRow + x];
-                        if (h < yBase) continue;
-                        int hi = std::min(h, yEnd);
+                        int colTop = h < waterLevel ? waterLevel : h;
+                        if (colTop < yBase) continue;
+                        int hi = std::min(colTop, yEnd);
                         for (int y = yBase; y <= hi; ++y) {
                             uint8_t id;
-                            if (y == 0) id = kStoneDark;
+                            if (y > h) {
+                                id = kWater;
+                                if (y < sy_) ++waterBlocks_;
+                            } else if (y == 0) id = kStoneDark;
                             else if (y == h) id = top;
                             else if (y == 1) id = kStone;
                             else if (y > h - 4) {
@@ -336,10 +341,10 @@ void VoxelWorld::buildTerrain(const int16_t* heights, const uint8_t* topIds) {
     }
     size_t cols = static_cast<size_t>(sx_) * sz_;
     for (size_t i = 0; i < cols; ++i) {
-        heightMap_[i] = heights[i];
-        topAnyMap_[i] = heights[i];
+        int h = heights[i];
+        heightMap_[i] = static_cast<int16_t>(h);
+        topAnyMap_[i] = static_cast<int16_t>(h < waterLevel ? waterLevel : h);
     }
-    waterBlocks_ = 0;
     ++terrainVersion_;
 }
 

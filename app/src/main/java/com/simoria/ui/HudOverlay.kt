@@ -69,6 +69,7 @@ private val SandTint = Color(0xFFF2D48A)
 private val SandPalette = mapOf('A' to Color(0xFFF2D48A), 'B' to Color(0xFFC99A4E))
 private val DirtPalette = mapOf('A' to Color(0xFFB97A45), 'B' to Color(0xFF7A4A29))
 private val WaterPalette = mapOf('A' to Color(0xFF6BC4F5), 'B' to Color(0xFF2F7FBF))
+private val GrassPalette = mapOf('A' to Color(0xFF66B24A), 'B' to Color(0xFF3F8A3C))
 private val SaplingPalette = mapOf(
     'A' to Color(0xFF7ED957), 'B' to Color(0xFF3F8F3A), 'T' to Color(0xFF8C5A32)
 )
@@ -116,6 +117,16 @@ private val SPR_WATER = listOf(
     ".ABAAAA.",
     "..AAAA..",
     "...BB..."
+)
+private val SPR_GRASS = listOf(
+    "...AA...",
+    "..AAAA..",
+    ".ABBBAA.",
+    ".AABAAA.",
+    "..AAAA..",
+    ".BABABA.",
+    ".BBBBBB.",
+    "........"
 )
 private val SPR_SAPLING = listOf(
     "...AA...",
@@ -488,7 +499,9 @@ private fun TopStatsBar(
         derivedStateOf {
             val fps = hudState.fps
             val fpsLabel = if (fps > 0f) "  ${fps.toInt()}FPS" else ""
-            "V${hudState.villagerCount}  A${hudState.animalCount}  T${hudState.treesAlive}$fpsLabel"
+            "V${hudState.villagerCount} A${hudState.animalCount} T${hudState.treesAlive} " +
+                "W${hudState.storedWood} F${hudState.storedFood} " +
+                "B${hudState.barnCount} N${hudState.births}$fpsLabel"
         }
     }
 
@@ -1385,6 +1398,7 @@ private fun elementTint(element: CreateElement): Color = when (element) {
     CreateElement.SAPLING -> Color(0xFF7ED957)
     CreateElement.ANIMAL -> Color(0xFFEDE3C8)
     CreateElement.HUMAN -> Color(0xFFE8A052)
+    CreateElement.GRASS -> Color(0xFF66B24A)
 }
 
 private fun drawElementSprite(element: CreateElement, scope: DrawScope) = with(scope) {
@@ -1395,6 +1409,7 @@ private fun drawElementSprite(element: CreateElement, scope: DrawScope) = with(s
         CreateElement.SAPLING -> drawSprite(SPR_SAPLING, SaplingPalette)
         CreateElement.ANIMAL -> drawSprite(SPR_ANIMAL, AnimalPalette)
         CreateElement.HUMAN -> drawSprite(SPR_HUMAN, HumanPalette)
+        CreateElement.GRASS -> drawSprite(SPR_GRASS, GrassPalette)
     }
 }
 
