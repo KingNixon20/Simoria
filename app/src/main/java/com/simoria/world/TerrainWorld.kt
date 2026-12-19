@@ -240,6 +240,17 @@ class TerrainWorld(
         if (terrainChanged) terrainVersion++
     }
 
+    /** Total chunk slots (allocated or not) for chunk-index lookups. */
+    val chunkSlotCount: Int get() = chunks.size
+
+    /** Drop chunks that no longer exist after a full native terrain resync. */
+    fun retainSyncChunks(present: BooleanArray) {
+        val n = minOf(present.size, chunks.size)
+        for (i in 0 until n) {
+            if (chunks[i] != null && !present[i]) chunks[i] = null
+        }
+    }
+
     /** Directly install a chunk snapshot during a full native terrain resync. */
     fun acceptSyncChunk(chunkIndex: Int, bytes: ByteArray) {
         if (chunkIndex < 0 || chunkIndex >= chunks.size) return

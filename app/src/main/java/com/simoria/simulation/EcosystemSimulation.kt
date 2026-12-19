@@ -44,6 +44,10 @@ class EcosystemSimulation(
         const val OBJECT_RANGE_SCALE =
             VoxelTerrainGenerator.RESOLUTION.toFloat() * VoxelTerrainGenerator.OBJECT_SCALE
         private const val MAX_DIRTY_BATCHES_PER_FRAME = 2
+        private const val RESYNC_CHUNK_BATCH = 512
+        private const val RESYNC_CHUNKS_PER_FRAME = 512
+        private const val RESYNC_COL_BATCH = 65536
+        private const val RESYNC_COL_BATCHES_PER_FRAME = 8
     }
 
     data class TerrainMutated(
@@ -77,6 +81,7 @@ class EcosystemSimulation(
 
     private val terrainListeners = ArrayList<(TerrainMutated) -> Unit>()
     private val waterListeners = ArrayList<(Int, Int) -> Unit>()
+    private val resyncListeners = ArrayList<() -> Unit>()
 
     // --- Config mirrored to native atomics ---------------------------------
     @Volatile private var pausedState = false
@@ -190,6 +195,18 @@ class EcosystemSimulation(
     private val cloudCache = Array(16) { Cloud(0f, 0f, 0f, 0f, 0f, 0f) }
     private var lastTerrainRevision = 0
 
+    // Incremental, in-place terrain mirror resync (no second world allocation).
+    private var resyncActive = false
+    private var resyncTotalChunks = 0
+    private var resyncChunkOrdinal = 0
+    private var resyncColStart = 0
+    private var resyncPresent: BooleanArray? = null
+    private var resyncChunkBuf: ByteBuffer? = null
+    private var resyncHBuf: ByteBuffer? = null
+    private var resyncTBuf: ByteBuffer? = null
+    private var resyncHArr: ShortArray? = null
+    private var resyncTArr: ShortArray? = null
+
     init {
         wireWorld(world)
         NativeSim.nativeSetWaterQuality(handle, waterQualityValue.ordinal)
@@ -209,6 +226,7 @@ class EcosystemSimulation(
     // ------------------------------------------------------------------
 
     fun regenerate(newSeed: Long = System.nanoTime()) {
+        cancelTerrainResync()
         seed = newSeed
         gen = VoxelTerrainGenerator(newSeed)
             .generate(DEFAULT_ISLAND, DEFAULT_HEIGHT, DEFAULT_ISLAND)
@@ -239,9 +257,14 @@ class EcosystemSimulation(
         waterListeners += l
     }
 
+    fun addTerrainResyncListener(l: () -> Unit) {
+        resyncListeners += l
+    }
+
     fun clearTerrainListeners() {
         terrainListeners.clear()
         waterListeners.clear()
+        resyncListeners.clear()
     }
 
     // ------------------------------------------------------------------
@@ -380,8 +403,9 @@ class EcosystemSimulation(
             lastTerrainRevision = terrainRev
         } else if (terrainRev != lastTerrainRevision) {
             lastTerrainRevision = terrainRev
-            resyncTerrainFromNative()
+            beginTerrainResync()
         }
+        stepTerrainResync()
 
         val tickCount = frameBuffer.getInt(NativeSim.H_PROF_TICKS)
         val tickAvg = frameBuffer.getFloat(NativeSim.H_PROF_TICK_AVG_MS)
@@ -404,57 +428,111 @@ class EcosystemSimulation(
     private fun telemetryInt(slot: Int): Int =
         frameBuffer.getInt(NativeSim.TELEMETRY_OFFSET + slot * 4)
 
-    private fun resyncTerrainFromNative() {
+    private fun cancelTerrainResync() {
+        resyncActive = false
+        resyncPresent = null
+        resyncTotalChunks = 0
+        resyncChunkOrdinal = 0
+        resyncColStart = 0
+    }
+
+    private fun beginTerrainResync() {
         if (destroyed) return
-        val sx = world.sizeX
-        val sy = world.sizeY
-        val sz = world.sizeZ
-        val total = NativeSim.nativeTerrainChunkCount(handle)
-        val newWorld = TerrainWorld(sx, sy, sz)
-        val batch = 256
+        val w = world
+        resyncPresent = BooleanArray(w.chunkSlotCount)
+        resyncTotalChunks = NativeSim.nativeTerrainChunkCount(handle)
+        resyncChunkOrdinal = 0
+        resyncColStart = 0
+        if (resyncChunkBuf == null) {
+            resyncChunkBuf = ByteBuffer
+                .allocateDirect(RESYNC_CHUNK_BATCH * (8 + 8192))
+                .order(ByteOrder.nativeOrder())
+            resyncHBuf = ByteBuffer
+                .allocateDirect(RESYNC_COL_BATCH * 2)
+                .order(ByteOrder.nativeOrder())
+            resyncTBuf = ByteBuffer
+                .allocateDirect(RESYNC_COL_BATCH * 2)
+                .order(ByteOrder.nativeOrder())
+            resyncHArr = ShortArray(RESYNC_COL_BATCH)
+            resyncTArr = ShortArray(RESYNC_COL_BATCH)
+        }
+        resyncActive = true
+    }
+
+    /**
+     * Pull the regenerated terrain mirror across frames in bounded slices,
+     * reusing existing chunk buffers in place. Keeps the render thread
+     * responsive and avoids allocating a second full-size world (which could
+     * otherwise OOM on large generated landscapes).
+     */
+    private fun stepTerrainResync() {
+        if (!resyncActive || destroyed) return
+        val w = world
+        val present = resyncPresent ?: run {
+            resyncActive = false
+            return
+        }
+        val chunkBuf = resyncChunkBuf ?: return
         val recordBytes = 8 + 8192
-        val chunkBuf = ByteBuffer
-            .allocateDirect(batch * recordBytes)
-            .order(ByteOrder.nativeOrder())
-        var ordinal = 0
-        while (ordinal < total) {
-            val n = NativeSim.nativeDownloadTerrainChunks(handle, chunkBuf, ordinal, batch)
-            if (n <= 0) break
+
+        var chunksThisFrame = 0
+        while (resyncChunkOrdinal < resyncTotalChunks &&
+            chunksThisFrame < RESYNC_CHUNKS_PER_FRAME
+        ) {
+            val want = minOf(
+                RESYNC_CHUNK_BATCH,
+                RESYNC_CHUNKS_PER_FRAME - chunksThisFrame,
+                resyncTotalChunks - resyncChunkOrdinal
+            )
+            val n = NativeSim.nativeDownloadTerrainChunks(
+                handle, chunkBuf, resyncChunkOrdinal, want
+            )
+            if (n <= 0) {
+                resyncTotalChunks = resyncChunkOrdinal
+                break
+            }
             for (i in 0 until n) {
                 val base = i * recordBytes
                 val idx = chunkBuf.getInt(base)
+                if (idx in present.indices) present[idx] = true
                 chunkBuf.position(base + 8)
                 chunkBuf.get(chunkScratch, 0, 8192)
-                newWorld.acceptSyncChunk(idx, chunkScratch)
+                w.acceptSyncChunk(idx, chunkScratch)
             }
-            ordinal += n
+            resyncChunkOrdinal += n
+            chunksThisFrame += n
         }
-        val cols = sx * sz
-        val colBatch = 65536
-        val hBuf = ByteBuffer.allocateDirect(colBatch * 2).order(ByteOrder.nativeOrder())
-        val tBuf = ByteBuffer.allocateDirect(colBatch * 2).order(ByteOrder.nativeOrder())
-        val hArr = ShortArray(colBatch)
-        val tArr = ShortArray(colBatch)
-        var start = 0
-        while (start < cols) {
-            val n = minOf(colBatch, cols - start)
-            NativeSim.nativeDownloadColumnMaps(handle, hBuf, tBuf, start, n)
+
+        val cols = w.sizeX * w.sizeZ
+        val hBuf = resyncHBuf ?: return
+        val tBuf = resyncTBuf ?: return
+        val hArr = resyncHArr ?: return
+        val tArr = resyncTArr ?: return
+        var colBatches = 0
+        while (resyncColStart < cols && colBatches < RESYNC_COL_BATCHES_PER_FRAME) {
+            val n = minOf(RESYNC_COL_BATCH, cols - resyncColStart)
+            NativeSim.nativeDownloadColumnMaps(handle, hBuf, tBuf, resyncColStart, n)
             hBuf.position(0)
             tBuf.position(0)
             hBuf.asShortBuffer().get(hArr, 0, n)
             tBuf.asShortBuffer().get(tArr, 0, n)
-            newWorld.applySyncColumnMaps(start, hArr, tArr, n)
-            start += n
+            w.applySyncColumnMaps(resyncColStart, hArr, tArr, n)
+            resyncColStart += n
+            colBatches++
         }
-        newWorld.adoptWaterBlockCount(NativeSim.nativeWaterBlockCount(handle))
-        newWorld.markTerrainVersionForSync()
-        val oldWorld = gen.world
-        oldWorld.onLocalEdit = null
-        gen = VoxelTerrainGenerator.GenerationResult(
-            newWorld, 0, newWorld.walkSurfaceY(sx / 2, sz / 2)
-        )
-        wireWorld(newWorld)
-        campfireList = emptyList()
+
+        if (resyncChunkOrdinal >= resyncTotalChunks && resyncColStart >= cols) {
+            w.retainSyncChunks(present)
+            w.adoptWaterBlockCount(NativeSim.nativeWaterBlockCount(handle))
+            w.markTerrainVersionForSync()
+            gen = VoxelTerrainGenerator.GenerationResult(
+                w, 0, w.walkSurfaceY(w.sizeX / 2, w.sizeZ / 2)
+            )
+            campfireList = emptyList()
+            resyncActive = false
+            resyncPresent = null
+            for (i in resyncListeners.indices) resyncListeners[i]()
+        }
     }
 
     fun resetProfileCounters() {
@@ -779,6 +857,7 @@ class EcosystemSimulation(
         val blob = ByteArray(blobLen)
         inp.readFully(blob)
 
+        cancelTerrainResync()
         seed = newSeed
         gen = VoxelTerrainGenerator.GenerationResult(
             w, waterLevel, w.walkSurfaceY(sx / 2, sz / 2)

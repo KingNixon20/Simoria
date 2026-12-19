@@ -362,6 +362,10 @@ class SceneRenderer(
             if (m.waterOnly) markWaterChunkDirty(m.x, m.z) else markChunkDirty(m.x, m.z)
         }
         sim.addWaterListener { x, z -> markWaterChunkDirty(x, z) }
+        sim.addTerrainResyncListener {
+            pendingFullRebuild = true
+            shadowDirty = true
+        }
     }
 
     /** A/B quality tier: drives water sim tick, mesh rebuild cadence + shader detail. */

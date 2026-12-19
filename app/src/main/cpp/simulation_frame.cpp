@@ -444,6 +444,9 @@ void Simulation::reportMeshStats(int dirtyMeshed, float uploadMs) {
 }
 
 void Simulation::drainCommands() {
+    if (generateRequested_.exchange(false, std::memory_order_acq_rel)) {
+        generateTerrainInternal();
+    }
     std::lock_guard<std::mutex> lk(stateMutex_);
     processCommands();
     captureSnapshot();

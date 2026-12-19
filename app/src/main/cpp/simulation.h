@@ -192,8 +192,10 @@ public:
 
 private:
     void resetLocked(uint64_t seed, int sx, int sy, int sz, int waterLevel);
-    void ensureGenBuffers(int sx, int sz);
     void generateTerrainInternal();
+    void generateTerrainApply(
+        const int16_t* heights, const uint8_t* tops,
+        int sx, int sy, int sz, int waterLevel);
     void startWorker();
     void workerLoop();
     void processCommands();
@@ -378,10 +380,8 @@ private:
     int grassTail_ = 0;
     int grassCount_ = 0;
 
-    std::unique_ptr<int16_t[]> genHeights_;
-    std::unique_ptr<uint8_t[]> genTop_;
-    int genCols_ = 0;
     uint32_t terrainGenCounter_ = 0;
+    std::atomic<bool> generateRequested_{false};
 
     std::atomic<int> hudDirtyMeshed_{0};
     std::atomic<float> hudUploadMs_{0.f};
