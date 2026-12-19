@@ -31,6 +31,11 @@ import java.util.Locale
 import javax.microedition.khronos.egl.EGLConfig
 import javax.microedition.khronos.opengles.GL10
 import kotlin.math.abs
+import kotlin.math.cos
+import kotlin.math.max
+import kotlin.math.pow
+import kotlin.math.sign
+import kotlin.math.sin
 import kotlin.math.sqrt
 
 /**
@@ -120,6 +125,20 @@ class SceneRenderer(
         /** Light-estimation samples are throttled — room lighting changes slowly. */
         private const val LIGHT_SAMPLE_EVERY_N_FRAMES = 6
 
+        /**
+         * Atmosphere dome: superellipsoid apex height and footprint pad as a
+         * fraction of the map span. Pad 2.0 keeps the shell well above the
+         * cloud band even at the island corners (the dome tapers toward its
+         * rim: corner height ≈ 0.78 × apex), and 0.26 × span clears both the
+         * cloud tops (≤ 0.157 × span) and the tallest small-world peaks.
+         */
+        private const val ATMOS_HEIGHT_FRAC = 0.26f
+        private const val ATMOS_PAD = 2.0f
+        private const val ATMOS_SUPER_N = 3.2f
+
+        /** Parallel sun shafts drawn over the island (1 draw call). */
+        private const val BEAM_COUNT = 6
+
         /** How much of the direct sun is occluded inside cast shadows. */
         private const val SHADOW_STRENGTH = 0.80f
 
@@ -136,12 +155,34 @@ class SceneRenderer(
     private var cameraProgram: ShaderProgram? = null
     private var skyProgram: ShaderProgram? = null
     private var shadowProgram: ShaderProgram? = null
+    private var atmoProgram: ShaderProgram? = null
+    private var beamProgram: ShaderProgram? = null
+    private var roomBlurProgram: ShaderProgram? = null
+    private var roomCompositeProgram: ShaderProgram? = null
+
+    // Room background blur (NON-AR): two reused color-only FBOs ping-ponged
+    // for a separable Gaussian at half (LOW) / quarter (HIGH) resolution.
+    // Created lazily on size change, never per frame.
+    @Volatile
+    private var roomBlurLevel = RoomBlur.OFF
+    private var roomFboA = 0
+    private var roomFboB = 0
+    private var roomTexA = 0
+    private var roomTexB = 0
+    private var roomRTW = 0
+    private var roomRTH = 0
 
     // Water quality / debug tier (UI thread → GL thread)
     @Volatile
     private var waterQuality = WaterQuality.MEDIUM
     @Volatile
     private var shadowsEnabled = true
+    /** Draw chunk/mega partition outlines coloured by fine vs LOD level. */
+    @Volatile
+    private var debugChunkBounds = false
+    private var debugBoundsMesh: GLMesh? = null
+    private var debugBoundsWorld: TerrainWorld? = null
+    private var debugBoundsDirty = true
     // Runtime performance preset (UI thread → GL thread)
     @Volatile
     private var perfPreset = PerfPreset.BALANCED
@@ -209,6 +250,22 @@ class SceneRenderer(
     private var entityMesh: GLMesh? = null
     private var cloudMesh: GLMesh? = null
     private var reticleMesh: GLMesh? = null
+    // Oval atmosphere dome (rebuilt when the world instance changes) and
+    // per-frame sunbeam quads (camera-facing, rebuilt every frame).
+    private var atmoMesh: GLMesh? = null
+    private var atmoWorld: TerrainWorld? = null
+    private var beamMesh: GLMesh? = null
+    private val beamVerts = FloatArray(BEAM_COUNT * 4 * 10)
+    private val beamIndices = IntArray(BEAM_COUNT * 6)
+    // Camera eye in world/anchor space (same space as shader vWorldPos).
+    private var camWorldX = 0f
+    private var camWorldY = 0f
+    private var camWorldZ = 0f
+    // Per-frame distance-fog constants (scene + water + dome share these).
+    private var fogR = 0.6f
+    private var fogG = 0.7f
+    private var fogB = 0.85f
+    private var fogDensity = 0f
     private var tableBodyMesh: GLMesh? = null
     private var tableLegsMesh: GLMesh? = null
     private var tableHalfX = 0.9f
@@ -439,6 +496,27 @@ class SceneRenderer(
 
     fun getShadowsEnabled(): Boolean = shadowsEnabled
 
+    /** Toggle the chunk / LOD partition debug outlines (settings). */
+    fun setDebugChunkBounds(enabled: Boolean) {
+        if (debugChunkBounds != enabled) {
+            debugChunkBounds = enabled
+            debugBoundsDirty = true
+            if (!enabled) {
+                debugBoundsMesh?.delete()
+                debugBoundsMesh = null
+            }
+        }
+    }
+
+    fun getDebugChunkBounds(): Boolean = debugChunkBounds
+
+    /** Room background defocus quality (settings; UI thread → GL thread). */
+    fun setRoomBlur(level: RoomBlur) {
+        roomBlurLevel = level
+    }
+
+    fun getRoomBlur(): RoomBlur = roomBlurLevel
+
     /** True while coarse LOD meshes are streaming in after a terrain load. */
     fun isInitialTerrainStreaming(): Boolean = initialTerrainStreaming
 
@@ -548,8 +626,12 @@ class SceneRenderer(
 
         sceneProgram = ShaderProgram(Shaders.SCENE_VERTEX, Shaders.SCENE_FRAGMENT)
         waterProgram = ShaderProgram(Shaders.WATER_VERTEX, Shaders.WATER_FRAGMENT)
+        atmoProgram = ShaderProgram(Shaders.ATMO_VERTEX, Shaders.ATMO_FRAGMENT)
+        beamProgram = ShaderProgram(Shaders.BEAM_VERTEX, Shaders.BEAM_FRAGMENT)
         skyProgram = ShaderProgram(Shaders.SKY_VERTEX, Shaders.SKY_FRAGMENT)
         shadowProgram = ShaderProgram(Shaders.SHADOW_VERTEX, Shaders.SHADOW_FRAGMENT)
+        roomBlurProgram = ShaderProgram(Shaders.ROOM_QUAD_VERTEX, Shaders.ROOM_BLUR_FRAGMENT)
+        roomCompositeProgram = ShaderProgram(Shaders.ROOM_QUAD_VERTEX, Shaders.ROOM_COMPOSITE_FRAGMENT)
         shadowCacheValid = false
         shadowDirty = true
         shadowHasLastModel = false
@@ -788,7 +870,7 @@ class SceneRenderer(
         processCreateInput(dt)
         processTerrainInput(dt)
         consumeTapFree()
-        drawSky(day, amb)
+        drawRoomBackground(day, amb)
 
         t0 = SystemClock.elapsedRealtimeNanos()
         updateTerrainMeshes(preset)
@@ -1027,6 +1109,9 @@ class SceneRenderer(
         val ex = -(viewM[0] * viewM[12] + viewM[1] * viewM[13] + viewM[2] * viewM[14])
         val ey = -(viewM[4] * viewM[12] + viewM[5] * viewM[13] + viewM[6] * viewM[14])
         val ez = -(viewM[8] * viewM[12] + viewM[9] * viewM[13] + viewM[10] * viewM[14])
+        camWorldX = ex
+        camWorldY = ey
+        camWorldZ = ez
         val cw = camWorldScratch
         cw[0] = ex; cw[1] = ey; cw[2] = ez; cw[3] = 1f
         Matrix.multiplyMV(cw, 0, invModelScratch, 0, cw, 0)
@@ -1246,6 +1331,168 @@ class SceneRenderer(
         GLES30.glEnable(GLES30.GL_DEPTH_TEST)
     }
 
+    /**
+     * NON-AR room background with optional defocus. RoomBlur.OFF draws the
+     * raymarched room straight into the frame (1 draw, zero extra targets).
+     * LOW/HIGH render it into a reused half/quarter-res color FBO, run a
+     * separable 2-pass Gaussian (ping-pong A→B→A), and composite the soft
+     * result behind the crisp table + voxel map. All GL objects are created
+     * on size change only — no per-frame allocations.
+     */
+    private fun drawRoomBackground(
+        day: com.simoria.simulation.SimTypes.DayTint,
+        amb: Float
+    ) {
+        val level = roomBlurLevel
+        if (level == RoomBlur.OFF || skyQuadVao == 0) {
+            drawSky(day, amb)
+            return
+        }
+        val div = if (level == RoomBlur.LOW) 2 else 4
+        val rw = (renderTargetW / div).coerceAtLeast(1)
+        val rh = (renderTargetH / div).coerceAtLeast(1)
+        if (!ensureRoomBlurTarget(rw, rh)) {
+            drawSky(day, amb)
+            return
+        }
+
+        // 1) Raymarch the room into the low-res color target.
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, roomFboA)
+        GLES30.glViewport(0, 0, rw, rh)
+        drawSky(day, amb)
+
+        // 2+3) Separable Gaussian: A → B (horizontal), B → A (vertical).
+        // HIGH widens the step so the quarter-res kernel matches Low's reach.
+        val stepScale = if (level == RoomBlur.HIGH) 1.7f else 1.3f
+        blurRoomPass(roomTexA, roomFboB, rw, rh, true, stepScale)
+        blurRoomPass(roomTexB, roomFboA, rw, rh, false, stepScale)
+
+        // 4) Composite the soft room onto the same target the frame renders
+        // into (render-scale FBO or the default framebuffer).
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, if (renderScaled) scaleFbo else 0)
+        GLES30.glViewport(0, 0, renderTargetW, renderTargetH)
+        compositeRoom(roomTexA)
+    }
+
+    /** One horizontal/vertical blur tap: src texture → dst FBO (full quad). */
+    private fun blurRoomPass(
+        srcTex: Int,
+        dstFbo: Int,
+        w: Int,
+        h: Int,
+        horizontal: Boolean,
+        stepScale: Float
+    ) {
+        val prog = roomBlurProgram ?: return
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, dstFbo)
+        GLES30.glViewport(0, 0, w, h)
+        GLES30.glDisable(GLES30.GL_DEPTH_TEST)
+        GLES30.glDepthMask(false)
+        GLES30.glDisable(GLES30.GL_BLEND)
+        prog.use()
+        prog.setInt("uTex", 0)
+        if (horizontal) {
+            prog.setVec2("uTexel", stepScale / w, 0f)
+        } else {
+            prog.setVec2("uTexel", 0f, stepScale / h)
+        }
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, srcTex)
+        GLES30.glBindVertexArray(skyQuadVao)
+        GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
+        GLES30.glBindVertexArray(0)
+        drawCallsThisFrame++
+    }
+
+    /** Fullscreen blit of the blurred room texture (opaque, depth off). */
+    private fun compositeRoom(texId: Int) {
+        val prog = roomCompositeProgram ?: return
+        GLES30.glDisable(GLES30.GL_DEPTH_TEST)
+        GLES30.glDepthMask(false)
+        GLES30.glDisable(GLES30.GL_BLEND)
+        prog.use()
+        prog.setInt("uTex", 0)
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, texId)
+        GLES30.glBindVertexArray(skyQuadVao)
+        GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
+        GLES30.glBindVertexArray(0)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0)
+        drawCallsThisFrame++
+        GLES30.glDepthMask(true)
+        GLES30.glEnable(GLES30.GL_DEPTH_TEST)
+    }
+
+    /**
+     * Lazily create (or resize) the two color-only room-blur targets.
+     * Returns false when GL refuses, so the caller can fall back to a
+     * direct room draw. The previously bound framebuffer is restored.
+     */
+    private fun ensureRoomBlurTarget(w: Int, h: Int): Boolean {
+        if (roomFboA != 0 && w == roomRTW && h == roomRTH) return true
+        val prev = IntArray(1)
+        GLES30.glGetIntegerv(GLES30.GL_FRAMEBUFFER_BINDING, prev, 0)
+        deleteRoomBlurTarget()
+
+        val tex = IntArray(2)
+        GLES30.glGenTextures(2, tex, 0)
+        roomTexA = tex[0]
+        roomTexB = tex[1]
+        for (t in tex) {
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, t)
+            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
+            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
+            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
+            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
+            GLES30.glTexImage2D(
+                GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA8,
+                w, h, 0, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, null
+            )
+        }
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0)
+
+        val fbos = IntArray(2)
+        GLES30.glGenFramebuffers(2, fbos, 0)
+        roomFboA = fbos[0]
+        roomFboB = fbos[1]
+        var ok = true
+        for (i in fbos.indices) {
+            GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, fbos[i])
+            GLES30.glFramebufferTexture2D(
+                GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT0,
+                GLES30.GL_TEXTURE_2D, tex[i], 0
+            )
+            if (GLES30.glCheckFramebufferStatus(GLES30.GL_FRAMEBUFFER) !=
+                GLES30.GL_FRAMEBUFFER_COMPLETE) {
+                ok = false
+            }
+        }
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, prev[0])
+        if (!ok) {
+            Log.w(TAG, "room-blur FBO incomplete — falling back to direct room draw")
+            deleteRoomBlurTarget()
+            return false
+        }
+        roomRTW = w
+        roomRTH = h
+        return true
+    }
+
+    private fun deleteRoomBlurTarget() {
+        if (roomFboA != 0 || roomFboB != 0) {
+            GLES30.glDeleteFramebuffers(2, intArrayOf(roomFboA, roomFboB), 0)
+            roomFboA = 0
+            roomFboB = 0
+        }
+        if (roomTexA != 0 || roomTexB != 0) {
+            GLES30.glDeleteTextures(2, intArrayOf(roomTexA, roomTexB), 0)
+            roomTexA = 0
+            roomTexB = 0
+        }
+        roomRTW = 0
+        roomRTH = 0
+    }
+
     private fun buildTableMeshes() {
         val w = sim.world
         val table = AntiqueTableBuilder.build(w.sizeX, w.sizeZ)
@@ -1341,6 +1588,20 @@ class SceneRenderer(
         prog.setFloat("uUseWoodTex", 0f)
         prog.setInt("uWoodTex", 1)
 
+        // Camera eye + shared distance-fog constants (also used by water).
+        val w = sim.world
+        val spanX = sqrt(model[0] * model[0] + model[1] * model[1] + model[2] * model[2]) * w.sizeX
+        val spanZ = sqrt(model[8] * model[8] + model[9] * model[9] + model[10] * model[10]) * w.sizeZ
+        val spanW = max(spanX, spanZ).coerceAtLeast(0.1f)
+        fogDensity = 1f / (spanW * 3.2f)
+        val dayF = amb.coerceIn(0.15f, 1.2f)
+        fogR = ((0.55f + skyR * 0.35f) * (0.30f + 0.70f * dayF)).coerceIn(0f, 1f)
+        fogG = ((0.66f + skyG * 0.30f) * (0.32f + 0.68f * dayF)).coerceIn(0f, 1f)
+        fogB = ((0.82f + skyB * 0.25f) * (0.40f + 0.60f * dayF)).coerceIn(0f, 1f)
+        prog.setVec3("uCamPos", camWorldX, camWorldY, camWorldZ)
+        prog.setVec3("uFogColor", fogR, fogG, fogB)
+        prog.setFloat("uFogDensity", fogDensity)
+
         // Shadow lookup state shared by every lit pass below
         prog.setInt("uShadowMap", 0)
         prog.setMat4("uLightVP", lightVP)
@@ -1389,6 +1650,12 @@ class SceneRenderer(
         val em = entityMesh
         if (em != null && em.draw()) drawCallsThisFrame++
 
+        // 2b) Oval atmosphere dome — far shell only, drawn behind the cloud
+        //     layer so clouds composite in front of the haze. Apex sits
+        //     above the cloud band.
+        drawAtmosphere(ldx, ldy, ldz, lr, lg, lb, amb)
+        prog.use() // dome switched programs; rebind for clouds + water
+
         // 3) Soft semi-transparent clouds before water, no shadow lookup.
         //    Depth writes are off so overlapping puffs blend smoothly.
         prog.setFloat("uAlpha", 0.96f)
@@ -1406,10 +1673,249 @@ class SceneRenderer(
         //    no reflection/refraction grab, and samples no shadow map.
         drawWaterPass(ldx, ldy, ldz, lr, lg, lb, amb, skyR, skyG, skyB, preset)
 
+        // 4b) Chunk / LOD partition outlines (debug only).
+        drawChunkBoundsDebug()
+
+        // 5) Sunbeams: additive shafts slanting along the sun, depth-tested
+        //    against the terrain so ridges occlude them.
+        drawSunBeams(ldx, ldy, ldz, lr, lg, lb, amb)
+
         if (hasShadow) {
             GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
             GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0)
         }
+    }
+
+    // ------------------------------------------------------------------
+    // Oval atmosphere dome + sunbeams
+    // ------------------------------------------------------------------
+
+    private fun smoothstep01(edge0: Float, edge1: Float, x: Float): Float {
+        val t = ((x - edge0) / (edge1 - edge0)).coerceIn(0f, 1f)
+        return t * t * (3f - 2f * t)
+    }
+
+    /**
+     * Superellipsoid dome in local voxel space: rounded-rectangle footprint
+     * (n = 3.2) that contains the rectangular island corners, apex at
+     * [ATMOS_HEIGHT_FRAC] × span — above the cloud band. Outward normals
+     * from the implicit gradient; the fragment shader keeps only the
+     * far/inner shell so winding never matters.
+     */
+    private fun buildAtmosphereMesh(w: TerrainWorld): VoxelMeshBuilder.MeshData {
+        val lonSegs = 48
+        val latSegs = 16
+        val n = ATMOS_SUPER_N
+        val e = 2f / n
+        val cx = w.centerX
+        val cz = w.centerZ
+        val span = maxOf(w.sizeX, w.sizeZ).toFloat().coerceAtLeast(1f)
+        val rx = w.sizeX * 0.5f * ATMOS_PAD
+        val rz = w.sizeZ * 0.5f * ATMOS_PAD
+        val ry = span * ATMOS_HEIGHT_FRAC
+        val vertCount = (lonSegs + 1) * (latSegs + 1)
+        val verts = FloatArray(vertCount * 10)
+        val halfPi = (Math.PI / 2.0).toFloat()
+        val twoPi = (Math.PI * 2.0).toFloat()
+        var o = 0
+        for (lat in 0..latSegs) {
+            val phi = (lat.toFloat() / latSegs) * halfPi
+            val cosP = cos(phi)
+            val sinP = sin(phi)
+            for (lon in 0..lonSegs) {
+                val th = (lon.toFloat() / lonSegs) * twoPi
+                val ct = cos(th)
+                val st = sin(th)
+                val px = sign(ct) * abs(ct).pow(e)
+                val pz = sign(st) * abs(st).pow(e)
+                val ux = rx * px * cosP
+                val uy = ry * sinP
+                val uz = rz * pz * cosP
+                val gx = n * sign(ux) * abs(ux / rx).pow(n - 1f) / rx
+                val gy = n * sign(uy) * abs(uy / ry).pow(n - 1f) / ry
+                val gz = n * sign(uz) * abs(uz / rz).pow(n - 1f) / rz
+                val gl = sqrt(gx * gx + gy * gy + gz * gz).coerceAtLeast(1e-6f)
+                verts[o++] = cx + ux
+                verts[o++] = uy
+                verts[o++] = cz + uz
+                verts[o++] = gx / gl
+                verts[o++] = gy / gl
+                verts[o++] = gz / gl
+                verts[o++] = 1f
+                verts[o++] = 1f
+                verts[o++] = 1f
+                verts[o++] = 1f
+            }
+        }
+        val idx = IntArray(lonSegs * latSegs * 6)
+        var ii = 0
+        for (lat in 0 until latSegs) {
+            for (lon in 0 until lonSegs) {
+                val a = lat * (lonSegs + 1) + lon
+                val b = a + 1
+                val c = a + (lonSegs + 1)
+                val d = c + 1
+                idx[ii++] = a; idx[ii++] = c; idx[ii++] = b
+                idx[ii++] = b; idx[ii++] = c; idx[ii++] = d
+            }
+        }
+        return VoxelMeshBuilder.MeshData(verts, idx, vertCount, ii)
+    }
+
+    /** Draws the atmosphere shell (far surface only, no depth writes). */
+    private fun drawAtmosphere(
+        ldx: Float, ldy: Float, ldz: Float,
+        lr: Float, lg: Float, lb: Float,
+        amb: Float
+    ) {
+        val prog = atmoProgram ?: return
+        val w = sim.world
+        if (atmoMesh == null || atmoWorld !== w) {
+            atmoMesh?.delete()
+            atmoMesh = GLMesh(buildAtmosphereMesh(w))
+            atmoWorld = w
+        }
+        val mesh = atmoMesh ?: return
+        if (mesh.isEmpty) return
+        prog.use()
+        prog.setMat4("uMvp", mvp)
+        prog.setMat4("uModel", model)
+        prog.setVec3("uCamPos", camWorldX, camWorldY, camWorldZ)
+        prog.setVec3("uLightDir", ldx, ldy, ldz)
+        prog.setVec3("uLightColor", lr, lg, lb)
+        prog.setFloat("uAmbient", amb)
+        prog.setFloat(
+            "uAtmoRy",
+            maxOf(w.sizeX, w.sizeZ).toFloat().coerceAtLeast(1f) * ATMOS_HEIGHT_FRAC
+        )
+        prog.setFloat("uAtmoStrength", 0.45f)
+        GLES30.glDepthMask(false)
+        if (mesh.draw()) drawCallsThisFrame++
+        GLES30.glDepthMask(true)
+    }
+
+    /**
+     * Rebuilds the camera-facing sunbeam quads (parallel shafts slanted
+     * along the sun) into the shared preallocated arrays and draws them
+     * additively. One draw call; skipped at night.
+     */
+    private fun drawSunBeams(
+        ldx: Float, ldy: Float, ldz: Float,
+        lr: Float, lg: Float, lb: Float,
+        amb: Float
+    ) {
+        val prog = beamProgram ?: return
+        // Strongest with the sun low; fades out overhead; gone at night.
+        val sunAmt = smoothstep01(0.05f, 0.16f, ldy) *
+            (1f - 0.55f * smoothstep01(0.35f, 0.95f, ldy))
+        val strength = sunAmt * 0.35f * (0.45f + 0.55f * amb.coerceIn(0f, 1f))
+        if (strength < 0.01f) return
+
+        // Model's linear part is rotation × uniform scale, so dots with the
+        // model columns recover the sun direction in local space (the scale
+        // factor cancels in normalize).
+        val m = model
+        var slx = m[0] * ldx + m[1] * ldy + m[2] * ldz
+        var sly = m[4] * ldx + m[5] * ldy + m[6] * ldz
+        var slz = m[8] * ldx + m[9] * ldy + m[10] * ldz
+        val slLen = sqrt(slx * slx + sly * sly + slz * slz).coerceAtLeast(1e-6f)
+        slx /= slLen; sly /= slLen; slz /= slLen
+        // Light travel direction (away from the sun, downward).
+        val dx = -slx
+        val dy = -sly
+        val dz = -slz
+        // Spread basis perpendicular to the shaft axis.
+        var p1x = -dz
+        var p1y = 0f
+        var p1z = dx
+        var p1l = sqrt(p1x * p1x + p1z * p1z)
+        if (p1l < 0.05f) {
+            p1x = 1f; p1y = 0f; p1z = 0f; p1l = 1f
+        }
+        p1x /= p1l; p1z /= p1l
+        val p2x = dy * p1z - dz * p1y
+        val p2y = dz * p1x - dx * p1z
+        val p2z = dx * p1y - dy * p1x
+
+        val w = sim.world
+        val span = maxOf(w.sizeX, w.sizeZ).toFloat().coerceAtLeast(1f)
+        val cxf = w.centerX
+        val czf = w.centerZ
+        val midY = span * 0.11f // through the cloud band
+        val len = span * 0.30f
+        val spread = span * 0.13f
+
+        var vo = 0
+        for (k in 0 until BEAM_COUNT) {
+            val ang = k * 2.39996f // golden-angle spiral
+            val t = (k + 0.5f) / BEAM_COUNT
+            val rad = spread * sqrt(t)
+            val ca = cos(ang)
+            val sa = sin(ang)
+            val bcx = cxf + (p1x * ca + p2x * sa) * rad
+            val bcy = midY + (p1y * ca + p2y * sa) * rad
+            val bcz = czf + (p1z * ca + p2z * sa) * rad
+            // Camera-facing width; edge-on view falls back to the spread axis.
+            var wx = dy * (bcz - camLocalZ) - dz * (bcy - camLocalY)
+            var wy = dz * (bcx - camLocalX) - dx * (bcz - camLocalZ)
+            var wz = dx * (bcy - camLocalY) - dy * (bcx - camLocalX)
+            val wl = sqrt(wx * wx + wy * wy + wz * wz)
+            if (wl < 1e-3f) {
+                wx = p1x; wy = p1y; wz = p1z
+            } else {
+                wx /= wl; wy /= wl; wz /= wl
+            }
+            val hw = span * (0.044f + (k % 3) * 0.022f)
+            val t0 = -len * 0.55f
+            val t1 = len * 0.45f
+            val weight = 0.55f + 0.45f * ((k * 7 % 5) / 4f)
+            val seed = k / BEAM_COUNT.toFloat()
+            // v0/v1 at the sunward end (along = 0), v2/v3 at the ground end.
+            for (v in 0..3) {
+                val alongT = if (v < 2) t0 else t1
+                val side = if (v == 0 || v == 3) hw else -hw
+                beamVerts[vo++] = bcx + dx * alongT + wx * side
+                beamVerts[vo++] = bcy + dy * alongT + wy * side
+                beamVerts[vo++] = bcz + dz * alongT + wz * side
+                beamVerts[vo++] = if (v == 0 || v == 3) 1f else -1f
+                beamVerts[vo++] = if (v < 2) 0f else 1f
+                beamVerts[vo++] = seed
+                beamVerts[vo++] = lr
+                beamVerts[vo++] = lg
+                beamVerts[vo++] = lb
+                beamVerts[vo++] = weight
+            }
+            val b = k * 4
+            beamIndices[k * 6 + 0] = b
+            beamIndices[k * 6 + 1] = b + 1
+            beamIndices[k * 6 + 2] = b + 2
+            beamIndices[k * 6 + 3] = b
+            beamIndices[k * 6 + 4] = b + 2
+            beamIndices[k * 6 + 5] = b + 3
+        }
+        val data = VoxelMeshBuilder.MeshData(
+            beamVerts, beamIndices, BEAM_COUNT * 4, BEAM_COUNT * 6
+        )
+        val existing = beamMesh
+        if (existing == null) {
+            beamMesh = GLMesh(data, dynamic = true)
+        } else {
+            existing.update(data)
+        }
+        prog.use()
+        prog.setMat4("uMvp", mvp)
+        prog.setMat4("uModel", model)
+        prog.setVec3("uCamPos", camWorldX, camWorldY, camWorldZ)
+        prog.setFloat("uTime", elapsed)
+        prog.setFloat("uBeamStrength", strength)
+        GLES30.glEnable(GLES30.GL_BLEND)
+        // Premultiplied additive: the fragment already folds alpha into rgb.
+        GLES30.glBlendFunc(GLES30.GL_ONE, GLES30.GL_ONE)
+        GLES30.glDepthMask(false)
+        val bm = beamMesh
+        if (bm != null && bm.draw()) drawCallsThisFrame++
+        GLES30.glDepthMask(true)
+        GLES30.glBlendFunc(GLES30.GL_SRC_ALPHA, GLES30.GL_ONE_MINUS_SRC_ALPHA)
     }
 
     /**
@@ -1482,6 +1988,10 @@ class SceneRenderer(
         GLES30.glEnable(GLES30.GL_DEPTH_TEST)
         GLES30.glDepthFunc(GLES30.GL_LEQUAL)
         GLES30.glDepthMask(true)
+        // Pull water slightly toward the eye so shoreline/snow coplanar
+        // fragments win the depth tie instead of z-fighting bright slivers.
+        GLES30.glEnable(GLES30.GL_POLYGON_OFFSET_FILL)
+        GLES30.glPolygonOffset(-1f, -1f)
 
         prog.setMat4("uMvp", mvp)
         prog.setMat4("uModel", model)
@@ -1493,6 +2003,9 @@ class SceneRenderer(
         prog.setFloat("uAlpha", 0.80f)
         prog.setVec2("uInvWorldSize", 1f / sim.world.sizeX, 1f / sim.world.sizeZ)
         prog.setInt("uWaterField", 0)
+        prog.setVec3("uCamPos", camWorldX, camWorldY, camWorldZ)
+        prog.setVec3("uFogColor", fogR, fogG, fogB)
+        prog.setFloat("uFogDensity", fogDensity)
 
         if (waterFieldTex != 0) {
             GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
@@ -1502,6 +2015,7 @@ class SceneRenderer(
             prog.setFloat("uFieldOn", 0f)
         }
         drawTerrainBatches(preset, water = true)
+        GLES30.glDisable(GLES30.GL_POLYGON_OFFSET_FILL)
         if (waterFieldTex != 0) {
             GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
             GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0)
@@ -1775,6 +2289,9 @@ class SceneRenderer(
         prog.setFloat("uHasShadow", 0f)
         prog.setFloat("uShadowStrength", 0f)
         prog.setFloat("uVoxelTerrain", 0f)
+        prog.setVec3("uCamPos", camWorldX, camWorldY, camWorldZ)
+        prog.setVec3("uFogColor", fogR, fogG, fogB)
+        prog.setFloat("uFogDensity", fogDensity)
         if (mesh.draw()) drawCallsThisFrame++
     }
 
@@ -1869,6 +2386,7 @@ class SceneRenderer(
         streamingStartedNs = SystemClock.elapsedRealtimeNanos()
         shadowCacheValid = false
         shadowDirty = true
+        debugBoundsDirty = true
     }
 
     /**
@@ -2096,6 +2614,10 @@ class SceneRenderer(
                 opaqueMegaDirty[mi] = false
                 shadowDirty = true
             }
+            // Partition borders change: rebuild this mega and its neighbours
+            // at the correct LOD step so fine/coarse edges stay stitched.
+            markPartitionNeighborsLodDirty(mi)
+            debugBoundsDirty = true
         }
     }
 
@@ -2204,7 +2726,10 @@ class SceneRenderer(
         val minZ = mz * blocks
         val maxX = (minX + blocks).coerceAtMost(w.sizeX)
         val maxZ = (minZ + blocks).coerceAtMost(w.sizeZ)
-        val mesh = VoxelMeshBuilder.buildLodRegion(w, minX, minZ, maxX, maxZ, step)
+        // Lock partitions that touch a fine mega to LOD 0 so both sides of
+        // the shared plane sample the same voxel grid (no T-junction cracks).
+        val effectiveStep = if (hasFinePartitionNeighbor(megaIndex)) 1 else step.coerceAtLeast(1)
+        val mesh = VoxelMeshBuilder.buildLodRegion(w, minX, minZ, maxX, maxZ, effectiveStep)
         val existing = opaqueLodMeshes[megaIndex]
         if (mesh.vertexCount <= 0 || mesh.indexCount <= 0) {
             if (existing != null) {
@@ -2218,6 +2743,41 @@ class SceneRenderer(
         }
         profLodBuilds++
         shadowDirty = true
+        debugBoundsDirty = true
+    }
+
+    /**
+     * True when [mi] itself or an edge-adjacent mega is drawing fine
+     * micro-voxel geometry. Those borders must use step=1 LOD so the coarse
+     * side matches the fine side vertex-for-vertex along the partition.
+     */
+    private fun hasFinePartitionNeighbor(mi: Int): Boolean {
+        if (megaCols <= 0 || megaRows <= 0) return false
+        if (mi in fineActiveMega.indices && fineActiveMega[mi]) return true
+        val mx = mi % megaCols
+        val mz = mi / megaCols
+        if (mx > 0 && fineActiveMega[mi - 1]) return true
+        if (mx < megaCols - 1 && fineActiveMega[mi + 1]) return true
+        if (mz > 0 && fineActiveMega[mi - megaCols]) return true
+        if (mz < megaRows - 1 && fineActiveMega[mi + megaCols]) return true
+        return false
+    }
+
+    /** Queue LOD rebuilds for [mi] and its edge neighbours (partition stitch). */
+    private fun markPartitionNeighborsLodDirty(mi: Int) {
+        if (lodDirty.isEmpty() || megaCols <= 0) return
+        val mx = mi % megaCols
+        val mz = mi / megaCols
+        val candidates = intArrayOf(
+            mi,
+            if (mx > 0) mi - 1 else -1,
+            if (mx < megaCols - 1) mi + 1 else -1,
+            if (mz > 0) mi - megaCols else -1,
+            if (mz < megaRows - 1) mi + megaCols else -1
+        )
+        for (c in candidates) {
+            if (c in lodDirty.indices) lodDirty[c] = true
+        }
     }
 
     private fun clearWaterMeshes() {
@@ -2229,10 +2789,96 @@ class SceneRenderer(
         java.util.Arrays.fill(waterMegaDirty, false)
     }
 
+    // ------------------------------------------------------------------
+    // Chunk / LOD partition debug outlines
+    // ------------------------------------------------------------------
+
+    /**
+     * Thin coloured quads tracing each mega partition. Green = fine
+     * micro-voxel batch, orange = coarse LOD. Built on toggle/edit so
+     * seams can be verified directly on device.
+     */
+    private fun rebuildChunkBoundsDebug() {
+        val w = meshedWorld
+        debugBoundsMesh?.delete()
+        debugBoundsMesh = null
+        debugBoundsWorld = w
+        if (!debugChunkBounds || w == null || megaCols <= 0 || megaRows <= 0) {
+            debugBoundsDirty = false
+            return
+        }
+        val blocks = MEGA_FINE_FACTOR * FINE_CHUNK_BLOCKS
+        val batch = VoxelMeshBuilder.BoxBatch(megaCols * megaRows * 4)
+        val color = FloatArray(4)
+        for (mi in 0 until megaCols * megaRows) {
+            val mx = mi % megaCols
+            val mz = mi / megaCols
+            val minX = mx * blocks
+            val minZ = mz * blocks
+            val maxX = (minX + blocks).coerceAtMost(w.sizeX)
+            val maxZ = (minZ + blocks).coerceAtMost(w.sizeZ)
+            if (maxX <= minX || maxZ <= minZ) continue
+            // Lift the outline just above the local surface so it stays visible.
+            var top = w.waterLevel
+            for (z in minZ until maxZ step 4) {
+                for (x in minX until maxX step 4) {
+                    val h = w.topAnyY(x, z)
+                    if (h > top) top = h
+                }
+            }
+            val y = (top + 2).toFloat()
+            val fine = mi in fineActiveMega.indices && fineActiveMega[mi]
+            if (fine) {
+                color[0] = 0.25f; color[1] = 1f; color[2] = 0.35f; color[3] = 1f
+            } else {
+                color[0] = 1f; color[1] = 0.55f; color[2] = 0.1f; color[3] = 1f
+            }
+            // 4 edge bars (1 block thick, 0.35 tall) around the footprint.
+            val t = 0.35f
+            val x0 = minX.toFloat()
+            val x1 = maxX.toFloat()
+            val z0 = minZ.toFloat()
+            val z1 = maxZ.toFloat()
+            batch.addBox((x0 + x1) * 0.5f, y, z0 + t * 0.5f, x1 - x0, t, t, color)
+            batch.addBox((x0 + x1) * 0.5f, y, z1 - t * 0.5f, x1 - x0, t, t, color)
+            batch.addBox(x0 + t * 0.5f, y, (z0 + z1) * 0.5f, t, t, z1 - z0, color)
+            batch.addBox(x1 - t * 0.5f, y, (z0 + z1) * 0.5f, t, t, z1 - z0, color)
+        }
+        val mesh = batch.toMesh()
+        debugBoundsMesh = if (mesh.vertexCount > 0) GLMesh(mesh, dynamic = false) else null
+        debugBoundsDirty = false
+    }
+
+    private fun drawChunkBoundsDebug() {
+        if (!debugChunkBounds) return
+        if (debugBoundsDirty || debugBoundsMesh == null || debugBoundsWorld !== meshedWorld) {
+            rebuildChunkBoundsDebug()
+        }
+        val mesh = debugBoundsMesh ?: return
+        val prog = sceneProgram ?: return
+        prog.use()
+        prog.setFloat("uVoxelTerrain", 0f)
+        prog.setFloat("uWoodGrain", 0f)
+        prog.setFloat("uUseWoodTex", 0f)
+        prog.setFloat("uAlpha", 1f)
+        prog.setVec3("uEmissive", 1f, 1f, 1f)
+        prog.setFloat("uEmissiveBoost", 0.85f)
+        prog.setFloat("uHasShadow", 0f)
+        prog.setFloat("uShadowStrength", 0f)
+        if (mesh.draw()) drawCallsThisFrame++
+        // Restore defaults for subsequent passes (sunbeams / next frame).
+        prog.setVec3("uEmissive", 0f, 0f, 0f)
+        prog.setFloat("uEmissiveBoost", 0f)
+    }
+
     private fun deleteChunkMeshes() {
         for (m in opaqueMegaMeshes) m?.delete()
         for (m in waterMegaMeshes) m?.delete()
         for (m in opaqueLodMeshes) m?.delete()
+        debugBoundsMesh?.delete()
+        debugBoundsMesh = null
+        debugBoundsWorld = null
+        debugBoundsDirty = true
         opaqueMegaMeshes = emptyArray()
         waterMegaMeshes = emptyArray()
         opaqueLodMeshes = emptyArray()
@@ -2922,25 +3568,41 @@ class SceneRenderer(
     fun surfaceDestroyed() {
         deleteChunkMeshes()
         deleteScaleTarget()
+        deleteRoomBlurTarget()
         pendingFullRebuild = true
         entityMesh?.delete()
         cloudMesh?.delete()
         reticleMesh?.delete()
         tableBodyMesh?.delete()
         tableLegsMesh?.delete()
+        atmoMesh?.delete()
+        beamMesh?.delete()
         sceneProgram?.delete()
         cameraProgram?.delete()
         skyProgram?.delete()
         shadowProgram?.delete()
+        waterProgram?.delete()
+        atmoProgram?.delete()
+        beamProgram?.delete()
+        roomBlurProgram?.delete()
+        roomCompositeProgram?.delete()
         entityMesh = null
         cloudMesh = null
         reticleMesh = null
         tableBodyMesh = null
         tableLegsMesh = null
+        atmoMesh = null
+        atmoWorld = null
+        beamMesh = null
         sceneProgram = null
         cameraProgram = null
         skyProgram = null
         shadowProgram = null
+        waterProgram = null
+        atmoProgram = null
+        beamProgram = null
+        roomBlurProgram = null
+        roomCompositeProgram = null
         if (shadowFbo != 0) {
             GLES30.glDeleteFramebuffers(1, intArrayOf(shadowFbo), 0)
             shadowFbo = 0

@@ -35,6 +35,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.simoria.rendering.RoomBlur
 import com.simoria.simulation.PerfPreset
 import com.simoria.simulation.SimSpeed
 import com.simoria.simulation.WaterQuality
@@ -68,11 +69,15 @@ fun SettingsOverlay(
     shadowsEnabled: Boolean,
     audioMuted: Boolean,
     simSpeed: SimSpeed,
+    debugChunkBounds: Boolean,
+    roomBlur: RoomBlur,
     onSelectPerfPreset: (PerfPreset) -> Unit,
     onSelectWaterQuality: (WaterQuality) -> Unit,
     onSelectTickHz: (Float) -> Unit,
     onToggleShadows: () -> Unit,
     onToggleAudio: () -> Unit,
+    onToggleDebugBounds: () -> Unit,
+    onSelectRoomBlur: (RoomBlur) -> Unit,
     onSetSimSpeed: (SimSpeed) -> Unit,
     onClose: () -> Unit,
     modifier: Modifier = Modifier
@@ -144,6 +149,35 @@ fun SettingsOverlay(
                 on = shadowsEnabled,
                 onToggle = onToggleShadows
             )
+
+            SettingToggleRow(
+                title = "CHUNK DEBUG",
+                hint = if (debugChunkBounds) {
+                    "Partition outlines on · green=fine orange=LOD"
+                } else {
+                    "Show chunk / LOD partition bounds"
+                },
+                accent = SetSage,
+                on = debugChunkBounds,
+                onToggle = onToggleDebugBounds
+            )
+
+            SettingSection(
+                title = "ROOM BLUR",
+                hint = when (roomBlur) {
+                    RoomBlur.OFF -> "Sharp room · single pass (FPS test)"
+                    RoomBlur.LOW -> "Half-res 2-pass defocus behind the map"
+                    RoomBlur.HIGH -> "Quarter-res wide defocus · cheapest room"
+                },
+                accent = SetAmber
+            ) {
+                SegmentedOptions(
+                    options = RoomBlur.entries.map { it.label },
+                    selectedIndex = roomBlur.ordinal,
+                    accent = SetAmber,
+                    onSelect = { onSelectRoomBlur(RoomBlur.entries[it]) }
+                )
+            }
 
             SettingSection(
                 title = "TICK SPEED",

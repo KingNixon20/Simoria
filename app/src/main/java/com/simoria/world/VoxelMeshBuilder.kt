@@ -28,6 +28,13 @@ object VoxelMeshBuilder {
     private const val FACE_OVERLAP = 0.02f
 
     /**
+     * Downward skirt depth (blocks) hung from a region's perimeter so a
+     * coarser LOD partition can never open a visible gap against a finer
+     * neighbour whose surface sits at a different height.
+     */
+    private const val SKIRT_DEPTH = 24
+
+    /**
      * [vertices] / [indices] may be larger than the used range (box batches and
      * reusable writers return their backing arrays without copying); consumers
      * must respect [vertexCount] and [indexCount].
@@ -328,7 +335,8 @@ object VoxelMeshBuilder {
                             out, face, planeCoord,
                             uBase + ui * step, uBase + (ui + w) * step,
                             vBase + vi * step, vBase + (vi + h) * step,
-                            attr
+                            attr,
+                            FACE_OVERLAP
                         )
                         for (hh in 0 until h) {
                             val base = (vi + hh) * dimU + ui
@@ -339,6 +347,8 @@ object VoxelMeshBuilder {
                 }
             }
         }
+        // Perimeter apron seals coarse/fine height mismatches at partition edges.
+        appendRegionSkirt(out, world, minX, minZ, maxX, maxZ, depth = SKIRT_DEPTH)
         return out.toMesh(copyArrays = false)
     }
 
@@ -363,7 +373,8 @@ object VoxelMeshBuilder {
         planeCoord: Int,
         u0: Int, u1: Int,
         v0: Int, v1: Int,
-        attr: FloatArray
+        attr: FloatArray,
+        overlap: Float = 0f
     ) {
         val nAxis = F_N_AXIS[face]
         val uAxis = F_U_AXIS[face]
@@ -372,8 +383,8 @@ object VoxelMeshBuilder {
         val dv = F_CORNER_DV[face]
         val base = out.beginQuad()
         for (ci in 0 until 4) {
-            val uu = if (du[ci] == 1) u1 else u0
-            val vv = if (dv[ci] == 1) v1 else v0
+            val uu = if (du[ci] == 1) u1 + overlap else u0 - overlap
+            val vv = if (dv[ci] == 1) v1 + overlap else v0 - overlap
             var px = 0f
             var py = 0f
             var pz = 0f
@@ -399,6 +410,126 @@ object VoxelMeshBuilder {
             )
         }
         out.quadIndices(base)
+    }
+
+    /**
+     * Vertical apron hung from a region's XZ perimeter. Coarse LOD surfaces
+     * and fine voxel surfaces disagree in height along shared partition
+     * edges; without this strip the mismatch reads as a bright sky-slit.
+     * Columns sample the full world (1-voxel halo), so the apron tracks the
+     * true surface rather than the decimated cell height.
+     *
+     * Appends into [out] so LOD builds can fold the skirt into one upload.
+     */
+    private fun appendRegionSkirt(
+        out: MeshWriter,
+        world: TerrainWorld,
+        minX: Int,
+        minZ: Int,
+        maxX: Int,
+        maxZ: Int,
+        depth: Int = SKIRT_DEPTH,
+        includeWater: Boolean = false
+    ) {
+        if (maxX <= minX || maxZ <= minZ || depth <= 0) return
+        val rgba = FloatArray(4)
+
+        fun topY(x: Int, z: Int): Int {
+            // Prefer the solid cap so the apron hangs from the shoreline,
+            // not from mid-lake liquid volume.
+            val solid = world.solidHeight(x, z)
+            if (solid >= 0) return solid
+            return if (includeWater) world.topAnyY(x, z) else -1
+        }
+
+        fun emitColumn(x: Int, z: Int, outX: Int, outZ: Int) {
+            // outX/outZ is +1/-1/0 pointing outward from the region edge.
+            val ty = topY(x, z)
+            if (ty < 0) return
+            val id = world.getBlockId(x, ty, z)
+            if (id == 0) return
+            val type = BlockType.fromId(id)
+            if (type.isLiquid && !includeWater) return
+            BlockType.unpackRgba(type.rgba, rgba)
+
+            val yTop = ty + 1f
+            val yBot = (ty + 1 - depth).coerceAtLeast(0).toFloat()
+            // Outward push keeps the apron off the neighbour's coplanar strip.
+            val push = 0.03f
+            val planeX: Float
+            val planeZ: Float
+            val u0: Float
+            val u1: Float
+            val nx: Float
+            val nz: Float
+            when {
+                outX > 0 -> {
+                    planeX = (x + 1).toFloat() + push; planeZ = 0f
+                    u0 = z.toFloat(); u1 = (z + 1).toFloat()
+                    nx = 1f; nz = 0f
+                }
+                outX < 0 -> {
+                    planeX = x.toFloat() - push; planeZ = 0f
+                    u0 = z.toFloat(); u1 = (z + 1).toFloat()
+                    nx = -1f; nz = 0f
+                }
+                outZ > 0 -> {
+                    planeX = 0f; planeZ = (z + 1).toFloat() + push
+                    u0 = x.toFloat(); u1 = (x + 1).toFloat()
+                    nx = 0f; nz = 1f
+                }
+                else -> {
+                    planeX = 0f; planeZ = z.toFloat() - push
+                    u0 = x.toFloat(); u1 = (x + 1).toFloat()
+                    nx = 0f; nz = -1f
+                }
+            }
+
+            // Flat shade matching side faces so the strip blends with terrain.
+            val aoMul = 0.72f
+            val cr = (rgba[0] * aoMul).coerceIn(0f, 1f)
+            val cg = (rgba[1] * aoMul).coerceIn(0f, 1f)
+            val cb = (rgba[2] * aoMul).coerceIn(0f, 1f)
+            val ca = if (type.isLiquid) 1f else rgba[3]
+
+            // CCW when viewed from outside the region.
+            val base = out.beginQuad()
+            fun corner(u: Float, y: Float) {
+                val px = if (nx != 0f) planeX else u
+                val pz = if (nz != 0f) planeZ else u
+                out.vertex(px, y, pz, nx, 0f, nz, cr, cg, cb, ca)
+            }
+            if (nx > 0f || nz > 0f) {
+                corner(u0, yTop); corner(u0, yBot); corner(u1, yBot); corner(u1, yTop)
+            } else {
+                corner(u1, yTop); corner(u1, yBot); corner(u0, yBot); corner(u0, yTop)
+            }
+            out.quadIndices(base)
+        }
+
+        for (x in minX until maxX) {
+            emitColumn(x, minZ, 0, -1)
+            emitColumn(x, maxZ - 1, 0, 1)
+        }
+        for (z in minZ + 1 until maxZ - 1) {
+            emitColumn(minX, z, -1, 0)
+            emitColumn(maxX - 1, z, 1, 0)
+        }
+    }
+
+    /** Standalone perimeter skirt mesh (debug / water overlays). */
+    fun buildRegionSkirt(
+        world: TerrainWorld,
+        minX: Int,
+        minZ: Int,
+        maxX: Int,
+        maxZ: Int,
+        depth: Int = SKIRT_DEPTH,
+        includeWater: Boolean = false
+    ): MeshData {
+        val skirt = MeshWriter()
+        appendRegionSkirt(skirt, world, minX, minZ, maxX, maxZ, depth, includeWater)
+        return skirt.toMesh()
     }
 
     // ------------------------------------------------------------------

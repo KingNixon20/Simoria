@@ -34,6 +34,7 @@ import com.simoria.ar.ARWorldController
 import com.simoria.audio.HarmonicSynth
 import com.simoria.audio.MenuMusicPlayer
 import com.simoria.rendering.FreeCameraController
+import com.simoria.rendering.RoomBlur
 import com.simoria.rendering.SceneRenderer
 import com.simoria.save.WorldStore
 import com.simoria.simulation.CreateElement
@@ -104,6 +105,8 @@ class MainActivity : ComponentActivity() {
     private var perfPreset by mutableStateOf(PerfPreset.BALANCED)
     private var settingsOpen by mutableStateOf(false)
     private var shadowsEnabled by mutableStateOf(true)
+    private var debugChunkBounds by mutableStateOf(false)
+    private var roomBlur by mutableStateOf(RoomBlur.LOW)
     private var audioMuted by mutableStateOf(false)
     private var simTickHz by mutableStateOf(8f)
     private var terrainLoading by mutableStateOf(false)
@@ -234,6 +237,8 @@ class MainActivity : ComponentActivity() {
         renderer.setWaterQuality(waterQuality)
         renderer.setPerfPreset(perfPreset)
         renderer.setShadowsEnabled(shadowsEnabled)
+        renderer.setDebugChunkBounds(debugChunkBounds)
+        renderer.setRoomBlur(roomBlur)
         simulation.waterQuality = waterQuality
         simulation.tickHz = simTickHz
         synth.muted = audioMuted
@@ -519,6 +524,8 @@ class MainActivity : ComponentActivity() {
                             simTickHz = simTickHz,
                             shadowsEnabled = shadowsEnabled,
                             audioMuted = audioMuted,
+                            debugChunkBounds = debugChunkBounds,
+                            roomBlur = roomBlur,
                             onOpenSettings = {
                                 settingsOpen = true
                                 synth.playTone(392f, durationMs = 140, gain = 0.06f, partials = 2)
@@ -551,6 +558,34 @@ class MainActivity : ComponentActivity() {
                                     if (shadowsEnabled) 440f else 294f,
                                     durationMs = 140, gain = 0.07f, partials = 2
                                 )
+                            },
+                            onToggleDebugBounds = {
+                                debugChunkBounds = !debugChunkBounds
+                                renderer.setDebugChunkBounds(debugChunkBounds)
+                                persistSettings()
+                                statusHint = if (debugChunkBounds) "CHUNK DEBUG ON" else "CHUNK DEBUG OFF"
+                                statusHintLockedUntil = SystemClock.elapsedRealtime() + 1_600L
+                                synth.playTone(
+                                    if (debugChunkBounds) 523.25f else 392f,
+                                    durationMs = 140, gain = 0.07f, partials = 2
+                                )
+                            },
+                            onSelectRoomBlur = { level ->
+                                if (level != roomBlur) {
+                                    roomBlur = level
+                                    renderer.setRoomBlur(roomBlur)
+                                    persistSettings()
+                                    statusHint = "ROOM BLUR ${level.label}"
+                                    statusHintLockedUntil = SystemClock.elapsedRealtime() + 1_600L
+                                    synth.playTone(
+                                        when (level) {
+                                            RoomBlur.OFF -> 392f
+                                            RoomBlur.LOW -> 440f
+                                            RoomBlur.HIGH -> 523.25f
+                                        },
+                                        durationMs = 140, gain = 0.07f, partials = 2
+                                    )
+                                }
                             },
                             onToggleAudio = {
                                 applyAudioMuted(!audioMuted)
@@ -970,6 +1005,10 @@ class MainActivity : ComponentActivity() {
         }.getOrDefault(WaterQuality.MEDIUM)
         simTickHz = prefs.getFloat(KEY_SIM_TICK_HZ, 8f).coerceIn(5f, 15f)
         shadowsEnabled = prefs.getBoolean(KEY_SHADOWS, true)
+        debugChunkBounds = prefs.getBoolean(KEY_DEBUG_BOUNDS, false)
+        roomBlur = runCatching {
+            RoomBlur.valueOf(prefs.getString(KEY_ROOM_BLUR, RoomBlur.LOW.name)!!)
+        }.getOrDefault(RoomBlur.LOW)
         audioMuted = prefs.getBoolean(KEY_AUDIO_MUTED, false)
     }
 
@@ -979,6 +1018,8 @@ class MainActivity : ComponentActivity() {
             .putString(KEY_WATER_QUALITY, waterQuality.name)
             .putFloat(KEY_SIM_TICK_HZ, simTickHz)
             .putBoolean(KEY_SHADOWS, shadowsEnabled)
+            .putBoolean(KEY_DEBUG_BOUNDS, debugChunkBounds)
+            .putString(KEY_ROOM_BLUR, roomBlur.name)
             .putBoolean(KEY_AUDIO_MUTED, audioMuted)
             .apply()
     }
@@ -990,6 +1031,8 @@ class MainActivity : ComponentActivity() {
         private const val KEY_WATER_QUALITY = "water_quality"
         private const val KEY_SIM_TICK_HZ = "sim_tick_hz"
         private const val KEY_SHADOWS = "shadows"
+        private const val KEY_DEBUG_BOUNDS = "debug_chunk_bounds"
+        private const val KEY_ROOM_BLUR = "room_blur"
         private const val KEY_AUDIO_MUTED = "audio_muted"
     }
 }
