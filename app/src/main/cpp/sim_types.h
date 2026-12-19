@@ -68,6 +68,17 @@ constexpr uint8_t kStockWood = 42;
 constexpr uint8_t kStockFood = 43;
 constexpr uint8_t kOre = 44;
 constexpr uint8_t kGrave = 45;
+// Three new biome palettes: Ember Wastes, Frozen Reach, Mire.
+constexpr uint8_t kBasalt = 46;
+constexpr uint8_t kAsh = 47;
+constexpr uint8_t kMagma = 48;
+constexpr uint8_t kIce = 49;
+constexpr uint8_t kFrost = 50;
+constexpr uint8_t kMud = 51;
+constexpr uint8_t kMoss = 52;
+constexpr uint8_t kReed = 53;
+constexpr uint8_t kStockBorder = 54; // bright yellow storage-area outline
+constexpr uint8_t kLog = 55;         // dropped log item from a felled tree
 
 inline bool isLiquid(uint8_t id) { return id == kWater; }
 inline bool isAir(uint8_t id) { return id == kAir; }
@@ -87,6 +98,7 @@ inline bool isFoliage(uint8_t id) {
         case kLeavesOakLight:
         case kLeavesOliveLight:
         case kLeavesAmberLight:
+        case kReed:
             return true;
         default:
             return false;
@@ -108,6 +120,14 @@ inline bool isTerrain(uint8_t id) {
         case kSandstone:
         case kPath:
         case kPlaza:
+        case kBasalt:
+        case kAsh:
+        case kMagma:
+        case kIce:
+        case kFrost:
+        case kMud:
+        case kMoss:
+        case kStockBorder:
             return true;
         default:
             return false;
@@ -116,7 +136,8 @@ inline bool isTerrain(uint8_t id) {
 
 inline bool isSoil(uint8_t id) {
     return id == kDirt || id == kDirtDark || id == kGrass ||
-           id == kGrassLight || id == kGrassForest;
+           id == kGrassLight || id == kGrassForest ||
+           id == kAsh || id == kMud || id == kMoss;
 }
 
 inline bool isGrass(uint8_t id) {
@@ -131,8 +152,11 @@ inline bool isSolid(uint8_t id) { return id != kAir && id != kWater; }
 enum AnimalKind : int {
     DEER = 0, SHEEP = 1, WOLF = 2, FOX = 3, RABBIT = 4,
     CAMEL = 5, CHICKEN = 6, COW = 7, PIG = 8,
-    EGG = 9, // snapshot-only render kind for persistent egg entities
-    ANIMAL_KIND_COUNT = 10
+    EMBER_LIZARD = 9, // Ember Wastes fauna
+    SNOW_HARE = 10,   // Frozen Reach fauna
+    MARSH_FROG = 11,  // Mire fauna
+    EGG = 12, // snapshot-only render kind for persistent egg entities
+    ANIMAL_KIND_COUNT = 13
 };
 
 enum AnimalState : int { GRAZE = 0, WANDER_A = 1, FLEE = 2, HUNT = 3, REST = 4,
@@ -155,7 +179,13 @@ enum HumanState : int {
     H_BUILD_HOUSE = 10
 };
 enum ResourceKind : int { BERRY = 0, CROP = 1, TREE = 2, WOOD = 3, ROCK = 4, ORE = 5 };
-enum CreateElement : int { SAND = 0, DIRT = 1, WATER_ELEM = 2, SAPLING = 3, ANIMAL_ELEM = 4, HUMAN = 5, GRASS_ELEM = 6 };
+enum CreateElement : int {
+    SAND = 0, DIRT = 1, WATER_ELEM = 2, SAPLING = 3, ANIMAL_ELEM = 4,
+    HUMAN = 5, GRASS_ELEM = 6,
+    ASH_ELEM = 7,   // Ember Wastes element
+    SNOW_ELEM = 8,  // Frozen Reach element
+    MUD_ELEM = 9    // Mire element
+};
 enum TerrainTool : int { TOOL_SMOOTH = 0, TOOL_RAISE = 1, TOOL_LOWER = 2, TOOL_REMOVE = 3 };
 
 struct AnimalKindInfo {
@@ -183,6 +213,9 @@ inline const AnimalKindInfo& animalKindInfo(int k) {
         // 30 min handled by the dedicated cow AI.
         {true,  true,  360.f, 5400.f, 22.f, 1800.f, 150.f}, // COW
         {true,  true,  22.f, 110.f, 9.f,  18.f, 100.f}, // PIG
+        {false, true,  0.f,  0.f,  0.f,  0.f,  0.f},    // EMBER_LIZARD
+        {false, true,  0.f,  0.f,  0.f,  0.f,  0.f},    // SNOW_HARE
+        {false, true,  0.f,  0.f,  0.f,  0.f,  0.f},    // MARSH_FROG
         {false, true,  0.f,  0.f,   0.f,  0.f,  0.f},   // EGG (visual only)
     };
     if (k < 0 || k >= ANIMAL_KIND_COUNT) return kTable[DEER];
@@ -312,6 +345,11 @@ constexpr int kFrameExtrasOffset = 64768;
 constexpr int kFrameCarryOffset = kFrameExtrasOffset;
 constexpr int kFrameDeathSerialOffset = kFrameExtrasOffset + 512;
 constexpr int kFrameDeathCauseOffset = kFrameDeathSerialOffset + 4;
+// Falling-tree animation records occupy the remaining tail of the packet.
+constexpr int kFrameFallingCountOffset = 184; // free header slot
+constexpr int kFrameFallingOffset = kFrameDeathCauseOffset + 4; // 65288
+constexpr int kFallingStride = 8; // floats: x,y,z,yaw,progress,trunkH,style,canopyR
+constexpr int kFrameFallingCap = 7; // 7 * 32 = 224 bytes -> 65512
 constexpr int kFrameBytes = kFrameExtrasOffset + 768; // 65536
 
 // Dirty chunk handoff entry: int32 chunkIndex, uint32 flags, 8192 bytes data.

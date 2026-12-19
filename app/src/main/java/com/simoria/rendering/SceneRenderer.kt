@@ -2235,6 +2235,7 @@ class SceneRenderer(
 
     private fun rebuildEntities(snap: com.simoria.simulation.SimTypes.SimSnapshot, preset: PerfPreset) {
         val hasEntities = snap.villagers.isNotEmpty() || snap.animals.isNotEmpty() ||
+            snap.fallingTrees.isNotEmpty() ||
             snap.particles.isNotEmpty() || snap.campfires.isNotEmpty()
         if (hasEntities) {
             val w = sim.world
@@ -2246,6 +2247,7 @@ class SceneRenderer(
             val mesh = entityRenderer.buildEntityMesh(
                 villagers = snap.villagers,
                 animals = snap.animals,
+                fallingTrees = snap.fallingTrees,
                 particles = snap.particles,
                 campfires = snap.campfires,
                 camX = camLocalX,

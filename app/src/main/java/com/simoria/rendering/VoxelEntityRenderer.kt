@@ -4,6 +4,7 @@ import com.simoria.math.Vec3
 import com.simoria.simulation.EcosystemSimulation
 import com.simoria.simulation.SimTypes.AnimalKind
 import com.simoria.simulation.SimTypes.AnimalSnapshot
+import com.simoria.simulation.SimTypes.FallingTreeSnapshot
 import com.simoria.simulation.SimTypes.ParticleSnapshot
 import com.simoria.simulation.SimTypes.VillagerSnapshot
 import com.simoria.world.VoxelMeshBuilder
@@ -62,9 +63,21 @@ class VoxelEntityRenderer {
     private val stoneItemLight = floatArrayOf(0.72f, 0.75f, 0.78f)
     private val oreItemColor = floatArrayOf(0.36f, 0.47f, 0.58f)
     private val oreItemSpark = floatArrayOf(0.80f, 0.66f, 0.34f)
+    // Falling-tree palette.
+    private val fallTrunkColor = floatArrayOf(0.60f, 0.42f, 0.26f)
+    private val fallTrunkDark = floatArrayOf(0.43f, 0.29f, 0.18f)
+    private val fallPine = floatArrayOf(0.18f, 0.48f, 0.27f)
+    private val fallPineLight = floatArrayOf(0.26f, 0.58f, 0.32f)
+    private val fallOlive = floatArrayOf(0.42f, 0.63f, 0.27f)
+    private val fallOliveLight = floatArrayOf(0.52f, 0.73f, 0.39f)
+    private val fallAmber = floatArrayOf(0.82f, 0.56f, 0.20f)
+    private val fallAmberLight = floatArrayOf(0.91f, 0.69f, 0.29f)
+    private val fallOak = floatArrayOf(0.25f, 0.54f, 0.24f)
+    private val fallOakLight = floatArrayOf(0.40f, 0.67f, 0.30f)
 
     // Precomputed animal palettes + proportions per AnimalKind ordinal:
-    // DEER, SHEEP, WOLF, FOX, RABBIT, CAMEL, CHICKEN, COW, PIG.
+    // DEER, SHEEP, WOLF, FOX, RABBIT, CAMEL, CHICKEN, COW, PIG,
+    // EMBER_LIZARD, SNOW_HARE, MARSH_FROG, EGG.
     private val animalBody = arrayOf(
         floatArrayOf(0.78f, 0.58f, 0.38f), // DEER
         floatArrayOf(0.94f, 0.92f, 0.86f), // SHEEP
@@ -75,6 +88,9 @@ class VoxelEntityRenderer {
         floatArrayOf(0.95f, 0.92f, 0.84f), // CHICKEN
         floatArrayOf(0.93f, 0.91f, 0.87f), // COW
         floatArrayOf(0.93f, 0.66f, 0.67f), // PIG
+        floatArrayOf(0.80f, 0.34f, 0.16f), // EMBER_LIZARD (charred orange)
+        floatArrayOf(0.93f, 0.95f, 0.98f), // SNOW_HARE
+        floatArrayOf(0.36f, 0.62f, 0.32f), // MARSH_FROG
         floatArrayOf(0.96f, 0.93f, 0.84f)  // EGG
     )
     private val animalBodyDark = Array(animalBody.size) { i -> scaleColor(animalBody[i], 0.74f) }
@@ -88,6 +104,9 @@ class VoxelEntityRenderer {
         floatArrayOf(0.86f, 0.56f, 0.22f), // CHICKEN legs/beak
         floatArrayOf(0.24f, 0.23f, 0.23f), // COW hooves
         floatArrayOf(0.78f, 0.52f, 0.54f), // PIG trotters
+        floatArrayOf(0.34f, 0.20f, 0.16f), // EMBER_LIZARD legs
+        floatArrayOf(0.76f, 0.80f, 0.88f), // SNOW_HARE feet
+        floatArrayOf(0.26f, 0.46f, 0.26f), // MARSH_FROG legs
         floatArrayOf(0.80f, 0.72f, 0.58f)  // EGG shade
     )
     private val animalHead = arrayOf(
@@ -100,16 +119,19 @@ class VoxelEntityRenderer {
         floatArrayOf(0.90f, 0.34f, 0.26f), // CHICKEN comb
         floatArrayOf(0.34f, 0.31f, 0.30f), // COW head
         floatArrayOf(0.96f, 0.72f, 0.72f), // PIG snout
+        floatArrayOf(0.96f, 0.54f, 0.20f), // EMBER_LIZARD head
+        floatArrayOf(0.98f, 0.99f, 1.00f), // SNOW_HARE head
+        floatArrayOf(0.48f, 0.74f, 0.38f), // MARSH_FROG head
         floatArrayOf(0.98f, 0.95f, 0.88f)  // EGG shell
     )
 
     // Fine-unit proportions (multiplied by FINE_UNIT * species scale * growth).
-    private val anBodyLen = floatArrayOf(3.6f, 3.4f, 3.8f, 2.8f, 2.0f, 4.8f, 1.8f, 4.8f, 3.5f, 1.0f)
-    private val anBodyH = floatArrayOf(1.7f, 2.0f, 1.6f, 1.3f, 1.2f, 1.8f, 1.4f, 2.1f, 1.8f, 1.3f)
-    private val anBodyW = floatArrayOf(1.3f, 1.6f, 1.4f, 1.2f, 1.2f, 1.5f, 1.4f, 1.7f, 1.6f, 1.0f)
-    private val anLegH = floatArrayOf(2.2f, 1.2f, 1.8f, 1.2f, 0.8f, 3.0f, 1.0f, 1.8f, 1.0f, 0f)
-    private val anNeck = floatArrayOf(1.2f, 0.45f, 0.65f, 0.45f, 0.25f, 1.8f, 0.55f, 0.65f, 0.45f, 0f)
-    private val animalScale = floatArrayOf(1.15f, 1.05f, 1.05f, 0.95f, 0.85f, 1.10f, 1.15f, 1.20f, 1.00f, 0.72f)
+    private val anBodyLen = floatArrayOf(3.6f, 3.4f, 3.8f, 2.8f, 2.0f, 4.8f, 1.8f, 4.8f, 3.5f, 4.4f, 2.2f, 2.0f, 1.0f)
+    private val anBodyH = floatArrayOf(1.7f, 2.0f, 1.6f, 1.3f, 1.2f, 1.8f, 1.4f, 2.1f, 1.8f, 1.0f, 1.3f, 1.1f, 1.3f)
+    private val anBodyW = floatArrayOf(1.3f, 1.6f, 1.4f, 1.2f, 1.2f, 1.5f, 1.4f, 1.7f, 1.6f, 1.35f, 1.2f, 1.65f, 1.0f)
+    private val anLegH = floatArrayOf(2.2f, 1.2f, 1.8f, 1.2f, 0.8f, 3.0f, 1.0f, 1.8f, 1.0f, 0.55f, 0.9f, 0.55f, 0f)
+    private val anNeck = floatArrayOf(1.2f, 0.45f, 0.65f, 0.45f, 0.25f, 1.8f, 0.55f, 0.65f, 0.45f, 0.45f, 0.25f, 0.18f, 0f)
+    private val animalScale = floatArrayOf(1.15f, 1.05f, 1.05f, 0.95f, 0.85f, 1.10f, 1.15f, 1.20f, 1.00f, 0.95f, 0.85f, 0.82f, 0.72f)
 
     // Reused box batches — avoid a ~250 KB FloatArray allocation per rebuild.
     private val entityBatch = VoxelMeshBuilder.BoxBatch(256)
@@ -147,6 +169,7 @@ class VoxelEntityRenderer {
     fun buildEntityMesh(
         villagers: List<VillagerSnapshot>,
         animals: List<AnimalSnapshot>,
+        fallingTrees: List<FallingTreeSnapshot>,
         particles: List<ParticleSnapshot>,
         campfires: List<Vec3>,
         camX: Float,
@@ -174,6 +197,13 @@ class VoxelEntityRenderer {
             val dz = a.z - camZ
             if (dx * dx + dy * dy + dz * dz > maxDist2) continue
             addAnimal(batch, a, coarse)
+        }
+        for (i in 0 until fallingTrees.size) {
+            val t = fallingTrees[i]
+            val dx = t.x - camX
+            val dz = t.z - camZ
+            if (dx * dx + dz * dz > maxDist2) continue
+            addFallingTree(batch, t, coarse)
         }
         for (i in 0 until campfires.size) {
             val c = campfires[i]
@@ -222,8 +252,10 @@ class VoxelEntityRenderer {
         val baseY = v.y + bob
 
         val yawRad = v.yaw * PI.toFloat() / 180f
-        val fx = sin(yawRad)
-        val fz = cos(yawRad)
+        // Yaw 0 moves along +X; local +Z is the model's face direction, so
+        // the forward basis is rotated 90° clockwise from the raw vector.
+        val fx = cos(yawRad)
+        val fz = sin(yawRad)
         val rx = fz
         val rz = -fx
 
@@ -549,6 +581,35 @@ class VoxelEntityRenderer {
                 put(0f, bodyMidY + 0.15f, backZ - 0.4f, 0.26f, 0.28f, 0.95f, leg)
                 put(0f, bodyMidY - 0.15f, backZ - 0.95f, 0.40f, 0.46f, 0.40f, bodyDark)
             }
+            AnimalKind.EMBER_LIZARD -> {
+                // Dorsal crest, low head frill and a long tapering tail.
+                put(0f, bodyTopY + 0.20f, -len * 0.08f, 0.18f, 0.34f, len * 0.52f, head)
+                put(0f, bodyMidY + 0.05f, backZ - 0.42f, 0.60f, 0.42f, 0.85f, bodyDark)
+                put(0f, bodyMidY + 0.02f, backZ - 1.12f, 0.42f, 0.32f, 0.68f, body)
+                put(0f, bodyMidY - 0.02f, backZ - 1.66f, 0.26f, 0.22f, 0.46f, bodyDark)
+                put(-headW * 0.58f, headY + 0.12f, headZ - 0.10f, 0.34f, 0.22f, 0.42f, bodyDark)
+                put(headW * 0.58f, headY + 0.12f, headZ - 0.10f, 0.34f, 0.22f, 0.42f, bodyDark)
+            }
+            AnimalKind.SNOW_HARE -> {
+                // Tall frost-tipped ears and a puff tail.
+                put(-0.26f, headY + headH * 0.85f, headZ - 0.05f, 0.24f, 1.02f, 0.22f, body)
+                put(0.26f, headY + headH * 0.85f, headZ - 0.05f, 0.24f, 1.02f, 0.22f, body)
+                put(-0.26f, headY + headH * 0.95f, headZ + 0.02f, 0.12f, 0.66f, 0.14f, greyColor)
+                put(0.26f, headY + headH * 0.95f, headZ + 0.02f, 0.12f, 0.66f, 0.14f, greyColor)
+                put(0f, bodyMidY + 0.18f, backZ - 0.30f, 0.56f, 0.56f, 0.56f, whiteColor)
+                put(-headW * 0.66f, headY + 0.22f, headZ - 0.12f, 0.42f, 0.22f, 0.38f, bodyDark)
+                put(headW * 0.66f, headY + 0.22f, headZ - 0.12f, 0.42f, 0.22f, 0.38f, bodyDark)
+            }
+            AnimalKind.MARSH_FROG -> {
+                // Bulging eyes perched on the head, wide mouth, splayed hind legs.
+                put(-headW * 0.36f, headY + headH * 0.62f, headZ + 0.14f, 0.38f, 0.38f, 0.38f, head)
+                put(headW * 0.36f, headY + headH * 0.62f, headZ + 0.14f, 0.38f, 0.38f, 0.38f, head)
+                put(-headW * 0.36f, headY + headH * 0.66f, headZ + 0.30f, 0.18f, 0.18f, 0.12f, eyeColor)
+                put(headW * 0.36f, headY + headH * 0.66f, headZ + 0.30f, 0.18f, 0.18f, 0.12f, eyeColor)
+                put(0f, headY - headH * 0.22f, headZ + headL * 0.48f, headW * 0.92f, 0.16f, 0.22f, bodyDark)
+                put(-legX * 1.45f, legH * 0.42f, -legZ * 0.85f, 0.72f, legH * 0.85f, 1.35f, leg)
+                put(legX * 1.45f, legH * 0.42f, -legZ * 0.85f, 0.72f, legH * 0.85f, 1.35f, leg)
+            }
             else -> {}
         }
     }
@@ -568,6 +629,96 @@ class VoxelEntityRenderer {
         put(0f, 0.72f, 0f, 0.98f, 0.62f, 0.98f, body)
         put(0f, 1.18f, 0f, 0.80f, 0.46f, 0.80f, body)
         put(0f, 1.48f, 0f, 0.48f, 0.28f, 0.48f, body)
+    }
+
+    /**
+     * Felled tree tipping over: stacked boxes follow the rotating trunk and
+     * crown so the tree reads as falling around its base, then vanishes into
+     * dropped log blocks when it lands.
+     */
+    private fun addFallingTree(
+        batch: VoxelMeshBuilder.BoxBatch,
+        t: FallingTreeSnapshot,
+        coarse: Boolean
+    ) {
+        val progress = t.progress.coerceIn(0f, 1f)
+        // Gravity-like acceleration: slow start, fast tip-over.
+        val angle = progress * progress * 1.46f
+        val sinA = sin(angle)
+        val cosA = cos(angle)
+        val dirX = cos(t.yaw)
+        val dirZ = sin(t.yaw)
+        val perpX = -dirZ
+        val perpZ = dirX
+        val trunkH = t.trunkH.coerceAtLeast(3f)
+        val canopyR = t.canopyR.coerceAtLeast(2.5f)
+
+        fun limb(
+            h: Float,
+            lateral: Float,
+            sx: Float,
+            sy: Float,
+            sz: Float,
+            color: FloatArray,
+            ao: Float = 1f
+        ) {
+            val along = sinA * h
+            val cx = t.x + dirX * along + perpX * lateral
+            val cy = t.y + cosA * h
+            val cz = t.z + dirZ * along + perpZ * lateral
+            batch.addBox(cx, cy, cz, sx, sy, sz, color, ao)
+        }
+
+        val segs = if (coarse) 5 else (trunkH / 2.2f).toInt().coerceIn(5, 26)
+        val step = trunkH / segs
+        for (i in 0 until segs) {
+            val h = (i + 0.5f) * step
+            val f = i / segs.toFloat()
+            val r = (2.5f - 1.0f * f)
+            limb(
+                h, 0f,
+                r, (step * 1.25f).coerceAtLeast(r), r,
+                if (i < 2) fallTrunkDark else fallTrunkColor
+            )
+        }
+
+        val style = t.style
+        val leaf = when (style) {
+            0 -> fallPine
+            1 -> fallOlive
+            2 -> fallAmber
+            else -> fallOak
+        }
+        val leafLight = when (style) {
+            0 -> fallPineLight
+            1 -> fallOliveLight
+            2 -> fallAmberLight
+            else -> fallOakLight
+        }
+        if (style == 0) {
+            // Conifer tiers.
+            val tiers = if (coarse) 3 else 5
+            for (ti in 0 until tiers) {
+                val f = ti / (tiers - 1f).coerceAtLeast(1f)
+                val h = trunkH * (0.42f + 0.50f * f)
+                val r = (canopyR * 0.72f * (1f - 0.55f * f)).coerceAtLeast(2f)
+                limb(h, 0f, r * 2f, r * 1.35f, r * 2f, leaf)
+                if (!coarse) {
+                    limb(h + r * 0.55f, 0f, r * 1.15f, r * 0.85f, r * 1.15f, leafLight)
+                }
+            }
+        } else {
+            // Broadleaf crown: central mass + four offset lobes.
+            val crownH = trunkH * 0.82f
+            limb(crownH, 0f, canopyR * 1.15f, canopyR * 0.92f, canopyR * 1.15f, leaf)
+            if (!coarse) {
+                val off = canopyR * 0.55f
+                limb(crownH + canopyR * 0.16f, off, canopyR * 0.78f, canopyR * 0.64f, canopyR * 0.78f, leafLight)
+                limb(crownH + canopyR * 0.10f, -off, canopyR * 0.74f, canopyR * 0.62f, canopyR * 0.74f, leaf)
+                limb(crownH - canopyR * 0.18f, off * 0.5f, canopyR * 0.82f, canopyR * 0.66f, canopyR * 0.82f, leafLight)
+                limb(trunkH * 0.68f, -off * 0.7f, canopyR * 0.66f, canopyR * 0.54f, canopyR * 0.66f, leaf)
+            }
+        }
     }
 
     /** Simplified distant-LOD silhouette shared by all animal species. */

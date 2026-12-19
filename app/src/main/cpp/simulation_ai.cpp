@@ -8,6 +8,24 @@ namespace {
 constexpr float kStageCanopy[6] = {3.f, 5.5f, 8.5f, 11.5f, 14.5f, 17.5f};
 constexpr int kStageTrunk[6] = {4, 12, 22, 36, 54, 74};
 constexpr float kStageSeconds[5] = {4.f, 6.f, 8.f, 12.f, 16.f};
+constexpr int kHouseReqWood[5] = {0, 14, 30, 46, 54};
+constexpr int kHouseReqRock[5] = {10, 10, 10, 10, 16};
+constexpr int kHouseReqOre[5]  = {0, 0, 0, 0, 6};
+
+inline bool isTreeLeafBlock(uint8_t b) {
+    switch (b) {
+        case kLeavesPine:
+        case kLeavesOlive:
+        case kLeavesAmber:
+        case kLeavesOak:
+        case kLeavesOakLight:
+        case kLeavesOliveLight:
+        case kLeavesAmberLight:
+            return true;
+        default:
+            return false;
+    }
+}
 
 inline bool reached(float x, float z, float tx, float tz, float eps) {
     float dx = tx - x, dz = tz - z;
@@ -398,37 +416,190 @@ bool Simulation::tryGerminateAcorn(int ix, int iz, int groundTop) {
     return true;
 }
 
-void Simulation::harvestResource(int resIdx, int kind, float fromX, float fromZ) {
-    (void)fromX; (void)fromZ;
+void Simulation::startTreeFall(int resIdx, float fromX, float fromZ, float fromY) {
+    (void)fromY;
     if (resIdx < 0 || resIdx >= reCount_ || !reAlive_[resIdx]) return;
-    if (kind == BERRY || kind == CROP) {
-        reAlive_[resIdx] = 0;
-        reAmount_[resIdx] = 0.f;
-        uint8_t type = kind == BERRY ? kBerry : kCrop;
-        clearCluster(static_cast<int>(reX_[resIdx]), static_cast<int>(reY_[resIdx]),
-                     static_cast<int>(reZ_[resIdx]), type);
-    } else if (kind == TREE) {
-        const int half = 6;
-        int tx = static_cast<int>(reX_[resIdx]) - half;
-        int tz = static_cast<int>(reZ_[resIdx]) - half;
-        int chopW = half * 2;
-        int layer = std::max(0, static_cast<int>(reAmount_[resIdx]) - 1);
-        int ty = static_cast<int>(reY_[resIdx]) + layer;
-        reAmount_[resIdx] -= 1.f;
-        for (int dx = 0; dx < chopW; ++dx) {
-            for (int dz = 0; dz < chopW; ++dz) {
-                int bx = tx + dx, bz = tz + dz;
-                uint8_t b = world_.getBlockId(bx, ty, bz);
-                if (b == kWood || b == kWoodDark) world_.setBlockId(bx, ty, bz, kAir);
+    if (reKind_[resIdx] != TREE) return;
+
+    int sx = world_.sizeX(), sy = world_.sizeY(), sz = world_.sizeZ();
+    int tx = static_cast<int>(std::lround(reX_[resIdx]));
+    int tz = static_cast<int>(std::lround(reZ_[resIdx]));
+    float baseY = reY_[resIdx];
+    float trunkH = std::max(3.f, reAmount_[resIdx]);
+
+    int style = 3;
+    float canopyR = treeCanopyRadius(3, 5);
+    // Detach the linked sapling record (style/canopy + no further acorns).
+    for (int i = 0; i < spCount_; ++i) {
+        if (spNode_[i] != resIdx) continue;
+        style = spStyle_[i];
+        canopyR = treeCanopyRadius(style, spStage_[i]);
+        int last = --spCount_;
+        if (i != last) {
+            spX_[i] = spX_[last]; spZ_[i] = spZ_[last]; spBaseY_[i] = spBaseY_[last];
+            spStyle_[i] = spStyle_[last]; spStage_[i] = spStage_[last];
+            spAge_[i] = spAge_[last]; spAcornTimer_[i] = spAcornTimer_[last];
+            spNode_[i] = spNode_[last];
+        }
+        break;
+    }
+    if (canopyR < 3.f) canopyR = 3.f;
+
+    // Clear the standing tree from the world; the falling-tree entity mesh
+    // takes over visually until it lands.
+    int rad = static_cast<int>(std::ceil(canopyR)) + 3;
+    int yTop = std::min(sy - 1, static_cast<int>(baseY + trunkH) + 14);
+    int x0 = std::max(1, tx - rad), x1 = std::min(sx - 2, tx + rad);
+    int z0 = std::max(1, tz - rad), z1 = std::min(sz - 2, tz + rad);
+    int y0 = std::max(1, static_cast<int>(baseY));
+    for (int z = z0; z <= z1; ++z) {
+        for (int x = x0; x <= x1; ++x) {
+            for (int y = y0; y <= yTop; ++y) {
+                uint8_t b = world_.getBlockId(x, y, z);
+                if (b == kWood || b == kWoodDark || isTreeLeafBlock(b)) {
+                    setBlockTracked(x, y, z, kAir);
+                }
             }
         }
-        if (reAmount_[resIdx] <= 0.f) reAlive_[resIdx] = 0;
-    } else if (kind == ROCK || kind == ORE) {
+    }
+
+    float dx = reX_[resIdx] - fromX;
+    float dz = reZ_[resIdx] - fromZ;
+    float d2 = dx * dx + dz * dz;
+    float yaw = d2 > 0.01f ? std::atan2(dz, dx)
+                           : rng_.nextFloat() * 6.2831855f;
+
+    reAlive_[resIdx] = 0;
+    reAmount_[resIdx] = 0.f;
+
+    if (fallingCount_ >= kMaxFallingTrees) {
+        // Extremely rare: retire the oldest animation immediately.
+        dropLogsFromFallingTree(0);
+        falling_[0] = falling_[fallingCount_ - 1];
+        --fallingCount_;
+    }
+    FallingTree& ft = falling_[fallingCount_++];
+    ft.x = reX_[resIdx]; ft.y = baseY; ft.z = reZ_[resIdx];
+    ft.yaw = yaw;
+    ft.timer = 0.f;
+    ft.duration = kTreeFallDuration;
+    ft.trunkH = trunkH;
+    ft.canopyR = canopyR;
+    ft.style = style;
+    awardXp(10);
+}
+
+void Simulation::dropLogsFromFallingTree(int idx) {
+    if (idx < 0 || idx >= fallingCount_) return;
+    const FallingTree& ft = falling_[idx];
+    int sx = world_.sizeX(), sy = world_.sizeY(), sz = world_.sizeZ();
+    float dirX = std::cos(ft.yaw), dirZ = std::sin(ft.yaw);
+    float perpX = -dirZ, perpZ = dirX;
+    float fallLen = std::max(4.f, std::min(ft.trunkH * 0.75f, 44.f));
+    int logCount = std::min(48, 16 + static_cast<int>(ft.trunkH * 0.5f));
+    int placed = 0;
+    for (int i = 0; i < logCount; ++i) {
+        float t = (i + 0.5f) / static_cast<float>(logCount);
+        float dist = t * fallLen;
+        // Wider scatter toward the crown impact point.
+        float width = 1.4f + t * (1.2f + ft.canopyR * 0.16f);
+        float lateral = (rng_.nextFloat() - 0.5f) * 2.f * width;
+        float gx = ft.x + dirX * dist + perpX * lateral;
+        float gz = ft.z + dirZ * dist + perpZ * lateral;
+        int ix = static_cast<int>(std::floor(gx));
+        int iz = static_cast<int>(std::floor(gz));
+        if (ix < 1 || ix >= sx - 1 || iz < 1 || iz >= sz - 1) continue;
+        int top = world_.surfaceY(ix, iz);
+        if (top < 1 || top >= sy - 2) continue;
+        uint8_t tb = world_.getBlockId(ix, top, iz);
+        if (isLiquid(tb)) continue;
+        int y = top + 1;
+        int stack = 0;
+        while (y < sy - 1 && world_.getBlockId(ix, y, iz) == kLog && stack < 3) {
+            ++y; ++stack;
+        }
+        if (y >= sy - 1) continue;
+        uint8_t cur = world_.getBlockId(ix, y, iz);
+        if (cur != kAir && !isFoliage(cur)) continue;
+        setBlockTracked(ix, y, iz, kLog);
+        ++placed;
+    }
+    if (placed > 0 && reCount_ < kMaxResources) {
+        float cx = ft.x + dirX * fallLen * 0.45f;
+        float cz = ft.z + dirZ * fallLen * 0.45f;
+        int ix = std::max(2, std::min(sx - 3, static_cast<int>(std::floor(cx))));
+        int iz = std::max(2, std::min(sz - 3, static_cast<int>(std::floor(cz))));
+        int top = world_.surfaceY(ix, iz);
+        int ri = reCount_++;
+        reId_[ri] = nextResourceId_++;
+        reKind_[ri] = WOOD;
+        reX_[ri] = cx; reY_[ri] = static_cast<float>(top + 1); reZ_[ri] = cz;
+        reAmount_[ri] = static_cast<float>(placed);
+        reAlive_[ri] = 1;
+    }
+}
+
+void Simulation::updateFallingTrees(float dt) {
+    int i = 0;
+    while (i < fallingCount_) {
+        falling_[i].timer += dt;
+        if (falling_[i].timer >= falling_[i].duration) {
+            dropLogsFromFallingTree(i);
+            falling_[i] = falling_[fallingCount_ - 1];
+            --fallingCount_;
+        } else {
+            ++i;
+        }
+    }
+}
+
+int Simulation::harvestResource(int resIdx, int kind, float fromX, float fromZ) {
+    (void)kind;
+    if (resIdx < 0 || resIdx >= reCount_ || !reAlive_[resIdx]) return 0;
+    int actualKind = reKind_[resIdx];
+    if (actualKind == WOOD) {
+        // Collect the whole dropped-log pile in one action.
+        int sx = world_.sizeX(), sy = world_.sizeY(), sz = world_.sizeZ();
+        int cx = static_cast<int>(std::lround(reX_[resIdx]));
+        int cz = static_cast<int>(std::lround(reZ_[resIdx]));
+        const int R = 28;
+        int removed = 0;
+        int x0 = std::max(1, cx - R), x1 = std::min(sx - 2, cx + R);
+        int z0 = std::max(1, cz - R), z1 = std::min(sz - 2, cz + R);
+        for (int z = z0; z <= z1; ++z) {
+            for (int x = x0; x <= x1; ++x) {
+                int dx = x - cx, dz = z - cz;
+                if (dx * dx + dz * dz > R * R) continue;
+                int y = std::min(sy - 1, world_.surfaceY(x, z));
+                while (y >= 1 && world_.getBlockId(x, y, z) == kLog) {
+                    setBlockTracked(x, y, z, kAir);
+                    ++removed;
+                    --y;
+                }
+            }
+        }
+        reAlive_[resIdx] = 0;
+        reAmount_[resIdx] = 0.f;
+        return removed;
+    }
+    if (actualKind == TREE) {
+        startTreeFall(resIdx, fromX, fromZ, 0.f);
+        return 0;
+    }
+    if (actualKind == BERRY || actualKind == CROP) {
+        reAlive_[resIdx] = 0;
+        reAmount_[resIdx] = 0.f;
+        uint8_t type = actualKind == BERRY ? kBerry : kCrop;
+        clearCluster(static_cast<int>(reX_[resIdx]), static_cast<int>(reY_[resIdx]),
+                     static_cast<int>(reZ_[resIdx]), type);
+        return 0;
+    }
+    if (actualKind == ROCK || actualKind == ORE) {
         int sx = world_.sizeX(), sy = world_.sizeY(), sz = world_.sizeZ();
         int cx = static_cast<int>(reX_[resIdx]);
         int cz = static_cast<int>(reZ_[resIdx]);
         int baseY = static_cast<int>(reY_[resIdx]);
-        uint8_t block = kind == ORE ? kOre : kRock;
+        uint8_t block = actualKind == ORE ? kOre : kRock;
         int removed = 0;
         int yHi = std::min(sy - 2, baseY + 3);
         for (int y = yHi; y >= std::max(1, baseY); --y) {
@@ -445,10 +616,11 @@ void Simulation::harvestResource(int resIdx, int kind, float fromX, float fromZ)
         }
         reAmount_[resIdx] -= 1.f;
         if (reAmount_[resIdx] <= 0.f) reAlive_[resIdx] = 0;
-    } else {
-        reAmount_[resIdx] -= 1.f;
-        if (reAmount_[resIdx] <= 0.f) reAlive_[resIdx] = 0;
+        return 0;
     }
+    reAmount_[resIdx] -= 1.f;
+    if (reAmount_[resIdx] <= 0.f) reAlive_[resIdx] = 0;
+    return 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -711,6 +883,19 @@ int Simulation::createStockpile(int cx, int cz) {
             uint8_t b = world_.getBlockId(x, top, z);
             if (isLiquid(b)) continue;
             setBlockTracked(x, top, z, kStockpile);
+        }
+    }
+    // Bright yellow outline ringing the chosen 3x3 storage area (5x5 frame).
+    for (int dz = -2; dz <= 2; ++dz) {
+        for (int dx = -2; dx <= 2; ++dx) {
+            if (std::max(std::abs(dx), std::abs(dz)) != 2) continue;
+            int x = cx + dx, z = cz + dz;
+            if (x < 1 || x >= sx - 1 || z < 1 || z >= sz - 1) continue;
+            int top = world_.surfaceY(x, z);
+            if (top < 1 || top >= sy - 2) continue;
+            uint8_t b = world_.getBlockId(x, top, z);
+            if (isLiquid(b)) continue;
+            setBlockTracked(x, top, z, kStockBorder);
         }
     }
     refreshStockpileVisual(s);
@@ -979,11 +1164,101 @@ void Simulation::spawnGeneratedRocks() {
     }
 }
 
+void Simulation::decorateGeneratedBiomes() {
+    int sx = world_.sizeX(), sy = world_.sizeY(), sz = world_.sizeZ();
+    if (sx < 64 || sz < 64) return;
+
+    int spawned[3] = {0, 0, 0};
+    const int spawnCap = 12;
+    const int maxAttempts = std::min(14000, std::max(1600, (sx * sz) / 450));
+
+    for (int a = 0; a < maxAttempts; ++a) {
+        int x = 8 + static_cast<int>(rng_.nextFloat() * static_cast<float>(sx - 16));
+        int z = 8 + static_cast<int>(rng_.nextFloat() * static_cast<float>(sz - 16));
+        int top = world_.surfaceY(x, z);
+        if (top < 4 || top >= sy - 12) continue;
+        uint8_t tb = world_.getBlockId(x, top, z);
+        int biome = 0;
+        if (tb == kAsh || tb == kBasalt || tb == kMagma) biome = 1;
+        else if (tb == kFrost || tb == kIce) biome = 2;
+        else if (tb == kMud || tb == kMoss) biome = 3;
+        if (biome == 0) continue;
+
+        int by = top + 1;
+        if (!world_.isAir(x, by, z)) continue;
+
+        // --- Biome scenery props ---------------------------------------
+        float r = rng_.nextFloat();
+        if (biome == 1 && tb != kMagma && r < 0.16f) {
+            // Basalt column with an occasional glowing magma seam.
+            int h = 2 + rng_.nextInt(4);
+            for (int k = 0; k < h; ++k) {
+                if (by + k >= sy - 1) break;
+                world_.setBlockId(x, by + k, z, kBasalt);
+                if (k == h - 1 && rng_.nextFloat() < 0.35f) {
+                    world_.setBlockId(x, by + k + 1, z, kMagma);
+                }
+            }
+        } else if (biome == 2 && r < 0.18f) {
+            // Ice spire, thicker at the base and tapering to a point.
+            int h = 2 + rng_.nextInt(5);
+            for (int k = 0; k < h; ++k) {
+                int y = by + k;
+                if (y >= sy - 1) break;
+                world_.setBlockId(x, y, z, kIce);
+                if (k < 2) {
+                    int dx = (k == 0) ? 1 : 0;
+                    int dz = (k == 0) ? 0 : 1;
+                    for (int sgn = -1; sgn <= 1; sgn += 2) {
+                        int nx = x + dx * sgn, nz = z + dz * sgn;
+                        if (world_.inBounds(nx, y, nz) && world_.isAir(nx, y, nz)) {
+                            world_.setBlockId(nx, y, nz, kIce);
+                        }
+                    }
+                }
+            }
+        } else if (biome == 3 && r < 0.24f) {
+            // Reed clumps in shallow mire water/mud.
+            int h = 1 + rng_.nextInt(3);
+            for (int k = 0; k < h; ++k) {
+                if (world_.inBounds(x, by + k, z) && world_.isAir(x, by + k, z)) {
+                    world_.setBlockId(x, by + k, z, kReed);
+                }
+            }
+            for (int n = 0; n < 2; ++n) {
+                int ox = x + rng_.nextInt(3) - 1;
+                int oz = z + rng_.nextInt(3) - 1;
+                int ot = world_.surfaceY(ox, oz);
+                if (ot < 1 || ot >= sy - 4) continue;
+                uint8_t ob = world_.getBlockId(ox, ot, oz);
+                if ((ob == kMud || ob == kMoss) && world_.isAir(ox, ot + 1, oz)) {
+                    world_.setBlockId(ox, ot + 1, oz, kReed);
+                }
+            }
+        }
+
+        // --- Biome fauna ------------------------------------------------
+        if (tb != kMagma && r > 0.55f && r < 0.75f) {
+            int bi = biome - 1;
+            if (spawned[bi] < spawnCap && anCount_ < kMaxAnimals) {
+                int kind = biome == 1 ? EMBER_LIZARD
+                         : biome == 2 ? SNOW_HARE : MARSH_FROG;
+                int id = nextAnimalId_++;
+                if (addAnimal(id, kind, x + 0.5f, z + 0.5f,
+                              static_cast<float>(by)) >= 0) {
+                    ++spawned[bi];
+                }
+            }
+        }
+    }
+}
+
 bool Simulation::selectHouseSite(int& bx, int& bz) {
     float vcx, vcz;
     villageCenter(vcx, vcz);
     int sx = world_.sizeX(), sy = world_.sizeY(), sz = world_.sizeZ();
-    static constexpr float kRadii[6] = {16.f, 24.f, 32.f, 42.f, 54.f, 68.f};
+    const int half = kHouseHalf;
+    static constexpr float kRadii[6] = {20.f, 29.f, 39.f, 50.f, 62.f, 76.f};
     float a0 = rng_.nextFloat() * 6.2831855f;
     for (int ri = 0; ri < 6; ++ri) {
         float rad = kRadii[ri];
@@ -991,34 +1266,39 @@ bool Simulation::selectHouseSite(int& bx, int& bz) {
             float ang = a0 + static_cast<float>(k) * (6.2831855f / 16.f);
             int cx = static_cast<int>(std::lround(vcx + std::cos(ang) * rad));
             int cz = static_cast<int>(std::lround(vcz + std::sin(ang) * rad));
-            if (cx < 5 || cx >= sx - 5 || cz < 5 || cz >= sz - 5) continue;
+            if (cx < half + 4 || cx >= sx - half - 4 ||
+                cz < half + 4 || cz >= sz - half - 4) continue;
             int minH = 999, maxH = -1;
             bool ok = true;
-            for (int dz = -2; dz <= 2 && ok; ++dz) {
-                for (int dx = -2; dx <= 2; ++dx) {
+            for (int dz = -half - 1; dz <= half + 1 && ok; ++dz) {
+                for (int dx = -half - 1; dx <= half + 1; ++dx) {
                     int x = cx + dx, z = cz + dz;
                     int top = world_.surfaceY(x, z);
-                    if (top < 1 || top >= sy - 10) { ok = false; break; }
+                    if (top < 1 || top >= sy - 18) { ok = false; break; }
                     uint8_t b = world_.getBlockId(x, top, z);
                     if (!isSolid(b) || isLiquid(b) || isFoliage(b)) { ok = false; break; }
                     if (top < minH) minH = top;
                     if (top > maxH) maxH = top;
-                    if (maxH - minH > 2) { ok = false; break; }
+                    if (maxH - minH > 4) { ok = false; break; }
                 }
             }
             if (!ok) continue;
             bool near = false;
             for (int i = 0; i < spileCount_ && !near; ++i) {
-                if (std::abs(spileX_[i] - cx) <= 5 && std::abs(spileZ_[i] - cz) <= 5) near = true;
+                if (std::abs(spileX_[i] - cx) <= half + 4 &&
+                    std::abs(spileZ_[i] - cz) <= half + 4) near = true;
             }
             for (int i = 0; i < barnCount_ && !near; ++i) {
-                if (std::abs(barnX_[i] - cx) <= 6 && std::abs(barnZ_[i] - cz) <= 6) near = true;
+                if (std::abs(barnX_[i] - cx) <= half + 6 &&
+                    std::abs(barnZ_[i] - cz) <= half + 6) near = true;
             }
             for (int i = 0; i < houseCount_ && !near; ++i) {
-                if (std::abs(houseX_[i] - cx) <= 6 && std::abs(houseZ_[i] - cz) <= 6) near = true;
+                if (std::abs(houseX_[i] - cx) <= half * 2 + 3 &&
+                    std::abs(houseZ_[i] - cz) <= half * 2 + 3) near = true;
             }
             if (barnSitePending_ &&
-                std::abs(barnSiteX_ - cx) <= 6 && std::abs(barnSiteZ_ - cz) <= 6) continue;
+                std::abs(barnSiteX_ - cx) <= half + 6 &&
+                std::abs(barnSiteZ_ - cz) <= half + 6) continue;
             if (near) continue;
             bx = cx; bz = cz;
             return true;
@@ -1033,14 +1313,14 @@ bool Simulation::planNewHouse() {
     if (!selectHouseSite(bx, bz)) return false;
     int sy = world_.sizeY();
     int maxG = -1;
-    for (int dz = -2; dz <= 2; ++dz) {
-        for (int dx = -2; dx <= 2; ++dx) {
+    for (int dz = -kHouseHalf; dz <= kHouseHalf; ++dz) {
+        for (int dx = -kHouseHalf; dx <= kHouseHalf; ++dx) {
             int top = world_.surfaceY(bx + dx, bz + dz);
             if (top > maxG) maxG = top;
         }
     }
     int baseY = maxG + 1;
-    if (baseY + 6 >= sy) return false;
+    if (baseY + 16 >= sy) return false;
     int hi = houseCount_++;
     houseX_[hi] = bx; houseY_[hi] = baseY; houseZ_[hi] = bz;
     housePhase_[hi] = 0;
@@ -1054,69 +1334,119 @@ void Simulation::buildHousePhase(int hIdx) {
     int bx = houseX_[hIdx], bz = houseZ_[hIdx], baseY = houseY_[hIdx];
     int sy = world_.sizeY();
     int phase = housePhase_[hIdx];
+    const int half = kHouseHalf;
     auto put = [&](int x, int y, int z, uint8_t type) {
         if (y > 0 && y < sy - 1) setBlockTracked(x, y, z, type);
     };
     if (phase == 0) {
-        // Phase 1: stone foundation pad.
-        for (int dz = -2; dz <= 2; ++dz) {
-            for (int dx = -2; dx <= 2; ++dx) {
+        // Phase 1: raised 9x9 stone foundation with a dark border and porch step.
+        for (int dz = -half; dz <= half; ++dz) {
+            for (int dx = -half; dx <= half; ++dx) {
                 int x = bx + dx, z = bz + dz;
                 int g = world_.surfaceY(x, z);
                 if (g < 0) g = baseY - 1;
                 for (int y = g + 1; y < baseY; ++y) put(x, y, z, kRock);
-                put(x, baseY, z, kKeepStone);
+                bool edge = (std::abs(dx) == half || std::abs(dz) == half);
+                put(x, baseY, z, edge ? kStoneDark : kKeepStone);
             }
+        }
+        for (int dx = -2; dx <= 2; ++dx) {
+            put(bx + dx, baseY, bz + half + 1, kKeepStone);
         }
     } else if (phase == 1) {
-        // Phase 2: timber frame posts and beams.
-        for (int dz = -2; dz <= 2; dz += 4) {
-            for (int dx = -2; dx <= 2; dx += 4) {
-                for (int dy = 1; dy <= 3; ++dy) put(bx + dx, baseY + dy, bz + dz, kWoodDark);
+        // Phase 2: heavy timber frame: corner + mid posts and rim beams.
+        const int posts[8][2] = {
+            {-half, -half}, {0, -half}, {half, -half},
+            {-half, 0}, {half, 0},
+            {-half, half}, {0, half}, {half, half}
+        };
+        for (int p = 0; p < 8; ++p) {
+            for (int dy = 1; dy <= kHouseWallHeight; ++dy) {
+                put(bx + posts[p][0], baseY + dy, bz + posts[p][1], kWoodDark);
             }
         }
-        for (int d = -2; d <= 2; ++d) {
-            put(bx + d, baseY + 3, bz - 2, kWoodDark);
-            put(bx + d, baseY + 3, bz + 2, kWoodDark);
-            put(bx - 2, baseY + 3, bz + d, kWoodDark);
-            put(bx + 2, baseY + 3, bz + d, kWoodDark);
+        for (int d = -half; d <= half; ++d) {
+            put(bx + d, baseY + kHouseWallHeight, bz - half, kWoodDark);
+            put(bx + d, baseY + kHouseWallHeight, bz + half, kWoodDark);
+            put(bx - half, baseY + kHouseWallHeight, bz + d, kWoodDark);
+            put(bx + half, baseY + kHouseWallHeight, bz + d, kWoodDark);
+        }
+        // Corner knee braces under the rim beams.
+        for (int sx2 = -1; sx2 <= 1; sx2 += 2) {
+            for (int sz2 = -1; sz2 <= 1; sz2 += 2) {
+                put(bx + sx2 * (half - 1), baseY + kHouseWallHeight - 1,
+                    bz + sz2 * half, kWoodDark);
+                put(bx + sx2 * half, baseY + kHouseWallHeight - 1,
+                    bz + sz2 * (half - 1), kWoodDark);
+            }
         }
     } else if (phase == 2) {
-        // Phase 3: walls with a doorway on the +Z side.
-        for (int dz = -2; dz <= 2; ++dz) {
-            for (int dx = -2; dx <= 2; ++dx) {
-                if (std::abs(dx) != 2 && std::abs(dz) != 2) continue;
-                bool doorway = (dz == 2 && dx == 0);
-                for (int dy = 1; dy <= 3; ++dy) {
-                    if (doorway && dy <= 2) continue;
-                    put(bx + dx, baseY + dy, bz + dz, kHutWall);
+        // Phase 3: plank walls with front doorway and dark glass windows.
+        for (int dz = -half; dz <= half; ++dz) {
+            for (int dx = -half; dx <= half; ++dx) {
+                bool edge = (std::abs(dx) == half || std::abs(dz) == half);
+                if (!edge) continue;
+                bool corner = (std::abs(dx) == half && std::abs(dz) == half);
+                bool midPost = (dx == 0 && std::abs(dz) == half) ||
+                               (dz == 0 && std::abs(dx) == half);
+                if (corner || midPost) continue;
+                bool doorway = (dz == half && dx >= -1 && dx <= 1);
+                bool frontWindow = (dz == half && (dx == -3 || dx == 3));
+                bool sideWindow = (std::abs(dx) == half && (dz == -2 || dz == 2));
+                for (int dy = 1; dy <= kHouseWallHeight - 1; ++dy) {
+                    if (doorway && dy <= 3) continue;
+                    uint8_t mat = kHutWall;
+                    if ((frontWindow || sideWindow) && (dy == 2 || dy == 3)) {
+                        mat = kKeepRoof; // dark glazed window pane
+                    }
+                    put(bx + dx, baseY + dy, bz + dz, mat);
                 }
             }
         }
     } else if (phase == 3) {
-        // Phase 4: stepped roof.
-        for (int dz = -2; dz <= 2; ++dz) {
-            for (int dx = -2; dx <= 2; ++dx) {
-                put(bx + dx, baseY + 4, bz + dz, kHutRoof);
-            }
-        }
-        for (int dz = -1; dz <= 1; ++dz) {
-            for (int dx = -1; dx <= 1; ++dx) {
-                put(bx + dx, baseY + 5, bz + dz, kHutRoof);
+        // Phase 4: six-tier stepped roof with a generous eave overhang.
+        const int roofBase = baseY + kHouseWallHeight + 1;
+        for (int layer = 0; layer <= 5; ++layer) {
+            int hr = half + 1 - layer; // 5,4,3,2,1,0
+            int y = roofBase + layer;
+            uint8_t mat = (layer == 0 && (hr == half + 1)) ? kHutRoof : kHutRoof;
+            for (int dz = -hr; dz <= hr; ++dz) {
+                for (int dx = -hr; dx <= hr; ++dx) {
+                    // Keep the outer eave edge dark timber-trimmed.
+                    bool trim = (std::max(std::abs(dx), std::abs(dz)) == hr) &&
+                                layer == 0;
+                    put(bx + dx, y, bz + dz, trim ? kWoodDark : mat);
+                }
             }
         }
     } else if (phase == 4) {
-        // Phase 5: door frame, hearth and ore corner inlays.
-        put(bx - 1, baseY + 1, bz + 2, kWoodDark);
-        put(bx + 1, baseY + 1, bz + 2, kWoodDark);
-        put(bx, baseY + 3, bz + 2, kWoodDark);
-        for (int dz = -2; dz <= 2; dz += 4) {
-            for (int dx = -2; dx <= 2; dx += 4) {
-                put(bx + dx, baseY + 1, bz + dz, kOre);
+        // Phase 5: door frame, front awning, chimney, lanterns, ore inlays.
+        for (int dy = 1; dy <= 3; ++dy) {
+            put(bx - 1, baseY + dy, bz + half, kWoodDark);
+            put(bx + 1, baseY + dy, bz + half, kWoodDark);
+        }
+        for (int dx = -1; dx <= 1; ++dx) {
+            put(bx + dx, baseY + 4, bz + half, kWoodDark);
+        }
+        // Front awning over the door.
+        for (int dx = -2; dx <= 2; ++dx) {
+            put(bx + dx, baseY + 5, bz + half + 1, kHutRoof);
+        }
+        // Stone chimney rising through the roof with a glowing vent.
+        for (int dy = kHouseWallHeight; dy <= 12; ++dy) {
+            put(bx + 3, baseY + dy, bz - 3,
+                dy == 12 ? kStoneDark : kKeepStone);
+        }
+        put(bx + 3, baseY + 13, bz - 3, kEmber);
+        // Ore corner inlays on the foundation.
+        for (int sx2 = -1; sx2 <= 1; sx2 += 2) {
+            for (int sz2 = -1; sz2 <= 1; sz2 += 2) {
+                put(bx + sx2 * half, baseY, bz + sz2 * half, kOre);
             }
         }
-        put(bx, baseY + 1, bz, kKeepStone);
-        put(bx, baseY + 2, bz, kOre);
+        // Latern blocks flanking the doorway.
+        put(bx - 2, baseY + 3, bz + half, kEmber);
+        put(bx + 2, baseY + 3, bz + half, kEmber);
     }
     awardXp(25);
 }
@@ -1142,14 +1472,11 @@ void Simulation::completeHouse(int hIdx) {
 }
 
 void Simulation::advanceHousePhases(int hIdx) {
-    static const int kReqWood[5] = {0, 6, 14, 20, 20};
-    static const int kReqRock[5] = {4, 4, 4, 4, 6};
-    static const int kReqOre[5]  = {0, 0, 0, 0, 2};
     while (hIdx >= 0 && hIdx < houseCount_ && housePhase_[hIdx] < 5) {
         int p = housePhase_[hIdx];
-        if (houseWood_[hIdx] < kReqWood[p] ||
-            houseRock_[hIdx] < kReqRock[p] ||
-            houseOre_[hIdx] < kReqOre[p]) break;
+        if (houseWood_[hIdx] < kHouseReqWood[p] ||
+            houseRock_[hIdx] < kHouseReqRock[p] ||
+            houseOre_[hIdx] < kHouseReqOre[p]) break;
         buildHousePhase(hIdx);
         housePhase_[hIdx] = p + 1;
         if (housePhase_[hIdx] >= 5) completeHouse(hIdx);
@@ -1695,7 +2022,7 @@ void Simulation::rebuildSpatialGrids() {
         if (!reAlive_[i]) continue;
         int kind = reKind_[i];
         if (kind == BERRY || kind == CROP) foodGrid_.add(reX_[i], reZ_[i], i);
-        else if (kind == TREE) treeGrid_.add(reX_[i], reZ_[i], i);
+        else if (kind == TREE || kind == WOOD) treeGrid_.add(reX_[i], reZ_[i], i);
     }
     for (int i = 0; i < eggCount_; ++i) {
         eggGrid_->add(eggX_[i], eggZ_[i], i);
@@ -1866,6 +2193,8 @@ void Simulation::updateAnimal(int i, float dt, float centerX, float centerZ,
     float baseSpeed;
     if (state == FLEE) {
         if (kind == RABBIT) baseSpeed = 55.2f;
+        else if (kind == SNOW_HARE) baseSpeed = 57.6f;
+        else if (kind == MARSH_FROG) baseSpeed = 38.4f;
         else if (kind == CAMEL) baseSpeed = 36.f;
         else if (kind == CHICKEN) baseSpeed = 30.f;
         else baseSpeed = isHerb ? 45.6f : 38.4f;
@@ -1877,6 +2206,9 @@ void Simulation::updateAnimal(int i, float dt, float centerX, float centerZ,
         baseSpeed = 2.4f;
     } else {
         if (kind == RABBIT) baseSpeed = 20.4f;
+        else if (kind == SNOW_HARE) baseSpeed = 21.6f;
+        else if (kind == MARSH_FROG) baseSpeed = 15.f;
+        else if (kind == EMBER_LIZARD) baseSpeed = 14.4f;
         else if (kind == CAMEL) baseSpeed = 12.6f;
         else if (kind == CHICKEN) baseSpeed = 12.f;
         else if (kind == COW) baseSpeed = 13.8f;
@@ -1946,11 +2278,11 @@ void Simulation::updateVillager(int i, float dt, float centerX, float centerZ,
     thirst = std::max(0.f, thirst - dt * kHumanThirstDecayPerSec);
     energy = std::max(0.f, energy - dt * 0.008f);
     if (hunger <= 0.f) {
-        health = std::max(0.f, health - dt * 0.03f);
+        health = std::max(0.f, health - dt * kHumanStarveDamagePerSec);
         if (health <= 0.f) deathCause = 1;
     }
     if (thirst <= 0.f) {
-        health = std::max(0.f, health - dt * 0.04f);
+        health = std::max(0.f, health - dt * kHumanDehydrateDamagePerSec);
         if (health <= 0.f && deathCause == 0) deathCause = 2;
     }
     // Predators that catch a fleeing human wound them.
@@ -2154,11 +2486,15 @@ void Simulation::updateVillager(int i, float dt, float centerX, float centerZ,
 
     // 3) DEPOSIT_RESOURCES: haul full/surplus carry to Barn then stockpile.
     if (!handled) {
+        // Humans mid-run to a house keep their load: diverting them back to a
+        // stockpile whenever the village wood reserve is full starves house
+        // construction of the wood they just picked up.
+        bool houseBound = state == H_BUILD_HOUSE;
         bool carryFull = carryTotal() >= kCarryCapacity;
         bool carrySurplus = ((carryApple + carryMeat) > 0 && hunger >= kHungerSatisfied) ||
                             (carryWood > 0 && totalStoredWood() >= kWoodReserveTarget);
-        bool wantDeposit = carryFull || carrySurplus ||
-                           (state == H_DEPOSIT && carryTotal() > 0);
+        bool wantDeposit = (state == H_DEPOSIT && carryTotal() > 0) ||
+                           (!houseBound && (carryFull || carrySurplus));
         if (wantDeposit && carryTotal() > 0) {
             // Pure food loads go into a completed house's pantry first.
             bool onlyFood = carryWood == 0 && carryRock == 0 && carryOre == 0 &&
@@ -2214,8 +2550,16 @@ void Simulation::updateVillager(int i, float dt, float centerX, float centerZ,
                             carryApple -= ta;
                             carryMeat -= (takeF - ta);
                         }
+                        room -= takeF;
+                        // Rock and ore must withdraw too: leaving them in the
+                        // carry wedges the human in H_DEPOSIT forever.
+                        int takeR = std::min(carryRock, room);
+                        room -= takeR;
+                        int takeO = std::min(carryOre, room);
                         carryWood -= takeW;
-                        storageAdd(sb, si, takeW, takeF);
+                        carryRock -= takeR;
+                        carryOre -= takeO;
+                        storageAdd(sb, si, takeW, takeF, takeR, takeO);
                     }
                     if (carryTotal() == 0) state = H_ROAM;
                 }
@@ -2276,9 +2620,6 @@ void Simulation::updateVillager(int i, float dt, float centerX, float centerZ,
     //     site. Materials come from storage first (stockpile priority) or are
     //     gathered from the world (trees for wood, rock/ore outcrops for stone).
     if (!handled) {
-        static const int kReqWood[5] = {0, 6, 14, 20, 20};
-        static const int kReqRock[5] = {4, 4, 4, 4, 6};
-        static const int kReqOre[5]  = {0, 0, 0, 0, 2};
         int buildHouse = -1;
         for (int hi = 0; hi < houseCount_; ++hi) {
             if (housePhase_[hi] < 5) { buildHouse = hi; break; }
@@ -2291,9 +2632,9 @@ void Simulation::updateVillager(int i, float dt, float centerX, float centerZ,
             housePhase_[buildHouse] < 5) {
             int p = housePhase_[buildHouse];
             int needKind = 0; // 1 wood, 2 rock, 3 ore
-            if (houseOre_[buildHouse] < kReqOre[p]) needKind = 3;
-            else if (houseRock_[buildHouse] < kReqRock[p]) needKind = 2;
-            else if (houseWood_[buildHouse] < kReqWood[p]) needKind = 1;
+            if (houseOre_[buildHouse] < kHouseReqOre[p]) needKind = 3;
+            else if (houseRock_[buildHouse] < kHouseReqRock[p]) needKind = 2;
+            else if (houseWood_[buildHouse] < kHouseReqWood[p]) needKind = 1;
             if (needKind != 0) {
                 float htx = houseX_[buildHouse] + 0.5f;
                 float htz = houseZ_[buildHouse] + 0.5f;
@@ -2306,9 +2647,9 @@ void Simulation::updateVillager(int i, float dt, float centerX, float centerZ,
                     targetZ = htz;
                     targetId = 2000 + buildHouse;
                     if (reached(x, z, targetX, targetZ, 6.0f)) {
-                        int missing = needKind == 1 ? (kReqWood[p] - houseWood_[buildHouse])
-                                    : needKind == 2 ? (kReqRock[p] - houseRock_[buildHouse])
-                                                    : (kReqOre[p] - houseOre_[buildHouse]);
+                        int missing = needKind == 1 ? (kHouseReqWood[p] - houseWood_[buildHouse])
+                                    : needKind == 2 ? (kHouseReqRock[p] - houseRock_[buildHouse])
+                                                    : (kHouseReqOre[p] - houseOre_[buildHouse]);
                         int give = std::min(std::max(0, missing), have);
                         if (give > 0) {
                             if (needKind == 1) {
@@ -2353,8 +2694,10 @@ void Simulation::updateVillager(int i, float dt, float centerX, float centerZ,
                             targetId = ri;
                             if (reached(x, z, targetX, targetZ, 14.4f) &&
                                 gatherTimer <= 0.f && carryTotal() < kCarryCapacity) {
-                                harvestResource(ri, TREE, x, z);
-                                if (carryTotal() < kCarryCapacity) ++carryWood;
+                                int woodYield = harvestResource(ri, TREE, x, z);
+                                if (woodYield > 0) {
+                                    carryWood = std::min(240, carryWood + woodYield);
+                                }
                                 gatherTimer = 1.05f;
                             }
                         }
@@ -2399,8 +2742,10 @@ void Simulation::updateVillager(int i, float dt, float centerX, float centerZ,
                 targetId = ri;
                 if (reached(x, z, targetX, targetZ, 14.4f) &&
                     gatherTimer <= 0.f && carryTotal() < kCarryCapacity) {
-                    harvestResource(ri, TREE, x, z);
-                    if (carryTotal() < kCarryCapacity) ++carryWood;
+                    int woodYield = harvestResource(ri, TREE, x, z);
+                    if (woodYield > 0) {
+                        carryWood = std::min(240, carryWood + woodYield);
+                    }
                     gatherTimer = 1.05f;
                     bool felled = !reAlive_[ri] || reAmount_[ri] <= 0.f;
                     if (felled && carryTotal() > 0) {
@@ -3551,6 +3896,9 @@ void Simulation::tickOnce(float dt) {
             dropAcorns(i);
         }
     }
+
+    // Advance any felled trees still tipping over; landing spawns log piles.
+    updateFallingTrees(dt);
 
     // Grass front: each mature grass cell has a 50% chance to cover a
     // bordering exposed dirt column (staggered budget per AI tick).

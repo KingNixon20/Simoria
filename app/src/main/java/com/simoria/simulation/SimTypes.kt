@@ -61,12 +61,19 @@ object SimTypes {
         // Cows mature in 3 in-game days; mating cooldown is wall-clock 30 min.
         COW("COW", true, true, 360f, 5400f, 22f, 1800f, 150f),
         PIG("PIG", true, true, 22f, 110f, 9f, 18f, 100f),
+        // Biome fauna (wild): Ember Wastes, Frozen Reach, Mire.
+        EMBER_LIZARD("LIZARD", false, true, 0f, 0f, 0f, 0f, 0f),
+        SNOW_HARE("HARE", false, true, 0f, 0f, 0f, 0f, 0f),
+        MARSH_FROG("FROG", false, true, 0f, 0f, 0f, 0f, 0f),
         // Snapshot-only visual kind for persistent egg entities.
         EGG("EGG", false, true, 0f, 0f, 0f, 0f, 0f);
 
         companion object {
-            /** Species offered in the create-mode animal sub-palette. */
+            /** Farm species offered in the create-mode animal sub-palette. */
             val farmAnimals: List<AnimalKind> = listOf(SHEEP, COW, PIG, CHICKEN)
+            /** Wild biome fauna offered alongside the farm species. */
+            val biomeAnimals: List<AnimalKind> = listOf(EMBER_LIZARD, SNOW_HARE, MARSH_FROG)
+            val placeableAnimals: List<AnimalKind> = farmAnimals + biomeAnimals
         }
     }
 
@@ -138,6 +145,20 @@ object SimTypes {
         var growth: Float = 1f
     )
 
+    /** A felled tree caught mid-fall for the tilt animation. */
+    class FallingTreeSnapshot(
+        var x: Float = 0f,
+        var y: Float = 0f,
+        var z: Float = 0f,
+        /** Fall direction in radians (unit vector cos/sin). */
+        var yaw: Float = 0f,
+        /** 0 = upright, 1 = landed. */
+        var progress: Float = 0f,
+        var trunkH: Float = 0f,
+        var style: Int = 3,
+        var canopyR: Float = 0f
+    )
+
     class ParticleSnapshot(
         var x: Float = 0f,
         var y: Float = 0f,
@@ -170,6 +191,7 @@ object SimTypes {
         var dayTint: DayTint = DayTint(),
         var villagers: List<VillagerSnapshot> = emptyList(),
         var animals: List<AnimalSnapshot> = emptyList(),
+        var fallingTrees: List<FallingTreeSnapshot> = emptyList(),
         var particles: List<ParticleSnapshot> = emptyList(),
         var campfires: List<Vec3> = emptyList(),
         var treesAlive: Int = 0,

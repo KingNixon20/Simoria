@@ -76,10 +76,23 @@ enum class BlockType(
     STOCK_WOOD(42, 0xFFA8764A.toInt()),
     STOCK_FOOD(43, 0xFFD8B84E.toInt()),
     ORE(44, 0xFF7C8FA6.toInt()),
-    GRAVE(45, 0xFF8B9096.toInt());
+    GRAVE(45, 0xFF8B9096.toInt()),
+
+    // New biome terrain palette: Ember Wastes, Frozen Reach, Mire.
+    BASALT(46, 0xFF3B3A42.toInt(), isTerrain = true),
+    ASH(47, 0xFF8A807A.toInt(), isTerrain = true),
+    MAGMA(48, 0xFFF2642A.toInt(), isTerrain = true, emitsLight = 1.15f),
+    ICE(49, 0xFFA8DCF2.toInt(), isTerrain = true),
+    FROST(50, 0xFFD8ECF7.toInt(), isTerrain = true),
+    MUD(51, 0xFF5E4A38.toInt(), isTerrain = true),
+    MOSS(52, 0xFF3F7A45.toInt(), isTerrain = true),
+    REED(53, 0xFF7FA65A.toInt(), isFoliage = true),
+    // Bright yellow outline marking a chosen storage area.
+    STOCK_BORDER(54, 0xFFF7D53C.toInt(), isTerrain = true, emitsLight = 0.35f),
+    LOG(55, 0xFF9A6A3E.toInt());
 
     companion object {
-        private val byId: Array<BlockType?> = arrayOfNulls<BlockType>(48).also { arr ->
+        private val byId: Array<BlockType?> = arrayOfNulls<BlockType>(64).also { arr ->
             entries.forEach { arr[it.id] = it }
         }
 

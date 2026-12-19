@@ -190,6 +190,7 @@ class EcosystemSimulation(
     private val cachedDayTint = DayTint()
     private val snapVillagers = SimTypes.PooledList { VillagerSnapshot() }
     private val snapAnimals = SimTypes.PooledList { AnimalSnapshot() }
+    private val snapFalling = SimTypes.PooledList { SimTypes.FallingTreeSnapshot() }
     private val snapParticles = SimTypes.PooledList { ParticleSnapshot() }
     private val renderSnapshot = SimSnapshot(dayTint = cachedDayTint)
     private var campfireList: List<Vec3> = emptyList()
@@ -764,6 +765,23 @@ class EcosystemSimulation(
             off += NativeSim.ANIMAL_STRIDE_FLOATS * 4
         }
 
+        val nFalling = frameBuffer.getInt(NativeSim.H_FALLING)
+            .coerceIn(0, NativeSim.FALLING_MAX)
+        snapFalling.clearCount()
+        off = NativeSim.FALLING_OFFSET
+        for (i in 0 until nFalling) {
+            val ft = snapFalling.next()
+            ft.x = frameBuffer.getFloat(off + 0)
+            ft.y = frameBuffer.getFloat(off + 4)
+            ft.z = frameBuffer.getFloat(off + 8)
+            ft.yaw = frameBuffer.getFloat(off + 12)
+            ft.progress = frameBuffer.getFloat(off + 16)
+            ft.trunkH = frameBuffer.getFloat(off + 20)
+            ft.style = frameBuffer.getFloat(off + 24).toInt()
+            ft.canopyR = frameBuffer.getFloat(off + 28)
+            off += NativeSim.FALLING_STRIDE_FLOATS * 4
+        }
+
         val nParticles = frameBuffer.getInt(NativeSim.H_PARTICLES)
         snapParticles.clearCount()
         off = NativeSim.PARTICLES_OFFSET
@@ -803,6 +821,7 @@ class EcosystemSimulation(
         snap.dayTint = tint
         snap.villagers = snapVillagers
         snap.animals = snapAnimals
+        snap.fallingTrees = snapFalling
         snap.particles = snapParticles
         snap.campfires = campfireList
         snap.treesAlive = hudTreesValue

@@ -369,6 +369,217 @@ int main() {
         check(animals == kMaxChickens, "chicken population capped at 20");
     }
 
+    // 9) Human thirst/hunger drain is slow enough for multi-minute survival.
+    {
+        Simulation humanSim(4242ULL, 256, 96, 256, false);
+        humanSim.enqueuePlaceObject(HUMAN, 128.f, 128.f, 2.f, -1);
+        humanSim.drainCommands();
+        FrameView hf;
+        hf.reload(humanSim);
+        check(hf.get<int32_t>(68) == 1, "human spawned for survival test");
+        for (int i = 0; i < 4000; ++i) humanSim.advance(0.05f); // 200 sim seconds
+        hf.reload(humanSim);
+        check(hf.get<int32_t>(68) == 1, "human still alive at 200s without water");
+        // Villager 0 record starts at VILLAGERS_OFFSET (192). Hunger @ +24, thirst @ +44.
+        float hunger = hf.get<float>(kFrameVillagersOffset + 24);
+        float thirst = hf.get<float>(kFrameVillagersOffset + 44);
+        float health = hf.get<float>(kFrameVillagersOffset + 32);
+        std::printf("human survival at 200s: hunger=%.1f thirst=%.1f health=%.2f\n",
+                    hunger, thirst, health);
+        check(thirst > 5.f, "thirst drains slowly (still positive at 200s)");
+        check(hunger > 20.f, "hunger drains slowly (still well fed at 200s)");
+        check(health > 0.95f, "no health loss while thirst/hunger remain");
+    }
+
+    // 10) Biomes: taller mountains, 3 new biome terrains, fauna and elements.
+    {
+        Simulation bio(55ULL, 512, 128, 512, false);
+        bio.enqueueGenerateTerrain();
+        bio.drainCommands();
+        for (int i = 0; i < 2; ++i) bio.advance(0.05f);
+        std::vector<int16_t> hs(512 * 512), ts(512 * 512);
+        bio.downloadColumnMaps(hs.data(), ts.data(), 0, 512 * 512);
+        int hmax = 0;
+        for (int i = 0; i < 512 * 512; ++i) if (hs[i] > hmax) hmax = hs[i];
+
+        long counts[54] = {0};
+        int totalChunks = bio.terrainChunkCount();
+        std::vector<uint8_t> rec(8 + kChunkVolume);
+        for (int ord = 0; ord < totalChunks; ++ord) {
+            if (bio.downloadTerrainChunks(rec.data(), ord, 1) != 1) break;
+            for (int i = 8; i < 8 + kChunkVolume; ++i) {
+                uint8_t b = rec[i];
+                if (b < 54) ++counts[b];
+            }
+        }
+        long emberBlocks = counts[kAsh] + counts[kBasalt] + counts[kMagma];
+        long frozenBlocks = counts[kFrost] + counts[kIce];
+        long mireBlocks = counts[kMud] + counts[kMoss];
+        std::printf("biomes: hmax=%d ember=%ld frozen=%ld mire=%ld reed=%ld\n",
+                    hmax, emberBlocks, frozenBlocks, mireBlocks, counts[kReed]);
+        check(hmax >= 95, "mountains are taller in the taller world");
+        check(emberBlocks > 0, "Ember Wastes biome generated (ash/basalt/magma)");
+        check(frozenBlocks > 0, "Frozen Reach biome generated (frost/ice)");
+        check(mireBlocks > 0, "Mire biome generated (mud/moss)");
+
+        FrameView bf;
+        bf.reload(bio);
+        int nAnimals = bf.get<int32_t>(72);
+        int kindCounts[ANIMAL_KIND_COUNT] = {0};
+        for (int i = 0; i < nAnimals && i < kFrameAnimalCap; ++i) {
+            int kd = bf.get<int32_t>(kFrameAnimalsOffset + i * kAnimalStride * 4 + 4);
+            if (kd >= 0 && kd < ANIMAL_KIND_COUNT) ++kindCounts[kd];
+        }
+        std::printf("biome fauna: n=%d lizard=%d hare=%d frog=%d\n", nAnimals,
+                    kindCounts[EMBER_LIZARD], kindCounts[SNOW_HARE],
+                    kindCounts[MARSH_FROG]);
+        check(kindCounts[EMBER_LIZARD] > 0, "Ember Wastes spawns fauna");
+        check(kindCounts[SNOW_HARE] > 0, "Frozen Reach spawns fauna");
+        check(kindCounts[MARSH_FROG] > 0, "Mire spawns fauna");
+    }
+
+    // 11) New biome elements deposit their terrain blocks.
+    {
+        Simulation elem(1212ULL, 512, 96, 512, false);
+        elem.enqueueSpawnElement(ASH_ELEM, 120.f, 120.f, 2.f, 0.f, 5);
+        elem.enqueueSpawnElement(SNOW_ELEM, 260.f, 260.f, 2.f, 0.f, 5);
+        elem.enqueueSpawnElement(MUD_ELEM, 400.f, 400.f, 2.f, 0.f, 5);
+        elem.drainCommands();
+        for (int i = 0; i < 200; ++i) elem.advance(0.05f);
+        long counts[54] = {0};
+        std::vector<uint8_t> rec(8 + kChunkVolume);
+        int totalChunks = elem.terrainChunkCount();
+        for (int ord = 0; ord < totalChunks; ++ord) {
+            if (elem.downloadTerrainChunks(rec.data(), ord, 1) != 1) break;
+            for (int i = 8; i < 8 + kChunkVolume; ++i) {
+                uint8_t b = rec[i];
+                if (b < 54) ++counts[b];
+            }
+        }
+        std::printf("element deposits: ash=%ld magma=%ld frost=%ld ice=%ld mud=%ld moss=%ld\n",
+                    counts[kAsh], counts[kMagma], counts[kFrost], counts[kIce],
+                    counts[kMud], counts[kMoss]);
+        check(counts[kAsh] > 0 && counts[kMagma] > 0, "ASH element deposits ash + magma");
+        check(counts[kFrost] > 0 && counts[kIce] > 0, "SNOW element deposits frost + ice");
+        check(counts[kMud] > 0 && counts[kMoss] > 0, "MUD element deposits mud + moss");
+    }
+
+
+    // 13) Storage areas are outlined with a bright yellow border.
+    {
+        Simulation stock(3131ULL, 256, 96, 256, false);
+        stock.enqueuePlaceObject(HUMAN, 128.f, 128.f, 2.f, -1);
+        stock.drainCommands();
+        for (int i = 0; i < 20; ++i) stock.advance(0.05f);
+
+        long stockPad = 0, border = 0;
+        std::vector<uint8_t> rec(8 + kChunkVolume);
+        int totalChunks = stock.terrainChunkCount();
+        for (int ord = 0; ord < totalChunks; ++ord) {
+            if (stock.downloadTerrainChunks(rec.data(), ord, 1) != 1) break;
+            for (int i = 8; i < 8 + kChunkVolume; ++i) {
+                if (rec[i] == kStockpile) ++stockPad;
+                else if (rec[i] == kStockBorder) ++border;
+            }
+        }
+        std::printf("storage outline: pad=%ld border=%ld\n", stockPad, border);
+        check(stockPad > 0, "stockpile pad created near human camp");
+        check(border > 0, "storage area outlined with yellow border");
+    }
+
+    // 14) Chopping a tree makes it fall over and drop many logs at once.
+    {
+        Simulation fell(4242ULL, 256, 96, 256, false);
+        for (int z = 90; z <= 170; ++z) {
+            for (int x = 90; x <= 170; ++x) fell.setBlockImmediate(x, 1, z, kDirt);
+        }
+        // Plant one sapling and let it grow to a mature tree.
+        fell.enqueuePlaceObject(SAPLING, 130.f, 130.f, 2.f, -1);
+        fell.drainCommands();
+        for (int i = 0; i < 1200; ++i) fell.advance(0.05f); // ~60s growth
+
+        // Place a human nearby so it starts chopping the mature tree.
+        fell.enqueuePlaceObject(HUMAN, 138.f, 138.f, 2.f, -1);
+        fell.drainCommands();
+
+        bool sawFalling = false;
+        long logs = 0;
+        for (int i = 0; i < 2400; ++i) { // up to 120s to chop + fall + drop
+            fell.advance(0.05f);
+            FrameView ff;
+            ff.reload(fell);
+            if (ff.get<int32_t>(184) > 0) sawFalling = true;
+
+            if ((i % 20) == 0) {
+                std::vector<uint8_t> rec(8 + kChunkVolume);
+                logs = 0;
+                int totalChunks = fell.terrainChunkCount();
+                for (int ord = 0; ord < totalChunks; ++ord) {
+                    if (fell.downloadTerrainChunks(rec.data(), ord, 1) != 1) break;
+                    for (int j = 8; j < 8 + kChunkVolume; ++j) {
+                        if (rec[j] == kLog) ++logs;
+                    }
+                }
+                if (logs > 0 && sawFalling) break;
+            }
+        }
+        std::printf("tree fall: fallingAnim=%d logs=%ld\n", sawFalling ? 1 : 0, logs);
+        check(sawFalling, "felling tree plays a fall animation");
+        check(logs >= 10, "fallen tree drops many logs along the drop spot");
+    }
+
+    // 15) Humans build a larger detailed house (9x9 foundation + tall roof).
+    {
+        Simulation houseSim(7777ULL, 512, 96, 512, false);
+        // Generated terrain scatters rock/ore outcrops the builders can mine.
+        houseSim.enqueueGenerateTerrain();
+        houseSim.drainCommands();
+        for (int i = 0; i < 2; ++i) houseSim.advance(0.05f);
+        for (int i = 0; i < 5; ++i) {
+            houseSim.enqueuePlaceObject(HUMAN, 240.f + (i * 18.f), 240.f, 2.f, -1);
+        }
+        for (int i = 0; i < 12; ++i) {
+            houseSim.enqueuePlaceObject(SAPLING, 180.f + (i % 4) * 20.f,
+                                        190.f + (i / 4) * 20.f, 2.f, -1);
+        }
+        houseSim.enqueueSpawnElement(WATER_ELEM, 300.f, 290.f, 10.f, 1.f, 6);
+        houseSim.enqueueInteract(430.f, 430.f); // create berry clusters far away
+        houseSim.drainCommands();
+        for (int i = 0; i < 24000; ++i) {
+            houseSim.advance(0.05f);
+            if ((i % 4000) == 0) {
+                FrameView hf;
+                hf.reload(houseSim);
+                std::printf("  house build t=%ds villagers=%d houses=%d phase=%d\n",
+                            i / 20, hf.get<int32_t>(68), houseSim.houseTotal(),
+                            houseSim.houseStage(0));
+            }
+        }
+
+        int houses = houseSim.houseTotal();
+        long keepStone = 0, hutWall = 0, hutRoof = 0, woodDark = 0, ember = 0;
+        std::vector<uint8_t> rec(8 + kChunkVolume);
+        int totalChunks = houseSim.terrainChunkCount();
+        for (int ord = 0; ord < totalChunks; ++ord) {
+            if (houseSim.downloadTerrainChunks(rec.data(), ord, 1) != 1) break;
+            for (int j = 8; j < 8 + kChunkVolume; ++j) {
+                uint8_t b = rec[j];
+                if (b == kKeepStone) ++keepStone;
+                else if (b == kHutWall) ++hutWall;
+                else if (b == kHutRoof) ++hutRoof;
+                else if (b == kWoodDark) ++woodDark;
+                else if (b == kEmber) ++ember;
+            }
+        }
+        std::printf("house: count=%d keep=%ld wall=%ld roof=%ld wood=%ld ember=%ld\n",
+                    houses, keepStone, hutWall, hutRoof, woodDark, ember);
+        check(houses >= 1, "humans planned and built a house");
+        check(keepStone > 40, "house foundation is large (9x9 keep-stone pad)");
+        check(hutRoof > 80, "house has a large stepped roof");
+        check(woodDark > 20, "house has detailed timber framing");
+        check(ember > 0, "house detail includes glowing lantern/chimney blocks");
+    }
+
     if (failures == 0) {
         std::printf("ALL HOST TESTS PASSED\n");
         return 0;

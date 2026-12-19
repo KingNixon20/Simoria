@@ -66,7 +66,11 @@ constexpr float kGrassRegrowNearWaterSeconds = 20.f;
 constexpr int kMaxStockpiles = 32;
 constexpr int kMaxBarns = 8;
 constexpr int kMaxHouses = 8;
-constexpr int kHouseFoodCapacity = 32;
+constexpr int kHouseFoodCapacity = 40;
+constexpr int kHouseHalf = 4;        // house footprint ±4 => 9x9
+constexpr int kHouseWallHeight = 5;  // wall height above foundation
+constexpr int kMaxFallingTrees = 12;
+constexpr float kTreeFallDuration = 1.5f;
 constexpr int kMaxRockNodes = 96; // generated rock/ore outcrops
 constexpr int kCarryCapacity = 8;      // total wood + apples + meat per human
 constexpr int kStockpileCapacity = 16; // total units per ground stockpile
@@ -77,8 +81,12 @@ constexpr float kThirstCritical = 35.f;
 constexpr float kThirstSatisfied = 92.f;
 constexpr float kHungerCritical = 35.f;
 constexpr float kHungerSatisfied = 92.f;
-constexpr float kHumanHungerDecayPerSec = 0.75f;
-constexpr float kHumanThirstDecayPerSec = 1.05f;
+// Slow survival drain: a human now lasts several in-game hours on a full
+// stomach/water skin before starving or dehydrating.
+constexpr float kHumanHungerDecayPerSec = 0.22f;
+constexpr float kHumanThirstDecayPerSec = 0.30f;
+constexpr float kHumanStarveDamagePerSec = 0.012f;
+constexpr float kHumanDehydrateDamagePerSec = 0.015f;
 constexpr float kBarnBuildSeconds = 4.f;
 constexpr float kHumanDrinkRatePerSec = 55.f;
 constexpr float kHumanEatAppleRestore = 42.f;
@@ -287,10 +295,14 @@ private:
     void updateAcorns(float dt);
     int acornGroundY(int x, int z, int fromY) const;
     bool tryGerminateAcorn(int ix, int iz, int groundTop);
-    void harvestResource(int resIdx, int kind, float fromX, float fromZ);
+    int harvestResource(int resIdx, int kind, float fromX, float fromZ);
+    void startTreeFall(int resIdx, float fromX, float fromZ, float fromY);
+    void updateFallingTrees(float dt);
+    void dropLogsFromFallingTree(int idx);
     void placeCampfireCluster(int fx, int baseY, int fz);
     void spawnAmbience();
     void spawnGeneratedRocks();
+    void decorateGeneratedBiomes();
     int findNearestRockNode(float x, float z, int kind) const;
     void buildHousePhase(int hIdx);
     void advanceHousePhases(int hIdx);
@@ -479,6 +491,20 @@ private:
     int barnX_[kMaxBarns], barnY_[kMaxBarns], barnZ_[kMaxBarns];
     int barnWood_[kMaxBarns], barnFood_[kMaxBarns];
     int barnRock_[kMaxBarns], barnOre_[kMaxBarns];
+
+    // Falling tree animation state (tilted tree rendered as an entity until
+    // it lands, then it is replaced by a pile of dropped logs).
+    struct FallingTree {
+        float x = 0.f, y = 0.f, z = 0.f;
+        float yaw = 0.f;        // fall direction (radians)
+        float timer = 0.f;
+        float duration = kTreeFallDuration;
+        float trunkH = 0.f;
+        float canopyR = 0.f;
+        int style = 3;
+    };
+    FallingTree falling_[kMaxFallingTrees];
+    int fallingCount_ = 0;
 
     // Human houses (5-phase construction, food storage, residents).
     int houseCount_ = 0;

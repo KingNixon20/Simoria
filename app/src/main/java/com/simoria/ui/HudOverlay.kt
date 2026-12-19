@@ -74,6 +74,9 @@ private val SandPalette = mapOf('A' to Color(0xFFF2D48A), 'B' to Color(0xFFC99A4
 private val DirtPalette = mapOf('A' to Color(0xFFB97A45), 'B' to Color(0xFF7A4A29))
 private val WaterPalette = mapOf('A' to Color(0xFF6BC4F5), 'B' to Color(0xFF2F7FBF))
 private val GrassPalette = mapOf('A' to Color(0xFF66B24A), 'B' to Color(0xFF3F8A3C))
+private val AshPalette = mapOf('A' to Color(0xFF9A9088), 'B' to Color(0xFF5B5550))
+private val SnowPalette = mapOf('A' to Color(0xFFDCEFF8), 'B' to Color(0xFF9EC9E0))
+private val MudPalette = mapOf('A' to Color(0xFF6B523C), 'B' to Color(0xFF473628))
 private val SaplingPalette = mapOf(
     'A' to Color(0xFF7ED957), 'B' to Color(0xFF3F8F3A), 'T' to Color(0xFF8C5A32)
 )
@@ -414,7 +417,7 @@ fun HudOverlay(
                         createMode -> if (selectedElement.isParticle) {
                             "TAP OR DRAG TO POUR ${selectedElement.label} FROM ABOVE"
                         } else if (selectedElement == CreateElement.ANIMAL) {
-                            "PICK A FARM ANIMAL · TAP TERRAIN TO PLACE ${selectedAnimalKind.label}"
+                            "PICK A SPECIES · TAP TERRAIN TO PLACE ${selectedAnimalKind.label}"
                         } else {
                             "TAP THE TERRAIN TO PLACE ${selectedElement.label}"
                         }
@@ -1104,7 +1107,7 @@ private fun CreateTrayPanel(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     PixelText(
-                        text = "FARM",
+                        text = "FAUNA",
                         color = Sage,
                         fontSize = 7.sp,
                         letterSpacing = 1.2.sp
@@ -1117,7 +1120,7 @@ private fun CreateTrayPanel(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        items(AnimalKind.farmAnimals) { kind ->
+                        items(AnimalKind.placeableAnimals) { kind ->
                             FarmAnimalButton(
                                 kind = kind,
                                 selected = kind == selectedAnimalKind,
@@ -1441,6 +1444,15 @@ private fun farmAnimalPalette(kind: AnimalKind): Map<Char, Color> = when (kind) 
     AnimalKind.CHICKEN -> mapOf(
         'A' to Color(0xFFF6EFD8), 'B' to Color(0xFFE0D2A8), 'T' to Color(0xFFE08A32)
     )
+    AnimalKind.EMBER_LIZARD -> mapOf(
+        'A' to Color(0xFFD85A28), 'B' to Color(0xFF8C3A1C), 'T' to Color(0xFF3A2420)
+    )
+    AnimalKind.SNOW_HARE -> mapOf(
+        'A' to Color(0xFFF2F6FC), 'B' to Color(0xFFC6D6E6), 'T' to Color(0xFF8FA2B8)
+    )
+    AnimalKind.MARSH_FROG -> mapOf(
+        'A' to Color(0xFF5FA84E), 'B' to Color(0xFF3E7A38), 'T' to Color(0xFF2C4E28)
+    )
     else -> AnimalPalette
 }
 
@@ -1607,6 +1619,9 @@ private fun elementTint(element: CreateElement): Color = when (element) {
     CreateElement.ANIMAL -> Color(0xFFEDE3C8)
     CreateElement.HUMAN -> Color(0xFFE8A052)
     CreateElement.GRASS -> Color(0xFF66B24A)
+    CreateElement.ASH -> Color(0xFF9A9088)
+    CreateElement.SNOW -> Color(0xFFDCEFF8)
+    CreateElement.MUD -> Color(0xFF6B523C)
 }
 
 private fun drawElementSprite(element: CreateElement, scope: DrawScope) = with(scope) {
@@ -1618,6 +1633,9 @@ private fun drawElementSprite(element: CreateElement, scope: DrawScope) = with(s
         CreateElement.ANIMAL -> drawSprite(SPR_ANIMAL, AnimalPalette)
         CreateElement.HUMAN -> drawSprite(SPR_HUMAN, HumanPalette)
         CreateElement.GRASS -> drawSprite(SPR_GRASS, GrassPalette)
+        CreateElement.ASH -> drawSprite(SPR_SAND, AshPalette)
+        CreateElement.SNOW -> drawSprite(SPR_SAND, SnowPalette)
+        CreateElement.MUD -> drawSprite(SPR_DIRT, MudPalette)
     }
 }
 

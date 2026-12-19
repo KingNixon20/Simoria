@@ -245,6 +245,23 @@ void Simulation::publishFrame() {
     putI32(buf, kFrameDeathSerialOffset, deathSerial_);
     putI32(buf, kFrameDeathCauseOffset, deathCause_);
 
+    // --- Falling trees (animated felling) --------------------------------
+    int fWritten = 0;
+    for (int i = 0; i < fallingCount_ && fWritten < kFrameFallingCap; ++i) {
+        const FallingTree& ft = falling_[i];
+        int o = kFrameFallingOffset + fWritten * kFallingStride * 4;
+        putF32(buf, o + 0, ft.x);
+        putF32(buf, o + 4, ft.y);
+        putF32(buf, o + 8, ft.z);
+        putF32(buf, o + 12, ft.yaw);
+        putF32(buf, o + 16, clampf(ft.timer / std::max(0.01f, ft.duration), 0.f, 1.f));
+        putF32(buf, o + 20, ft.trunkH);
+        putF32(buf, o + 24, static_cast<float>(ft.style));
+        putF32(buf, o + 28, ft.canopyR);
+        ++fWritten;
+    }
+    putI32(buf, kFrameFallingCountOffset, fWritten);
+
     // --- Interpolated animals -------------------------------------------
     int aWritten = 0;
     for (int i = 0; i < nextVisA_.count; ++i) {
@@ -824,6 +841,7 @@ void Simulation::importState(const uint8_t* data, size_t len) {
     spileCount_ = 0;
     barnCount_ = 0;
     houseCount_ = 0;
+    fallingCount_ = 0;
     deathSerial_ = 0;
     deathCause_ = 0;
     for (int i = 0; i < kMaxStockpiles; ++i) { spileRock_[i] = 0; spileOre_[i] = 0; }

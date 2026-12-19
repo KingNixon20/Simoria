@@ -15,7 +15,10 @@ enum class CreateElement(val isParticle: Boolean, val label: String) {
     SAPLING(false, "SAPLING"),
     ANIMAL(false, "ANIMALS"),
     HUMAN(false, "HUMANS"),
-    GRASS(true, "GRASS");
+    GRASS(true, "GRASS"),
+    ASH(true, "ASH"),
+    SNOW(true, "SNOW"),
+    MUD(true, "MUD");
 
     companion object {
         const val MIN_BRUSH = 1

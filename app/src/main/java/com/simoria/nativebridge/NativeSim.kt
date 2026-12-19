@@ -77,6 +77,7 @@ object NativeSim {
     const val H_BIRTHS = 172
     const val H_MATE_CHECKS = 176
     const val H_STOCKPILES = 180
+    const val H_FALLING = 184
     // Ecology telemetry block appended after campfires (int32 slots).
     const val TELEMETRY_OFFSET = 64576
     const val H_CHICKENS = 0
@@ -106,6 +107,9 @@ object NativeSim {
     const val EXTRA_CARRY_OFFSET = 64768
     const val EXTRA_DEATH_SERIAL_OFFSET = 65280
     const val EXTRA_DEATH_CAUSE_OFFSET = 65284
+    const val FALLING_OFFSET = 65288
+    const val FALLING_STRIDE_FLOATS = 8
+    const val FALLING_MAX = 7
 
     @JvmStatic external fun nativeCreate(
         seed: Long, sizeX: Int, sizeY: Int, sizeZ: Int, startWorker: Boolean

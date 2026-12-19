@@ -12,7 +12,7 @@ import kotlin.math.roundToInt
  * Everything on top of it (sand, dirt, water, saplings, animals, people) is
  * added by the player in create mode.
  *
- * The grid is 2976×96×1536 micro-voxels (a long rectangular diorama table).
+ * The grid is 2976×128×1536 micro-voxels (a long rectangular diorama table).
  * Props and entities are scaled by [OBJECT_SCALE] to keep their physical size
  * readable.
  */
@@ -45,7 +45,7 @@ class VoxelTerrainGenerator(
 
         /** Coarse grid base — 1056 × 2 = 2112 micro-voxels (4× land). */
         const val COARSE_SIZE = 1056
-        const val COARSE_HEIGHT = 48
+        const val COARSE_HEIGHT = 64
 
         /** Long rectangular map: 2976 × 1536 micro-voxels (≈2:1 ratio). */
         const val DEFAULT_SIZE_X = 2976

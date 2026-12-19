@@ -163,6 +163,7 @@ void Simulation::generateTerrainInternal() {
     const int gh = static_cast<int>(std::floor(fzMax * kFieldInvStep)) + 2;
 
     CoarseField broadF, detailF, mtnMaskF, ridgeF, lakeMaskF, riverF, tempF, moistF, bumpF;
+    CoarseField emberF, frostF, mireF;
     broadF.init(gw, gh);
     detailF.init(gw, gh);
     mtnMaskF.init(gw, gh);
@@ -172,6 +173,9 @@ void Simulation::generateTerrainInternal() {
     tempF.init(gw, gh);
     moistF.init(gw, gh);
     bumpF.init(gw, gh);
+    emberF.init(gw, gh);
+    frostF.init(gw, gh);
+    mireF.init(gw, gh);
 
     // Phase 1 (lock-free): evaluate every noise field on the coarse grid.
     for (int iz = 0; iz < gh; ++iz) {
@@ -189,6 +193,10 @@ void Simulation::generateTerrainInternal() {
             tempF.v[i] = fbm2(fx / 520.f + 11.f, fz / 520.f - 7.f, genSeed ^ 0x1234ULL, 2);
             moistF.v[i] = fbm2(fx / 430.f - 19.f, fz / 430.f + 23.f, genSeed ^ 0x77AAULL, 2);
             bumpF.v[i] = fbm2(fx / 24.f + 9.7f, fz / 24.f - 13.4f, genSeed ^ 0x4E21ULL, 2);
+            // Low-frequency biome region masks: Ember Wastes, Frozen Reach, Mire.
+            emberF.v[i] = fbm2(fx / 235.f + 7.f, fz / 235.f - 11.f, genSeed ^ 0xE3B1ULL, 2);
+            frostF.v[i] = fbm2(fx / 255.f - 43.f, fz / 255.f + 19.f, genSeed ^ 0x4F9DULL, 2);
+            mireF.v[i] = fbm2(fx / 215.f + 61.f, fz / 215.f - 29.f, genSeed ^ 0x7C2AULL, 2);
         }
         if ((iz & 7) == 0) {
             terrainGenProgress_.store(
@@ -227,7 +235,7 @@ void Simulation::generateTerrainInternal() {
             float mtnMask = mtnMaskF.sample(ix, iz, tx, tz);
             // Much wider mountain ramp than the old cliff-like threshold:
             // slopes ease in gradually instead of jumping up at a hard edge.
-            float mtnRaw = clampf((mtnMask - 0.52f) / 0.30f, 0.f, 1.f);
+            float mtnRaw = clampf((mtnMask - 0.45f) / 0.34f, 0.f, 1.f);
             float mtn = mtnRaw * mtnRaw * (3.f - 2.f * mtnRaw);
             float ridge = mtn > 0.01f ? ridgeF.sample(ix, iz, tx, tz) : 0.5f;
             // Pointy summit profile: ridged (cusp-shaped) crests concentrate
@@ -240,15 +248,43 @@ void Simulation::generateTerrainInternal() {
             // while larger hills roll higher overall.
             float hBase = 4.9f + broad * 1.9f
                 + (detail - 0.5f) * 1.9f + (bump - 0.5f) * 2.9f;
-            float hv = hBase + hill * (14.4f + broad * 3.2f)
-                + mtn * (15.0f + ridge * 11.0f) + peak * 38.0f;
+            // Scaled-up mountain ranges: taller summit term and broader
+            // foothills so peaks tower much higher over the lowlands.
+            float hv = hBase + hill * (17.0f + broad * 4.0f)
+                + mtn * (18.0f + ridge * 13.0f) + peak * 58.0f;
             int h = static_cast<int>(hv + 0.5f);
             if (h < waterLevel + 1) h = waterLevel + 1;
+
+            // Resolve regional biome (max-scoring mask above a common noise
+            // floor; ties fall back to the classic temperature/moisture mix).
+            float ember = emberF.sample(ix, iz, tx, tz);
+            float frost = frostF.sample(ix, iz, tx, tz);
+            float mire = mireF.sample(ix, iz, tx, tz);
+            float biomeFloor = 0.535f;
+            int biome = 0; // 0 classic, 1 Ember Wastes, 2 Frozen Reach, 3 Mire
+            float biomeBest = biomeFloor;
+            if (ember > biomeBest && h < 40) { biome = 1; biomeBest = ember; }
+            if (frost > biomeBest) { biome = 2; biomeBest = frost; }
+            if (mire > biomeBest && mtn < 0.45f) { biome = 3; biomeBest = mire; }
+
+            if (biome == 1) {
+                // Ember Wastes: rugged volcanic benches lifted above the basin.
+                float lift = clampf((ember - biomeFloor) / 0.08f, 0.f, 1.f);
+                h += static_cast<int>(std::lround(lift * (2.f + bump * 4.f)));
+            } else if (biome == 2) {
+                // Frozen Reach: wind-scoured terraces with slight relief.
+                h += static_cast<int>(std::lround((bump - 0.5f) * 2.4f));
+            } else if (biome == 3) {
+                // Mire: depress the water table into shallow marsh pools.
+                float depth = clampf((mire - biomeFloor) / 0.07f, 0.f, 1.f);
+                h -= static_cast<int>(std::lround(depth * 3.6f));
+            }
+            if (h < waterLevel + 1 && biome != 3) h = waterLevel + 1;
 
             // Carve lake basins in lowland areas (wider mask => real lakes).
             float lakeMask = lakeMaskF.sample(ix, iz, tx, tz);
             float lake = smoothstep(clampf((lakeMask - 0.76f) / 0.05f, 0.f, 1.f));
-            if (lake > 0.01f && mtn < 0.35f && hill < 0.55f) {
+            if (lake > 0.01f && mtn < 0.45f && hill < 0.55f && biome == 0) {
                 int lakeH = static_cast<int>(std::floor(
                     waterLevel - 1.f - lake * 3.5f));
                 lakeH = std::max(1, lakeH);
@@ -260,20 +296,34 @@ void Simulation::generateTerrainInternal() {
             float riverField = riverF.sample(ix, iz, tx, tz);
             float riverBand = 1.f - smoothstep(clampf(
                 std::fabs(riverField - 0.5f) / 0.006f, 0.f, 1.f));
-            if (riverBand > 0.05f && mtn < 0.62f && h < 34) {
+            if (riverBand > 0.05f && mtn < 0.68f && h < 46) {
                 int riverH = static_cast<int>(std::floor(
                     waterLevel - 1.f - riverBand * 1.6f));
                 riverH = std::max(1, riverH);
                 if (h > riverH) h = riverH;
             }
             if (h < 1) h = 1;
-            int maxH = std::min(88, sy - 3);
+            int maxH = std::min(124, sy - 3);
             if (h > maxH) h = maxH;
 
             float temp = tempF.sample(ix, iz, tx, tz);
             float moist = moistF.sample(ix, iz, tx, tz);
             uint8_t top;
-            if (h < waterLevel) {
+            if (biome == 1 && h >= waterLevel) {
+                // Ashen flats, dark basalt ridges and glowing magma veins.
+                if (bump > 0.60f && (detail > 0.54f || h < 14)) top = kMagma;
+                else if (bump > 0.48f) top = kBasalt;
+                else top = kAsh;
+            } else if (biome == 2) {
+                // Packed frost with glacier-blue ice sheets and frozen ponds.
+                if (h < waterLevel) top = kIce;
+                else if (bump > 0.56f || (detail > 0.60f && h > waterLevel + 2))
+                    top = kIce;
+                else top = kFrost;
+            } else if (biome == 3) {
+                // Peat mud and mossy banks; submerged columns stay muddy.
+                top = (h < waterLevel || bump < 0.54f) ? kMud : kMoss;
+            } else if (h < waterLevel) {
                 top = (h <= 2 || moist < 0.52f) ? kSand : kDirtDark;
             } else if (h >= 48) {
                 top = temp < 0.50f ? kSnow : kStone;
@@ -356,6 +406,7 @@ void Simulation::generateTerrainApply(
     acCount_ = 0;
     reCount_ = 0;
     spCount_ = 0;
+    fallingCount_ = 0;
     cfCount_ = 0;
     spileCount_ = 0;
     barnCount_ = 0;
@@ -405,6 +456,7 @@ void Simulation::generateTerrainApply(
 
     spawnAmbience();
     spawnGeneratedRocks();
+    decorateGeneratedBiomes();
     ambienceSpawned_ = true;
     captureSnapshot();
     terrainRevision_.fetch_add(1, std::memory_order_relaxed);
@@ -455,6 +507,7 @@ void Simulation::resetLocked(uint64_t seed, int sx, int sy, int sz, int waterLev
     acCount_ = 0;
     reCount_ = 0;
     spCount_ = 0;
+    fallingCount_ = 0;
     cfCount_ = 0;
     clCount_ = 0;
     ffCount_ = 0;
@@ -700,7 +753,8 @@ void Simulation::processCommands() {
             case CMD_SPAWN_ELEMENT: {
                 int element = c.i0;
                 if (element != SAND && element != DIRT && element != WATER_ELEM &&
-                    element != GRASS_ELEM) break;
+                    element != GRASS_ELEM && element != ASH_ELEM &&
+                    element != SNOW_ELEM && element != MUD_ELEM) break;
                 if (ptCount_ >= kMaxParticles) break;
                 int sx = world_.sizeX(), sy = world_.sizeY(), sz = world_.sizeZ();
                 float spread = c.d;
@@ -1054,6 +1108,18 @@ void Simulation::depositElement(int kind, int ix, int iz, int top, int brush) {
         float radius = 2.5f + b * 0.45f;
         int height = std::max(2, static_cast<int>(2 + b * 0.8f));
         stampWater(ix, iz, y, radius, height);
+    } else if (kind == ASH_ELEM) {
+        // Ember Wastes element: wide ash fan with a glowing magma core.
+        stampMound(ix, iz, 6.0f + b * 1.15f, 0.10f, kAsh);
+        stampMound(ix, iz, 1.8f + b * 0.32f, 0.12f, kMagma);
+    } else if (kind == SNOW_ELEM) {
+        // Frozen Reach element: crisp frost drift with an ice heart.
+        stampMound(ix, iz, 6.0f + b * 1.15f, 0.10f, kFrost);
+        stampMound(ix, iz, 1.9f + b * 0.34f, 0.14f, kIce);
+    } else if (kind == MUD_ELEM) {
+        // Mire element: wet mud splat topped with a mossy bank.
+        stampMound(ix, iz, 6.0f + b * 1.15f, 0.09f, kMud);
+        stampMound(ix, iz, 1.8f + b * 0.30f, 0.10f, kMoss);
     }
 }
 
@@ -1385,6 +1451,20 @@ void Simulation::applyTerrainTool(int tool, float worldX, float worldZ, int brus
                 fill = kSnow; cap = kSnow; break;
             case kSandstone:
                 fill = kSandstone; cap = kSandstone; break;
+            case kBasalt:
+            case kMagma:
+                fill = kBasalt; cap = base; break;
+            case kAsh:
+                fill = kAsh; cap = kAsh; break;
+            case kIce:
+            case kFrost:
+                fill = kIce; cap = base; break;
+            case kMud:
+            case kMoss:
+                fill = kMud; cap = base; break;
+            case kStockBorder:
+            case kStockpile:
+                fill = kStoneDark; cap = base; break;
             case kDirt:
             case kDirtDark:
                 fill = kDirt; cap = kDirt; break;

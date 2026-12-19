@@ -335,6 +335,14 @@ void VoxelWorld::buildTerrain(const int16_t* heights, const uint8_t* topIds, int
                                 if (top == kSand || top == kSandstone) id = kSandstone;
                                 else if (top == kStone || top == kStoneDark || top == kSnow)
                                     id = (y > h - 2) ? kStoneDark : kStone;
+                                else if (top == kBasalt || top == kMagma)
+                                    id = kBasalt;
+                                else if (top == kAsh)
+                                    id = (y > h - 3) ? kAsh : kBasalt;
+                                else if (top == kIce || top == kFrost)
+                                    id = (y > h - 3) ? kFrost : kIce;
+                                else if (top == kMud || top == kMoss)
+                                    id = kMud;
                                 else id = kDirt;
                             } else {
                                 id = kStone;
