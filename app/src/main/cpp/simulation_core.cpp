@@ -123,31 +123,48 @@ void Simulation::generateTerrainInternal() {
         size_t row = static_cast<size_t>(z) * sx;
         for (int x = 0; x < sx; ++x) {
             float fx = static_cast<float>(x) * worldScaleX;
-            float broad = fbm2(fx / 340.f, fz / 340.f, genSeed, 3);
-            float detail = fbm2(fx / 108.f + 17.3f, fz / 108.f - 9.1f, genSeed ^ 0xA1B2ULL, 2);
+            // Higher-frequency (smaller-footprint) noise, with stronger
+            // vertical relief for compact hills and taller mountain peaks.
+            float broad = fbm2(fx / 150.f, fz / 150.f, genSeed, 3);
+            float detail = fbm2(fx / 52.f + 17.3f, fz / 52.f - 9.1f, genSeed ^ 0xA1B2ULL, 2);
             float hf = broad * 0.72f + detail * 0.28f;
-            float hill = smoothstep(clampf((hf - 0.52f) / 0.30f, 0.f, 1.f));
-            float mtnMask = fbm2(fx / 400.f + 51.f, fz / 400.f - 37.f, genSeed ^ 0x6D2BULL, 2);
-            float mtn = smoothstep(clampf((mtnMask - 0.67f) / 0.08f, 0.f, 1.f));
+            float hill = smoothstep(clampf((hf - 0.53f) / 0.24f, 0.f, 1.f));
+            float mtnMask = fbm2(fx / 170.f + 51.f, fz / 170.f - 37.f, genSeed ^ 0x6D2BULL, 2);
+            float mtn = smoothstep(clampf((mtnMask - 0.58f) / 0.07f, 0.f, 1.f));
             float ridge = mtn > 0.01f
-                ? fbm2(fx / 150.f - 31.f, fz / 150.f + 23.f, genSeed ^ 0x51C3ULL, 2)
+                ? fbm2(fx / 74.f - 31.f, fz / 74.f + 23.f, genSeed ^ 0x51C3ULL, 2)
                 : 0.5f;
-            float hBase = 5.f + broad * 2.2f + (detail - 0.5f) * 1.4f;
-            float hv = hBase + hill * 2.5f + mtn * (9.f + ridge * 13.f);
+            // Lower, flatter lowlands keep lake/stream basins readable while
+            // hills and mountains rise sharply above them.
+            float hBase = 4.6f + broad * 1.6f + (detail - 0.5f) * 1.0f;
+            float hv = hBase + hill * 4.6f + mtn * (13.f + ridge * 21.f);
             int h = static_cast<int>(hv + 0.5f);
             if (h < waterLevel + 1) h = waterLevel + 1;
 
-            // Carve lake basins in lowland areas.
-            float lakeMask = fbm2(fx / 260.f + 77.f, fz / 260.f - 63.f, genSeed ^ 0x1A4EULL, 2);
-            float lake = smoothstep(clampf((lakeMask - 0.87f) / 0.05f, 0.f, 1.f));
-            if (lake > 0.01f && mtn < 0.35f) {
+            // Carve lake basins in lowland areas (wider mask => real lakes).
+            float lakeMask = fbm2(fx / 120.f + 77.f, fz / 120.f - 63.f, genSeed ^ 0x1A4EULL, 2);
+            float lake = smoothstep(clampf((lakeMask - 0.76f) / 0.05f, 0.f, 1.f));
+            if (lake > 0.01f && mtn < 0.35f && hill < 0.55f) {
                 int lakeH = static_cast<int>(std::floor(
-                    waterLevel - 1.f - lake * 4.0f));
+                    waterLevel - 1.f - lake * 3.5f));
                 lakeH = std::max(1, lakeH);
                 if (h > lakeH) h = lakeH;
             }
+
+            // Winding stream/river channels follow zero-crossings of a
+            // medium-frequency field and always carve below the water table.
+            float riverField = fbm2(fx / 185.f - 91.f, fz / 185.f + 43.f,
+                                    genSeed ^ 0x3C5DULL, 2);
+            float riverBand = 1.f - smoothstep(clampf(
+                std::fabs(riverField - 0.5f) / 0.006f, 0.f, 1.f));
+            if (riverBand > 0.05f && mtn < 0.62f && h < 34) {
+                int riverH = static_cast<int>(std::floor(
+                    waterLevel - 1.f - riverBand * 1.6f));
+                riverH = std::max(1, riverH);
+                if (h > riverH) h = riverH;
+            }
             if (h < 1) h = 1;
-            int maxH = std::min(30, sy - 2);
+            int maxH = std::min(48, sy - 3);
             if (h > maxH) h = maxH;
 
             float temp = fbm2(fx / 520.f + 11.f, fz / 520.f - 7.f, genSeed ^ 0x1234ULL, 2);
@@ -225,6 +242,25 @@ void Simulation::generateTerrainInternal() {
     mateCheckedWeek_ = false;
     mateCheckCount_ = 0;
     birthCount_ = 0;
+    eggCount_ = 0;
+    nextEggId_ = 1;
+    grassRegrowCount_ = 0;
+    wallClockSeconds_ = 0.f;
+    eggsLaidCount_ = 0;
+    eggsHatchedCount_ = 0;
+    eggsSpoiledCount_ = 0;
+    eggsCollectedCount_ = 0;
+    eggsStolenCount_ = 0;
+    grassToDirtCount_ = 0;
+    grassRegrownCount_ = 0;
+    predatorFleeCount_ = 0;
+    cowMateAttempts_ = 0;
+    cowMateSuccess_ = 0;
+    cowBirthsCount_ = 0;
+    culledCount_ = 0;
+    waterDriedCount_ = 0;
+    raining_ = false;
+    rainTimer_ = 0.f;
     shoreDirty_ = true;
     lastShoreRebuildTick_ = 0;
     shoreGrid_.clear();
@@ -297,6 +333,25 @@ void Simulation::resetLocked(uint64_t seed, int sx, int sy, int sz, int waterLev
     mateCheckedWeek_ = false;
     mateCheckCount_ = 0;
     birthCount_ = 0;
+    eggCount_ = 0;
+    nextEggId_ = 1;
+    grassRegrowCount_ = 0;
+    wallClockSeconds_ = 0.f;
+    eggsLaidCount_ = 0;
+    eggsHatchedCount_ = 0;
+    eggsSpoiledCount_ = 0;
+    eggsCollectedCount_ = 0;
+    eggsStolenCount_ = 0;
+    grassToDirtCount_ = 0;
+    grassRegrownCount_ = 0;
+    predatorFleeCount_ = 0;
+    cowMateAttempts_ = 0;
+    cowMateSuccess_ = 0;
+    cowBirthsCount_ = 0;
+    culledCount_ = 0;
+    waterDriedCount_ = 0;
+    raining_ = false;
+    rainTimer_ = 0.f;
     shoreDirty_ = true;
     lastShoreRebuildTick_ = 0;
     shoreBits_.reset();
@@ -318,6 +373,12 @@ void Simulation::resetLocked(uint64_t seed, int sx, int sy, int sz, int waterLev
     barnFreeGrid_.configure(sx, sz);
     stockpileFreeGrid_.configure(sx, sz);
     storageFoodGrid_.configure(sx, sz);
+    if (!chickenGrid_) chickenGrid_.reset(new SpatialGrid(48.f));
+    if (!cowGrid_) cowGrid_.reset(new SpatialGrid(64.f));
+    if (!eggGrid_) eggGrid_.reset(new SpatialGrid(48.f));
+    chickenGrid_->configure(sx, sz, 48.f);
+    cowGrid_->configure(sx, sz, 64.f);
+    eggGrid_->configure(sx, sz, 48.f);
     for (int k = 0; k < ANIMAL_KIND_COUNT; ++k) {
         herdCX_[k] = 0.f;
         herdCZ_[k] = 0.f;
@@ -443,6 +504,51 @@ void Simulation::enqueueGenerateTerrain() {
     cmdTail_ = next;
 }
 
+void Simulation::enqueueGodFood(float worldX, float worldZ) {
+    std::lock_guard<std::mutex> lk(cmdMutex_);
+    int next = (cmdTail_ + 1) % 512;
+    if (next == cmdHead_) return;
+    Command& c = cmds_[cmdTail_];
+    c.type = CMD_GOD_FOOD;
+    c.a = worldX; c.b = worldZ; c.c = 0.f; c.d = 0.f;
+    c.i0 = c.i1 = c.i2 = 0;
+    cmdTail_ = next;
+}
+
+void Simulation::enqueueCull(float worldX, float worldZ, float radius) {
+    std::lock_guard<std::mutex> lk(cmdMutex_);
+    int next = (cmdTail_ + 1) % 512;
+    if (next == cmdHead_) return;
+    Command& c = cmds_[cmdTail_];
+    c.type = CMD_GOD_CULL;
+    c.a = worldX; c.b = worldZ; c.c = radius; c.d = 0.f;
+    c.i0 = c.i1 = c.i2 = 0;
+    cmdTail_ = next;
+}
+
+void Simulation::enqueueDryWater(float worldX, float worldZ, float radius) {
+    std::lock_guard<std::mutex> lk(cmdMutex_);
+    int next = (cmdTail_ + 1) % 512;
+    if (next == cmdHead_) return;
+    Command& c = cmds_[cmdTail_];
+    c.type = CMD_GOD_DRY_WATER;
+    c.a = worldX; c.b = worldZ; c.c = radius; c.d = 0.f;
+    c.i0 = c.i1 = c.i2 = 0;
+    cmdTail_ = next;
+}
+
+void Simulation::enqueueWeather(bool rain, float durationSeconds) {
+    std::lock_guard<std::mutex> lk(cmdMutex_);
+    int next = (cmdTail_ + 1) % 512;
+    if (next == cmdHead_) return;
+    Command& c = cmds_[cmdTail_];
+    c.type = CMD_GOD_WEATHER;
+    c.a = c.b = c.c = 0.f;
+    c.d = durationSeconds;
+    c.i0 = rain ? 1 : 0; c.i1 = c.i2 = 0;
+    cmdTail_ = next;
+}
+
 void Simulation::processCommands() {
     while (true) {
         Command c;
@@ -509,7 +615,8 @@ void Simulation::processCommands() {
                     awardXp(20);
                 } else if (element == ANIMAL_ELEM) {
                     int kind = c.i1;
-                    if (kind < 0 || kind >= ANIMAL_KIND_COUNT) kind = rng_.nextInt(ANIMAL_KIND_COUNT);
+                    if (kind < 0 || kind >= EGG) kind = rng_.nextInt(EGG);
+                    if (kind == CHICKEN && livingKindCount(CHICKEN) >= kMaxChickens) break;
                     int id = nextAnimalId_++;
                     int by = std::max(1, world_.surfaceY(ix, iz) + 1);
                     while (by < sy - 12 && !world_.isAir(ix, by, iz)) ++by;
@@ -518,6 +625,7 @@ void Simulation::processCommands() {
                     addAnimal(id, kind, ix + 0.5f, iz + 0.5f, static_cast<float>(by));
                     awardXp(25);
                 } else if (element == HUMAN) {
+                    if (livingVillagerCount() >= kMaxHumans) break;
                     int id = nextVillagerId_++;
                     int by = std::max(1, world_.surfaceY(ix, iz) + 1);
                     while (by < sy - 12 && !world_.isAir(ix, by, iz)) ++by;
@@ -596,6 +704,73 @@ void Simulation::processCommands() {
             case CMD_GENERATE_TERRAIN:
                 generateTerrainInternal();
                 break;
+            case CMD_GOD_FOOD: {
+                // Drop a small ring of berry clusters; foodGrid picks them up
+                // on the next spatial rebuild so hungry chickens/cows seek them.
+                int sx = world_.sizeX(), sy = world_.sizeY(), sz = world_.sizeZ();
+                static constexpr int kOff[5][2] = {{0, 0}, {7, 0}, {-7, 0}, {0, 7}, {0, -7}};
+                for (int k = 0; k < 5; ++k) {
+                    int x = static_cast<int>(c.a) + kOff[k][0];
+                    int z = static_cast<int>(c.b) + kOff[k][1];
+                    x = std::max(1, std::min(sx - 1 - kObjectSize, x));
+                    z = std::max(1, std::min(sz - 1 - kObjectSize, z));
+                    int y = static_cast<int>(world_.walkSurfaceY(x, z));
+                    if (y < 0 || y >= sy - 2 || !world_.isAir(x, y, z)) continue;
+                    placeCluster(x, y, z, kBerry);
+                    if (reCount_ < kMaxResources) {
+                        int ri = reCount_++;
+                        reId_[ri] = nextResourceId_++;
+                        reKind_[ri] = BERRY;
+                        reX_[ri] = static_cast<float>(x);
+                        reY_[ri] = static_cast<float>(y);
+                        reZ_[ri] = static_cast<float>(z);
+                        reAmount_[ri] = 3.f;
+                        reAlive_[ri] = 1;
+                    }
+                }
+                break;
+            }
+            case CMD_GOD_CULL: {
+                float rad = std::max(1.f, c.c);
+                float r2 = rad * rad;
+                for (int i = 0; i < anCount_; ++i) {
+                    if (anHealth_[i] <= 0.f) continue;
+                    if (dist2(anX_[i], anZ_[i], c.a, c.b) <= r2) {
+                        anHealth_[i] = 0.f;
+                        ++culledCount_;
+                    }
+                }
+                break;
+            }
+            case CMD_GOD_DRY_WATER: {
+                float rad = std::max(1.f, c.c);
+                float r2 = rad * rad;
+                int i = 0;
+                while (i < water_.cellCount()) {
+                    int wx = water_.cellX(i), wy = water_.cellY(i), wz = water_.cellZ(i);
+                    if (dist2(static_cast<float>(wx), static_cast<float>(wz), c.a, c.b) > r2) {
+                        ++i;
+                        continue;
+                    }
+                    int idx = water_.cellIndex(i);
+                    water_.removeIndex(idx);
+                    world_.setBlockId(wx, wy, wz, kAir);
+                    wakeWaterAround(wx, wy, wz);
+                    ++waterDriedCount_;
+                    // swap-remove moved another cell into slot i; re-check it.
+                }
+                shoreDirty_ = true;
+                {
+                    std::lock_guard<std::mutex> dlk(dirtyMutex_);
+                    dirtyPending_.store(dirtyRingCount_, std::memory_order_relaxed);
+                }
+                break;
+            }
+            case CMD_GOD_WEATHER: {
+                raining_ = c.i0 != 0;
+                rainTimer_ = raining_ ? std::max(1.f, c.d) : 0.f;
+                break;
+            }
             default:
                 break;
         }
@@ -618,6 +793,10 @@ void Simulation::advanceLocked(float dt) {
         publishFrame();
         return;
     }
+    // Wall-clock timer seconds advance with real frame dt, NOT simSpeed, so
+    // the 5-minute egg timer and 30-minute cow breeding cooldown stay
+    // real-time even at 5x simulation speed.
+    wallClockSeconds_ += d;
     float scaled = clampf(d * simSpeed_.load(std::memory_order_relaxed), 0.f, 0.1f);
     float hz = clampf(tickHz_.load(std::memory_order_relaxed), 5.f, 15.f);
     float step = 1.f / hz;

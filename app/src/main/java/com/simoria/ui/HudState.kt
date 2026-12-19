@@ -23,5 +23,12 @@ class HudState {
     var storedFood by mutableIntStateOf(0)
     var barnCount by mutableIntStateOf(0)
     var births by mutableIntStateOf(0)
+    var chickens by mutableIntStateOf(0)
+    var chicks by mutableIntStateOf(0)
+    var eggs by mutableIntStateOf(0)
+    var cows by mutableIntStateOf(0)
+    var calves by mutableIntStateOf(0)
+    var grassToDirt by mutableIntStateOf(0)
+    var predatorFlees by mutableIntStateOf(0)
     var fps by mutableFloatStateOf(0f)
 }

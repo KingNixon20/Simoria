@@ -105,6 +105,23 @@ void Simulation::captureSnapshot() {
         nextVisA_.growth[o] = growth;
     }
 
+    // Persistent eggs render as small EGG-kind snapshots.
+    for (int i = 0; i < eggCount_ && nextVisA_.count < kFrameAnimalCap; ++i) {
+        int o = nextVisA_.count++;
+        nextVisA_.id[o] = 1000000 + eggId_[i];
+        nextVisA_.kind[o] = EGG;
+        nextVisA_.state[o] = REST;
+        nextVisA_.moving[o] = 0;
+        nextVisA_.x[o] = eggX_[i];
+        nextVisA_.y[o] = eggY_[i];
+        nextVisA_.z[o] = eggZ_[i];
+        nextVisA_.yaw[o] = 0.f;
+        nextVisA_.health[o] = 1.f;
+        nextVisA_.hunger[o] = eggFertile_[i] ? 1.f : 0.f;
+        nextVisA_.hopPhase[o] = 0.f;
+        nextVisA_.growth[o] = 0.82f;
+    }
+
     int trees = 0;
     float food = 0.f;
     for (int i = 0; i < reCount_; ++i) {
@@ -120,7 +137,39 @@ void Simulation::captureSnapshot() {
     hudStoredFood_ = totalStoredFood();
     hudBarns_ = barnCount_;
     hudStockpiles_ = spileCount_;
-    activeEntityCount_ = aliveV + aliveA;
+    activeEntityCount_ = aliveV + aliveA + eggCount_;
+
+    // Ecology telemetry counters.
+    for (int k = 0; k < TEL_SLOT_COUNT; ++k) telScratch_[k] = 0;
+    for (int i = 0; i < anCount_; ++i) {
+        if (anHealth_[i] <= 0.f) continue;
+        int kd = anKind_[i];
+        bool juvenile = anStage_[i] == STAGE_JUVENILE;
+        if (kd == CHICKEN) {
+            ++telScratch_[TEL_CHICKENS];
+            if (juvenile) ++telScratch_[TEL_CHICKS];
+            else if (anSex_[i] == ANIMAL_SEX_FEMALE) ++telScratch_[TEL_CHICKEN_FEMALES];
+        } else if (kd == COW) {
+            ++telScratch_[TEL_COWS];
+            if (juvenile) ++telScratch_[TEL_CALVES];
+            else if (anSex_[i] == ANIMAL_SEX_FEMALE) ++telScratch_[TEL_COW_FEMALES];
+        }
+    }
+    telScratch_[TEL_EGGS] = eggCount_;
+    telScratch_[TEL_GRASS_TO_DIRT] = grassToDirtCount_;
+    telScratch_[TEL_PREDATOR_FLEES] = predatorFleeCount_;
+    telScratch_[TEL_EGGS_LAID] = eggsLaidCount_;
+    telScratch_[TEL_EGGS_HATCHED] = eggsHatchedCount_;
+    telScratch_[TEL_EGGS_SPOILED] = eggsSpoiledCount_;
+    telScratch_[TEL_EGGS_COLLECTED] = eggsCollectedCount_;
+    telScratch_[TEL_EGGS_STOLEN] = eggsStolenCount_;
+    telScratch_[TEL_COW_MATE_ATTEMPTS] = cowMateAttempts_;
+    telScratch_[TEL_COW_MATE_SUCCESS] = cowMateSuccess_;
+    telScratch_[TEL_COW_BIRTHS] = cowBirthsCount_;
+    telScratch_[TEL_GRASS_REGROWN] = grassRegrownCount_;
+    telScratch_[TEL_CULLED] = culledCount_;
+    telScratch_[TEL_WATER_DRIED] = waterDriedCount_;
+    telScratch_[TEL_RAIN_ACTIVE] = raining_ ? 1 : 0;
 }
 
 void Simulation::publishFrame() {
@@ -329,6 +378,9 @@ void Simulation::publishFrame() {
     putI32(buf, 172, birthCount_);
     putI32(buf, 176, mateCheckCount_);
     putI32(buf, 180, hudStockpiles_);
+    for (int k = 0; k < TEL_SLOT_COUNT; ++k) {
+        putI32(buf, kFrameTelemetryOffset + k * 4, telScratch_[k]);
+    }
 
     std::lock_guard<std::mutex> lk(frameMutex_);
     frameActive_ = write;
@@ -416,7 +468,7 @@ std::vector<uint8_t> Simulation::exportState() {
     std::lock_guard<std::mutex> lk(stateMutex_);
     std::vector<uint8_t> out;
     out.reserve(1 << 16);
-    int32_t version = 2;
+    int32_t version = 3;
     writeVal(out, version);
     writeVal(out, seed_);
     writeVal(out, timeOfDay_);
@@ -449,6 +501,25 @@ std::vector<uint8_t> Simulation::exportState() {
     writeVal(out, barnSiteX_);
     writeVal(out, barnSiteZ_);
     writeVal(out, barnBuilderId_);
+    // --- v3: ecology timers, counters, weather ---
+    writeVal(out, wallClockSeconds_);
+    writeVal(out, nextEggId_);
+    writeVal(out, eggsLaidCount_);
+    writeVal(out, eggsHatchedCount_);
+    writeVal(out, eggsSpoiledCount_);
+    writeVal(out, eggsCollectedCount_);
+    writeVal(out, eggsStolenCount_);
+    writeVal(out, grassToDirtCount_);
+    writeVal(out, grassRegrownCount_);
+    writeVal(out, predatorFleeCount_);
+    writeVal(out, cowMateAttempts_);
+    writeVal(out, cowMateSuccess_);
+    writeVal(out, cowBirthsCount_);
+    writeVal(out, culledCount_);
+    writeVal(out, waterDriedCount_);
+    uint8_t rain = raining_ ? 1 : 0;
+    writeVal(out, rain);
+    writeVal(out, rainTimer_);
 
     int32_t n = ptCount_;
     writeVal(out, n);
@@ -501,6 +572,32 @@ std::vector<uint8_t> Simulation::exportState() {
         writeVal(out, anTargetX_[i]); writeVal(out, anTargetZ_[i]);
         writeVal(out, anStateTimer_[i]); writeVal(out, anPackX_[i]); writeVal(out, anPackZ_[i]);
         writeVal(out, anRng_[i]);
+        uint8_t sx = anSex_[i];
+        uint8_t stg = anStage_[i];
+        writeVal(out, sx);
+        writeVal(out, stg);
+        writeVal(out, anThirst_[i]);
+        writeVal(out, anGrowth_[i]);
+        writeVal(out, anTargetId_[i]);
+        writeVal(out, anNextEggTime_[i]);
+        writeVal(out, anNextMateTime_[i]);
+    }
+
+    n = eggCount_;
+    writeVal(out, n);
+    for (int i = 0; i < eggCount_; ++i) {
+        writeVal(out, eggId_[i]);
+        writeVal(out, eggX_[i]); writeVal(out, eggY_[i]); writeVal(out, eggZ_[i]);
+        writeVal(out, eggAge_[i]); writeVal(out, eggSpoil_[i]);
+        uint8_t f = eggFertile_[i];
+        writeVal(out, f);
+    }
+
+    n = grassRegrowCount_;
+    writeVal(out, n);
+    for (int i = 0; i < grassRegrowCount_; ++i) {
+        writeVal(out, grX_[i]); writeVal(out, grY_[i]); writeVal(out, grZ_[i]);
+        writeVal(out, grTimer_[i]);
     }
 
     n = reCount_;
@@ -586,7 +683,7 @@ void Simulation::importState(const uint8_t* data, size_t len) {
     int32_t version = 0;
     if (!readVal(p, end, version)) return;
     const bool legacyV1 = (version == 1);
-    if (version != 1 && version != 2) return;
+    if (version != 1 && version != 2 && version != 3) return;
 
     readVal(p, end, seed_);
     readVal(p, end, timeOfDay_);
@@ -619,6 +716,23 @@ void Simulation::importState(const uint8_t* data, size_t len) {
     barnReservedWood_ = 0;
     barnSiteX_ = barnSiteZ_ = 0;
     barnBuilderId_ = -1;
+    wallClockSeconds_ = 0.f;
+    nextEggId_ = 1;
+    eggsLaidCount_ = 0;
+    eggsHatchedCount_ = 0;
+    eggsSpoiledCount_ = 0;
+    eggsCollectedCount_ = 0;
+    eggsStolenCount_ = 0;
+    grassToDirtCount_ = 0;
+    grassRegrownCount_ = 0;
+    predatorFleeCount_ = 0;
+    cowMateAttempts_ = 0;
+    cowMateSuccess_ = 0;
+    cowBirthsCount_ = 0;
+    culledCount_ = 0;
+    waterDriedCount_ = 0;
+    raining_ = false;
+    rainTimer_ = 0.f;
     if (!legacyV1) {
         readVal(p, end, mateWeekTicks_);
         uint8_t mcw = 0;
@@ -634,6 +748,27 @@ void Simulation::importState(const uint8_t* data, size_t len) {
         readVal(p, end, barnSiteZ_);
         readVal(p, end, barnBuilderId_);
     }
+    if (version >= 3) {
+        readVal(p, end, wallClockSeconds_);
+        readVal(p, end, nextEggId_);
+        readVal(p, end, eggsLaidCount_);
+        readVal(p, end, eggsHatchedCount_);
+        readVal(p, end, eggsSpoiledCount_);
+        readVal(p, end, eggsCollectedCount_);
+        readVal(p, end, eggsStolenCount_);
+        readVal(p, end, grassToDirtCount_);
+        readVal(p, end, grassRegrownCount_);
+        readVal(p, end, predatorFleeCount_);
+        readVal(p, end, cowMateAttempts_);
+        readVal(p, end, cowMateSuccess_);
+        readVal(p, end, cowBirthsCount_);
+        readVal(p, end, culledCount_);
+        readVal(p, end, waterDriedCount_);
+        uint8_t rain = 0;
+        readVal(p, end, rain);
+        raining_ = rain != 0;
+        readVal(p, end, rainTimer_);
+    }
 
     anCount_ = 0;
     viCount_ = 0;
@@ -641,6 +776,8 @@ void Simulation::importState(const uint8_t* data, size_t len) {
     acCount_ = 0;
     reCount_ = 0;
     spCount_ = 0;
+    eggCount_ = 0;
+    grassRegrowCount_ = 0;
     cfCount_ = 0;
     clCount_ = 0;
     ffCount_ = 0;
@@ -750,7 +887,54 @@ void Simulation::importState(const uint8_t* data, size_t len) {
         readVal(p, end, anTargetX_[i]); readVal(p, end, anTargetZ_[i]);
         readVal(p, end, anStateTimer_[i]); readVal(p, end, anPackX_[i]); readVal(p, end, anPackZ_[i]);
         readVal(p, end, anRng_[i]);
+        if (version >= 3) {
+            uint8_t sx = 0, stg = 0;
+            readVal(p, end, sx); readVal(p, end, stg);
+            anSex_[i] = sx;
+            anStage_[i] = stg;
+            readVal(p, end, anThirst_[i]);
+            readVal(p, end, anGrowth_[i]);
+            readVal(p, end, anTargetId_[i]);
+            readVal(p, end, anNextEggTime_[i]);
+            readVal(p, end, anNextMateTime_[i]);
+        } else {
+            // Legacy v1/v2 hunger was a 0..1 deficit; convert to 0..100 satiety.
+            anHunger_[i] = clampf((1.f - anHunger_[i]) * 100.f, 0.f, 100.f);
+            anThirst_[i] = 75.f;
+            anSex_[i] = (anId_[i] & 1) ? ANIMAL_SEX_FEMALE : ANIMAL_SEX_MALE;
+            const AnimalKindInfo& ai = animalKindInfo(anKind_[i]);
+            float mat = ai.maturitySeconds;
+            anGrowth_[i] = (!ai.isFarm || mat <= 0.f) ? 1.f
+                : clampf(anAge_[i] / mat, 0.f, 1.f);
+            anStage_[i] = anGrowth_[i] >= 0.999f ? STAGE_ADULT : STAGE_JUVENILE;
+            anTargetId_[i] = -1;
+            anNextEggTime_[i] = wallClockSeconds_ + kChickenEggIntervalSeconds;
+            anNextMateTime_[i] = wallClockSeconds_;
+        }
         anCount_ = i + 1;
+    }
+
+    if (version >= 3) {
+        if (!readVal(p, end, n)) return;
+        if (n < 0) n = 0;
+        if (n > kMaxEggs) n = kMaxEggs;
+        for (int i = 0; i < n; ++i) {
+            readVal(p, end, eggId_[i]);
+            readVal(p, end, eggX_[i]); readVal(p, end, eggY_[i]); readVal(p, end, eggZ_[i]);
+            readVal(p, end, eggAge_[i]); readVal(p, end, eggSpoil_[i]);
+            uint8_t f = 0;
+            readVal(p, end, f);
+            eggFertile_[i] = f;
+            eggCount_ = i + 1;
+        }
+        if (!readVal(p, end, n)) return;
+        if (n < 0) n = 0;
+        if (n > kMaxGrassRegrow) n = kMaxGrassRegrow;
+        for (int i = 0; i < n; ++i) {
+            readVal(p, end, grX_[i]); readVal(p, end, grY_[i]); readVal(p, end, grZ_[i]);
+            readVal(p, end, grTimer_[i]);
+            grassRegrowCount_ = i + 1;
+        }
     }
 
     if (!readVal(p, end, n)) return;

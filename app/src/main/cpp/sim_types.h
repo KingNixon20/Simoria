@@ -117,6 +117,10 @@ inline bool isSoil(uint8_t id) {
            id == kGrassLight || id == kGrassForest;
 }
 
+inline bool isGrass(uint8_t id) {
+    return id == kGrass || id == kGrassLight || id == kGrassForest;
+}
+
 inline bool isSolid(uint8_t id) { return id != kAir && id != kWater; }
 
 // ---------------------------------------------------------------------------
@@ -125,10 +129,14 @@ inline bool isSolid(uint8_t id) { return id != kAir && id != kWater; }
 enum AnimalKind : int {
     DEER = 0, SHEEP = 1, WOLF = 2, FOX = 3, RABBIT = 4,
     CAMEL = 5, CHICKEN = 6, COW = 7, PIG = 8,
-    ANIMAL_KIND_COUNT = 9
+    EGG = 9, // snapshot-only render kind for persistent egg entities
+    ANIMAL_KIND_COUNT = 10
 };
 
-enum AnimalState : int { GRAZE = 0, WANDER_A = 1, FLEE = 2, HUNT = 3, REST = 4 };
+enum AnimalState : int { GRAZE = 0, WANDER_A = 1, FLEE = 2, HUNT = 3, REST = 4,
+                         DRINK = 5, ALERTED = 6, PANIC = 7, DOZE = 8, MATE = 9 };
+enum AnimalSex : int { ANIMAL_SEX_MALE = 0, ANIMAL_SEX_FEMALE = 1 };
+enum AnimalStage : int { STAGE_JUVENILE = 0, STAGE_ADULT = 1 };
 enum HumanSex : int { SEX_MALE = 0, SEX_FEMALE = 1 };
 // Priority-ordered survival states (ordinals mirrored by Kotlin VillagerState).
 enum HumanState : int {
@@ -163,9 +171,14 @@ inline const AnimalKindInfo& animalKindInfo(int k) {
         {false, false, 0.f,  0.f,  0.f,  0.f,  0.f},   // FOX
         {false, true,  0.f,  0.f,  0.f,  0.f,  0.f},   // RABBIT
         {false, true,  0.f,  0.f,  0.f,  0.f,  0.f},   // CAMEL
-        {true,  true,  20.f, 90.f,  6.f,  14.f, 70.f},  // CHICKEN
-        {true,  true,  30.f, 160.f, 12.f, 26.f, 150.f}, // COW
+        // Chickens take 8 in-game days (8 * 120 s) to mature; laying is on a
+        // wall-clock 5 min timer handled by the dedicated chicken AI.
+        {true,  true,  960.f, 3600.f, 0.f, 0.f, 70.f},    // CHICKEN
+        // Cows take 3 in-game days to mature; mating cool-down is wall-clock
+        // 30 min handled by the dedicated cow AI.
+        {true,  true,  360.f, 5400.f, 22.f, 1800.f, 150.f}, // COW
         {true,  true,  22.f, 110.f, 9.f,  18.f, 100.f}, // PIG
+        {false, true,  0.f,  0.f,   0.f,  0.f,  0.f},   // EGG (visual only)
     };
     if (k < 0 || k >= ANIMAL_KIND_COUNT) return kTable[DEER];
     return kTable[k];
@@ -260,8 +273,36 @@ constexpr int kFrameCloudsOffset =
     kFrameParticlesOffset + kFrameParticleCap * kParticleStride * 4;
 constexpr int kFrameCampfiresOffset =
     kFrameCloudsOffset + kFrameCloudCap * kCloudStride * 4;
+// Telemetry block appended after the campfire records (still inside the
+// existing 64 KiB frame packet, no layout shifts for existing fields).
+constexpr int kFrameTelemetryOffset =
+    kFrameCampfiresOffset + kFrameCampfireCap * kCampfireStride * 4;
+enum TelemetrySlot : int {
+    TEL_CHICKENS = 0,        // adult + juvenile chickens
+    TEL_CHICKS = 1,          // juvenile chickens
+    TEL_EGGS = 2,            // live persistent eggs
+    TEL_COWS = 3,            // adult + juvenile cows
+    TEL_CALVES = 4,          // juvenile cows
+    TEL_GRASS_TO_DIRT = 5,   // cumulative cow grazing conversions
+    TEL_PREDATOR_FLEES = 6,  // cumulative chicken+cow flee reactions
+    TEL_EGGS_LAID = 7,       // cumulative eggs laid
+    TEL_EGGS_HATCHED = 8,    // cumulative eggs hatched into chicks
+    TEL_EGGS_SPOILED = 9,    // cumulative eggs spoiled uncollected
+    TEL_EGGS_COLLECTED = 10, // cumulative eggs collected by humans
+    TEL_EGGS_STOLEN = 11,    // cumulative eggs eaten by predators
+    TEL_COW_MATE_ATTEMPTS = 12,
+    TEL_COW_MATE_SUCCESS = 13,
+    TEL_COW_BIRTHS = 14,     // cumulative calves born
+    TEL_GRASS_REGROWN = 15,  // cumulative dirt tiles regrown to grass
+    TEL_CULLED = 16,         // god-hand culls
+    TEL_WATER_DRIED = 17,    // god-hand dried water blocks
+    TEL_RAIN_ACTIVE = 18,    // weather hook: 1 while raining
+    TEL_CHICKEN_FEMALES = 19,// adult laying hens
+    TEL_COW_FEMALES = 20,    // adult cows
+    TEL_SLOT_COUNT = 24
+};
 constexpr int kFrameBytes =
-    ((kFrameCampfiresOffset + kFrameCampfireCap * kCampfireStride * 4 + 255) / 256) * 256;
+    ((kFrameTelemetryOffset + TEL_SLOT_COUNT * 4 + 255) / 256) * 256;
 
 // Dirty chunk handoff entry: int32 chunkIndex, uint32 flags, 8192 bytes data.
 constexpr int kDirtyEntryBytes = 8 + kChunkVolume;

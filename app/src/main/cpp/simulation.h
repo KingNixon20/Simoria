@@ -17,6 +17,8 @@ namespace sim {
 
 constexpr int kMaxAnimals = 140;
 constexpr int kMaxVillagers = 128;
+constexpr int kMaxChickens = 20;
+constexpr int kMaxHumans = 30;
 constexpr int kMaxParticles = 700;
 constexpr int kMaxAcorns = 160;
 constexpr int kMaxResources = 768;
@@ -36,7 +38,27 @@ constexpr float kObjectRangeScale = 2.f * 6.f; // RESOLUTION * OBJECT_SCALE
 constexpr int kObjectSize = 12;                 // 2 * 6
 constexpr int kInitialRockLayers = 2;
 
-constexpr float kAiStaggerDt = 2.f; // 2 cohorts -> each entity updates every 2 ticks
+constexpr int kAiStaggerCohorts = 2; // id % k == tick % k
+constexpr float kAiStaggerDt = static_cast<float>(kAiStaggerCohorts); // each entity updates every k ticks
+
+// --- Chicken / cow ecosystem tuning ----------------------------------------
+constexpr int kMaxEggs = 128;
+constexpr int kMaxGrassRegrow = 1024;
+// Wall-clock timers (advanced by unscaled real frame dt, independent of
+// simSpeed): egg laying every 5 minutes, cow breeding cooldown 30 minutes.
+constexpr float kChickenEggIntervalSeconds = 300.f;
+constexpr float kCowMateCooldownSeconds = 1800.f;
+constexpr float kChickenEggSpoilSeconds = 600.f; // sim seconds until spoil
+constexpr float kChickenIncubationSeconds = 120.f; // sim seconds to hatch
+constexpr float kCowGestationSeconds = 22.f; // sim seconds
+constexpr float kChickenHungerDecayPerSec = 0.35f;
+constexpr float kChickenThirstDecayPerSec = 0.50f;
+constexpr float kCowHungerDecayPerSec = 0.18f;
+constexpr float kCowThirstDecayPerSec = 0.22f;
+constexpr float kAnimalDrinkRatePerSec = 18.f;
+constexpr float kRainThirstRestorePerSec = 4.f;
+constexpr float kGrassRegrowSeconds = 45.f;
+constexpr float kGrassRegrowNearWaterSeconds = 20.f;
 
 // --- Human survival / persistent economy tuning -----------------------------
 constexpr int kMaxStockpiles = 32;
@@ -67,6 +89,10 @@ enum CommandType : int {
     CMD_SKIP_DAY = 4,
     CMD_SKIP_NIGHT = 5,
     CMD_GENERATE_TERRAIN = 6,
+    CMD_GOD_FOOD = 7,
+    CMD_GOD_CULL = 8,
+    CMD_GOD_DRY_WATER = 9,
+    CMD_GOD_WEATHER = 10,
 };
 
 struct Command {
@@ -133,6 +159,11 @@ public:
     void enqueueInteract(float worldX, float worldZ);
     void enqueueSkip(bool day);
     void enqueueGenerateTerrain();
+    // God-hand hooks: food drop, cull radius, dry water radius, weather.
+    void enqueueGodFood(float worldX, float worldZ);
+    void enqueueCull(float worldX, float worldZ, float radius);
+    void enqueueDryWater(float worldX, float worldZ, float radius);
+    void enqueueWeather(bool rain, float durationSeconds = 120.f);
     void setBlockTrackedCmd(int x, int y, int z, int id) { setBlockImmediate(x, y, z, id); }
 
     // --- Render-thread handoff ---------------------------------------------
@@ -189,10 +220,14 @@ private:
     // Entities
     int addAnimal(int id, int kind, float x, float z, float y);
     int addVillager(int id, float x, float z, float y);
+    int livingKindCount(int kind) const;
+    int livingVillagerCount() const;
     void removeAnimalAt(int idx);
     void removeVillagerAt(int idx);
     void updateAnimal(int i, float dt, float centerX, float centerZ, float worldBounds,
                       float herdCX, float herdCZ, int herdCount);
+    void updateChickenAI(int i, float dt, float centerX, float centerZ, float worldBounds);
+    void updateCowAI(int i, float dt, float centerX, float centerZ, float worldBounds);
     void updateVillager(int i, float dt, float centerX, float centerZ, float worldBounds);
     void moveVillagerBehavior(int i, float dt, float centerX, float centerZ, float worldBounds);
     void moveAnimalMovement(int i, float dt, float centerX, float centerZ, float worldBounds);
@@ -200,6 +235,27 @@ private:
     void farmMatchmaking();
     void processBirths();
     void processDeadEntities();
+
+    // Chickens / cows / persistent eggs / grass regrowth
+    int spawnEgg(float x, float y, float z, bool fertile);
+    void removeEggAt(int idx);
+    void updateEggs(float dt);
+    void processGrassRegrowth(float dt);
+    bool isWaterColumn(int ix, int iz) const;
+    bool isWalkableLand(float x, float z) const;
+    bool isNearWaterTile(int ix, int iy, int iz) const;
+    bool findNearbyGrassTile(float x, float z, int maxRadius, int& gx, int& gz) const;
+    void convertGrassToDirt(int gx, int gy, int gz);
+    void registerGrassRegrow(int gx, int gy, int gz);
+    void addSeparation(float x, float z, float radius, int selfIdx,
+                       const SpatialGrid& grid, float& tx, float& tz) const;
+    void applyFleeStep(float& tx, float& tz, float x, float z,
+                       float threatX, float threatZ, float dist);
+    int findChickenFlockTarget(int selfIdx, float x, float z, float homeX, float homeZ,
+                               float homeRange, float& tx, float& tz, Rng& rng) const;
+    int findCowHerdTarget(int selfIdx, float x, float z, float homeX, float homeZ,
+                          float homeRange, float& tx, float& tz, Rng& rng) const;
+    int findCowMatePartner(int selfIdx, float x, float z, float& px, float& pz) const;
 
     // Trees / flora
     int treeTrunkHeight(int style, int stage) const;
@@ -347,6 +403,13 @@ private:
     float anBreedCd_[kMaxAnimals], anHomeX_[kMaxAnimals], anHomeZ_[kMaxAnimals];
     float anTargetX_[kMaxAnimals], anTargetZ_[kMaxAnimals], anStateTimer_[kMaxAnimals];
     float anPackX_[kMaxAnimals], anPackZ_[kMaxAnimals];
+    uint8_t anSex_[kMaxAnimals];   // AnimalSex
+    uint8_t anStage_[kMaxAnimals]; // AnimalStage
+    float anThirst_[kMaxAnimals];  // 0..100 fullness (100 = quenched)
+    int anTargetId_[kMaxAnimals]; // generic target entity handle (-1 none)
+    float anGrowth_[kMaxAnimals];  // 0..1 juvenile growth progress
+    float anNextEggTime_[kMaxAnimals];  // wall-clock seconds
+    float anNextMateTime_[kMaxAnimals]; // wall-clock seconds
     uint64_t anRng_[kMaxAnimals];
 
     int viCount_ = 0;
@@ -396,6 +459,39 @@ private:
     uint64_t lastShoreRebuildTick_ = 0;
     std::unique_ptr<uint8_t[]> shoreBits_;
 
+    // Persistent egg entities.
+    int eggCount_ = 0;
+    int eggId_[kMaxEggs];
+    float eggX_[kMaxEggs], eggY_[kMaxEggs], eggZ_[kMaxEggs];
+    float eggAge_[kMaxEggs];    // sim seconds since laid
+    float eggSpoil_[kMaxEggs];  // sim seconds remaining before spoil
+    uint8_t eggFertile_[kMaxEggs];
+    int nextEggId_ = 1;
+
+    // Dirt tiles queued to regrow into grass (fixed pool).
+    int grassRegrowCount_ = 0;
+    int grX_[kMaxGrassRegrow], grY_[kMaxGrassRegrow], grZ_[kMaxGrassRegrow];
+    float grTimer_[kMaxGrassRegrow];
+
+    // Wall-clock timer clock (unscaled by simSpeed) and event counters.
+    float wallClockSeconds_ = 0.f;
+    int eggsLaidCount_ = 0;
+    int eggsHatchedCount_ = 0;
+    int eggsSpoiledCount_ = 0;
+    int eggsCollectedCount_ = 0;
+    int eggsStolenCount_ = 0;
+    int grassToDirtCount_ = 0;
+    int grassRegrownCount_ = 0;
+    int predatorFleeCount_ = 0;
+    int cowMateAttempts_ = 0;
+    int cowMateSuccess_ = 0;
+    int cowBirthsCount_ = 0;
+    int culledCount_ = 0;
+    int waterDriedCount_ = 0;
+    bool raining_ = false;
+    float rainTimer_ = 0.f;
+    int telScratch_[TEL_SLOT_COUNT];
+
     // Water particles / acorns
     int ptCount_ = 0;
     float ptX_[kMaxParticles], ptY_[kMaxParticles], ptZ_[kMaxParticles], ptVy_[kMaxParticles];
@@ -444,6 +540,11 @@ private:
     SpatialGrid barnFreeGrid_;
     SpatialGrid stockpileFreeGrid_;
     SpatialGrid storageFoodGrid_;
+    // Allocated once on the heap to keep Simulation small enough for stack
+    // allocation in host tests / callers.
+    std::unique_ptr<SpatialGrid> chickenGrid_;
+    std::unique_ptr<SpatialGrid> cowGrid_;
+    std::unique_ptr<SpatialGrid> eggGrid_;
     float herdCX_[ANIMAL_KIND_COUNT];
     float herdCZ_[ANIMAL_KIND_COUNT];
     int herdCount_[ANIMAL_KIND_COUNT];

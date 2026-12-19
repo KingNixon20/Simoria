@@ -68,6 +68,27 @@ public:
         return false;
     }
 
+    // Visits every stored entry within radius without allocating.
+    template <typename Fn>
+    void forEachWithin(float x, float z, float radius, Fn&& fn) const {
+        if (count_ == 0) return;
+        float r2 = radius * radius;
+        int c0x = clampCellX((x - radius) / cellSize_);
+        int c1x = clampCellX((x + radius) / cellSize_);
+        int c0z = clampCellZ((z - radius) / cellSize_);
+        int c1z = clampCellZ((z + radius) / cellSize_);
+        for (int cz = c0z; cz <= c1z; ++cz) {
+            int rowBase = cz * cols_;
+            for (int cx = c0x; cx <= c1x; ++cx) {
+                for (int e = heads_[rowBase + cx]; e >= 0; e = next_[e]) {
+                    float dx = px_[e] - x;
+                    float dz = pz_[e] - z;
+                    if (dx * dx + dz * dz <= r2) fn(px_[e], pz_[e], payload_[e]);
+                }
+            }
+        }
+    }
+
     int nearest(float x, float z, float maxRadius, int excludeHandle = -1) {
         bestX_ = 0.f;
         bestZ_ = 0.f;

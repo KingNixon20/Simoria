@@ -52,9 +52,14 @@ object SimTypes {
         FOX("FOX", false, false, 0f, 0f, 0f, 0f, 0f),
         RABBIT("RABBIT", false, true, 0f, 0f, 0f, 0f, 0f),
         CAMEL("CAMEL", false, true, 0f, 0f, 0f, 0f, 0f),
-        CHICKEN("CHICKEN", true, true, 20f, 90f, 6f, 14f, 70f),
-        COW("COW", true, true, 30f, 160f, 12f, 26f, 150f),
-        PIG("PIG", true, true, 22f, 110f, 9f, 18f, 100f);
+        // Chickens mature in 8 in-game days (8 * 120 s); egg laying is on a
+        // wall-clock 5 minute timer in the native AI.
+        CHICKEN("CHICKEN", true, true, 960f, 3600f, 0f, 0f, 70f),
+        // Cows mature in 3 in-game days; mating cooldown is wall-clock 30 min.
+        COW("COW", true, true, 360f, 5400f, 22f, 1800f, 150f),
+        PIG("PIG", true, true, 22f, 110f, 9f, 18f, 100f),
+        // Snapshot-only visual kind for persistent egg entities.
+        EGG("EGG", false, true, 0f, 0f, 0f, 0f, 0f);
 
         companion object {
             /** Species offered in the create-mode animal sub-palette. */
@@ -62,12 +67,18 @@ object SimTypes {
         }
     }
 
+    /** Ordinals mirror AnimalState in sim_types.h (append-only). */
     enum class AnimalState {
         GRAZE,
         WANDER,
         FLEE,
         HUNT,
-        REST
+        REST,
+        DRINK,
+        ALERTED,
+        PANIC,
+        DOZE,
+        MATE
     }
 
     enum class ResourceKind {

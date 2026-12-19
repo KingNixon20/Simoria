@@ -141,6 +141,26 @@ class EcosystemSimulation(
     @Volatile private var profWaterAvgMsValue = 0f
     @Volatile private var jniUploadMsValue = 0f
     @Volatile private var lastJniPollMsValue = 0f
+    // Ecology telemetry (chickens/eggs/cows/grass/predator counters).
+    @Volatile private var hudChickensValue = 0
+    @Volatile private var hudChicksValue = 0
+    @Volatile private var hudEggsValue = 0
+    @Volatile private var hudCowsValue = 0
+    @Volatile private var hudCalvesValue = 0
+    @Volatile private var hudGrassToDirtValue = 0
+    @Volatile private var hudPredatorFleesValue = 0
+    @Volatile private var hudEggsLaidValue = 0
+    @Volatile private var hudEggsHatchedValue = 0
+    @Volatile private var hudEggsSpoiledValue = 0
+    @Volatile private var hudEggsCollectedValue = 0
+    @Volatile private var hudEggsStolenValue = 0
+    @Volatile private var hudCowMateAttemptsValue = 0
+    @Volatile private var hudCowMateSuccessValue = 0
+    @Volatile private var hudCowBirthsValue = 0
+    @Volatile private var hudGrassRegrownValue = 0
+    @Volatile private var hudCulledValue = 0
+    @Volatile private var hudWaterDriedValue = 0
+    @Volatile private var hudRainActiveValue = 0
     @Volatile var lastMirrorApplyMs: Float = 0f; private set
 
     // Rolling profiling bridge for SceneRenderer's existing log line.
@@ -332,6 +352,25 @@ class EcosystemSimulation(
         activeWaterCountValue = frameBuffer.getInt(NativeSim.H_ACTIVE_WATER)
         waterFlowStepCountValue = frameBuffer.getInt(NativeSim.H_FLOW_STEPS)
         waterGraceValue = frameBuffer.getFloat(NativeSim.H_WATER_GRACE)
+        hudChickensValue = telemetryInt(NativeSim.H_CHICKENS)
+        hudChicksValue = telemetryInt(NativeSim.H_CHICKS)
+        hudEggsValue = telemetryInt(NativeSim.H_EGGS)
+        hudCowsValue = telemetryInt(NativeSim.H_COWS)
+        hudCalvesValue = telemetryInt(NativeSim.H_CALVES)
+        hudGrassToDirtValue = telemetryInt(NativeSim.H_GRASS_TO_DIRT)
+        hudPredatorFleesValue = telemetryInt(NativeSim.H_PREDATOR_FLEES)
+        hudEggsLaidValue = telemetryInt(NativeSim.H_EGGS_LAID)
+        hudEggsHatchedValue = telemetryInt(NativeSim.H_EGGS_HATCHED)
+        hudEggsSpoiledValue = telemetryInt(NativeSim.H_EGGS_SPOILED)
+        hudEggsCollectedValue = telemetryInt(NativeSim.H_EGGS_COLLECTED)
+        hudEggsStolenValue = telemetryInt(NativeSim.H_EGGS_STOLEN)
+        hudCowMateAttemptsValue = telemetryInt(NativeSim.H_COW_MATE_ATTEMPTS)
+        hudCowMateSuccessValue = telemetryInt(NativeSim.H_COW_MATE_SUCCESS)
+        hudCowBirthsValue = telemetryInt(NativeSim.H_COW_BIRTHS)
+        hudGrassRegrownValue = telemetryInt(NativeSim.H_GRASS_REGROWN)
+        hudCulledValue = telemetryInt(NativeSim.H_CULLED)
+        hudWaterDriedValue = telemetryInt(NativeSim.H_WATER_DRIED)
+        hudRainActiveValue = telemetryInt(NativeSim.H_RAIN_ACTIVE)
         activeEntityCountValue = frameBuffer.getInt(NativeSim.H_ACTIVE_ENTITIES)
         dirtyChunksMeshedValue = frameBuffer.getInt(NativeSim.H_DIRTY_MESHED)
         dirtyChunksPendingValue = frameBuffer.getInt(NativeSim.H_DIRTY_PENDING)
@@ -361,6 +400,9 @@ class EcosystemSimulation(
         profAiNsSum = (aiAvg * n * 1_000_000f).toLong()
         profWaterNsSum = (waterAvg * n * 1_000_000f).toLong()
     }
+
+    private fun telemetryInt(slot: Int): Int =
+        frameBuffer.getInt(NativeSim.TELEMETRY_OFFSET + slot * 4)
 
     private fun resyncTerrainFromNative() {
         if (destroyed) return
@@ -489,6 +531,32 @@ class EcosystemSimulation(
     fun generateTerrain() {
         if (destroyed) return
         NativeSim.nativeGenerateTerrain(handle)
+        drainSyncAndPoll()
+    }
+
+    // --- God-hand hooks -----------------------------------------------------
+
+    fun godDropFood(worldX: Float, worldZ: Float) {
+        if (destroyed) return
+        NativeSim.nativeGodFood(handle, worldX, worldZ)
+        drainSyncAndPoll()
+    }
+
+    fun cullAt(worldX: Float, worldZ: Float, radius: Float = 6f) {
+        if (destroyed) return
+        NativeSim.nativeCull(handle, worldX, worldZ, radius)
+        drainSyncAndPoll()
+    }
+
+    fun dryWaterAt(worldX: Float, worldZ: Float, radius: Float = 4f) {
+        if (destroyed) return
+        NativeSim.nativeDryWater(handle, worldX, worldZ, radius)
+        drainSyncAndPoll()
+    }
+
+    fun triggerWeather(rain: Boolean, durationSeconds: Float = 120f) {
+        if (destroyed) return
+        NativeSim.nativeWeather(handle, rain, durationSeconds)
         drainSyncAndPoll()
     }
 
@@ -652,6 +720,25 @@ class EcosystemSimulation(
     val hudStockpiles: Int get() = hudStockpilesValue
     val hudXp: Int get() = hudXpValue
     val hudLevel: Int get() = hudLevelValue
+    val hudChickens: Int get() = hudChickensValue
+    val hudChicks: Int get() = hudChicksValue
+    val hudEggs: Int get() = hudEggsValue
+    val hudCows: Int get() = hudCowsValue
+    val hudCalves: Int get() = hudCalvesValue
+    val hudGrassToDirt: Int get() = hudGrassToDirtValue
+    val hudPredatorFlees: Int get() = hudPredatorFleesValue
+    val hudEggsLaid: Int get() = hudEggsLaidValue
+    val hudEggsHatched: Int get() = hudEggsHatchedValue
+    val hudEggsSpoiled: Int get() = hudEggsSpoiledValue
+    val hudEggsCollected: Int get() = hudEggsCollectedValue
+    val hudEggsStolen: Int get() = hudEggsStolenValue
+    val hudCowMateAttempts: Int get() = hudCowMateAttemptsValue
+    val hudCowMateSuccess: Int get() = hudCowMateSuccessValue
+    val hudCowBirths: Int get() = hudCowBirthsValue
+    val hudGrassRegrown: Int get() = hudGrassRegrownValue
+    val hudCulled: Int get() = hudCulledValue
+    val hudWaterDried: Int get() = hudWaterDriedValue
+    val hudRainActive: Int get() = hudRainActiveValue
 
     // ------------------------------------------------------------------
     // Save / load (world RLE via mirror + native ecosystem blob)

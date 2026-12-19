@@ -64,7 +64,8 @@ class VoxelEntityRenderer {
         floatArrayOf(0.84f, 0.70f, 0.46f), // CAMEL
         floatArrayOf(0.95f, 0.92f, 0.84f), // CHICKEN
         floatArrayOf(0.93f, 0.91f, 0.87f), // COW
-        floatArrayOf(0.93f, 0.66f, 0.67f)  // PIG
+        floatArrayOf(0.93f, 0.66f, 0.67f), // PIG
+        floatArrayOf(0.96f, 0.93f, 0.84f)  // EGG
     )
     private val animalBodyDark = Array(animalBody.size) { i -> scaleColor(animalBody[i], 0.74f) }
     private val animalLeg = arrayOf(
@@ -76,7 +77,8 @@ class VoxelEntityRenderer {
         floatArrayOf(0.64f, 0.52f, 0.36f),
         floatArrayOf(0.86f, 0.56f, 0.22f), // CHICKEN legs/beak
         floatArrayOf(0.24f, 0.23f, 0.23f), // COW hooves
-        floatArrayOf(0.78f, 0.52f, 0.54f)  // PIG trotters
+        floatArrayOf(0.78f, 0.52f, 0.54f), // PIG trotters
+        floatArrayOf(0.80f, 0.72f, 0.58f)  // EGG shade
     )
     private val animalHead = arrayOf(
         floatArrayOf(0.75f, 0.58f, 0.38f),
@@ -87,16 +89,17 @@ class VoxelEntityRenderer {
         floatArrayOf(0.80f, 0.66f, 0.44f),
         floatArrayOf(0.90f, 0.34f, 0.26f), // CHICKEN comb
         floatArrayOf(0.34f, 0.31f, 0.30f), // COW head
-        floatArrayOf(0.96f, 0.72f, 0.72f)  // PIG snout
+        floatArrayOf(0.96f, 0.72f, 0.72f), // PIG snout
+        floatArrayOf(0.98f, 0.95f, 0.88f)  // EGG shell
     )
 
     // Fine-unit proportions (multiplied by FINE_UNIT * species scale * growth).
-    private val anBodyLen = floatArrayOf(3.6f, 3.4f, 3.8f, 2.8f, 2.0f, 4.8f, 1.8f, 4.8f, 3.5f)
-    private val anBodyH = floatArrayOf(1.7f, 2.0f, 1.6f, 1.3f, 1.2f, 1.8f, 1.4f, 2.1f, 1.8f)
-    private val anBodyW = floatArrayOf(1.3f, 1.6f, 1.4f, 1.2f, 1.2f, 1.5f, 1.4f, 1.7f, 1.6f)
-    private val anLegH = floatArrayOf(2.2f, 1.2f, 1.8f, 1.2f, 0.8f, 3.0f, 1.0f, 1.8f, 1.0f)
-    private val anNeck = floatArrayOf(1.2f, 0.45f, 0.65f, 0.45f, 0.25f, 1.8f, 0.55f, 0.65f, 0.45f)
-    private val animalScale = floatArrayOf(1.15f, 1.05f, 1.05f, 0.95f, 0.85f, 1.10f, 1.15f, 1.20f, 1.00f)
+    private val anBodyLen = floatArrayOf(3.6f, 3.4f, 3.8f, 2.8f, 2.0f, 4.8f, 1.8f, 4.8f, 3.5f, 1.0f)
+    private val anBodyH = floatArrayOf(1.7f, 2.0f, 1.6f, 1.3f, 1.2f, 1.8f, 1.4f, 2.1f, 1.8f, 1.3f)
+    private val anBodyW = floatArrayOf(1.3f, 1.6f, 1.4f, 1.2f, 1.2f, 1.5f, 1.4f, 1.7f, 1.6f, 1.0f)
+    private val anLegH = floatArrayOf(2.2f, 1.2f, 1.8f, 1.2f, 0.8f, 3.0f, 1.0f, 1.8f, 1.0f, 0f)
+    private val anNeck = floatArrayOf(1.2f, 0.45f, 0.65f, 0.45f, 0.25f, 1.8f, 0.55f, 0.65f, 0.45f, 0f)
+    private val animalScale = floatArrayOf(1.15f, 1.05f, 1.05f, 0.95f, 0.85f, 1.10f, 1.15f, 1.20f, 1.00f, 0.72f)
 
     // Reused box batches — avoid a ~250 KB FloatArray allocation per rebuild.
     private val entityBatch = VoxelMeshBuilder.BoxBatch(256)
@@ -307,7 +310,9 @@ class VoxelEntityRenderer {
         val rx = fz
         val rz = -fx
 
-        val g = if (a.kind.isFarm) a.growth.coerceIn(0.45f, 1f) else 1f
+        val g = if (a.kind.isFarm || a.kind == AnimalKind.EGG) {
+            a.growth.coerceIn(0.45f, 1f)
+        } else 1f
         val u = FINE_UNIT * animalScale[k] * g
         val ctx = partCtx
         ctx.batch = batch
@@ -319,6 +324,11 @@ class VoxelEntityRenderer {
             sx: Float, sy: Float, sz: Float,
             color: FloatArray
         ) = ctx.put(ox, oy, oz, sx, sy, sz, color)
+
+        if (a.kind == AnimalKind.EGG) {
+            addEgg(ctx, body, bodyDark)
+            return
+        }
 
         if (coarse) {
             addAnimalCoarse(ctx, k, body, leg, head)
@@ -496,6 +506,23 @@ class VoxelEntityRenderer {
             }
             else -> {}
         }
+    }
+
+    /** Persistent egg: small warm shell with a shaded base. */
+    private fun addEgg(
+        ctx: AnimalPartCtx,
+        body: FloatArray,
+        bodyDark: FloatArray
+    ) {
+        fun put(
+            ox: Float, oy: Float, oz: Float,
+            sx: Float, sy: Float, sz: Float,
+            color: FloatArray
+        ) = ctx.put(ox, oy, oz, sx, sy, sz, color)
+        put(0f, 0.36f, 0f, 0.78f, 0.30f, 0.78f, bodyDark)
+        put(0f, 0.72f, 0f, 0.98f, 0.62f, 0.98f, body)
+        put(0f, 1.18f, 0f, 0.80f, 0.46f, 0.80f, body)
+        put(0f, 1.48f, 0f, 0.48f, 0.28f, 0.48f, body)
     }
 
     /** Simplified distant-LOD silhouette shared by all animal species. */

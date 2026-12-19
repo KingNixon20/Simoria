@@ -304,8 +304,8 @@ private enum class HudIcon { CREATE, TERRAIN, PLAY, PAUSE, FAST, NEW, RESET, WAT
 /**
  * Retro 16-bit HUD:
  *  - top bar: TIME · XP · LEVEL · TICK speed with a pixel XP meter
- *  - bottom dock: square pixel-art control tiles (CREATE, speed, NEW,
- *    VIEW/RESET) in a chunky beveled panel
+ *  - bottom dock: square pixel-art control tiles (CREATE, TERRAIN, WATER,
+ *    NEW, VIEW/RESET) in a chunky beveled panel
  *  - create mode: a pixel panel above the dock with a horizontally
  *    scrollable element tray and a segmented brush bar
  */
@@ -333,10 +333,13 @@ fun HudOverlay(
     onBrushSizeChange: (Int) -> Unit,
     onResetAnchor: () -> Unit,
     onRegenerate: () -> Unit,
-    onCycleSpeed: () -> Unit,
     onCycleWaterQuality: () -> Unit,
     onCreateToggle: () -> Unit,
     onTerrainToggle: () -> Unit,
+    pauseMenuOpen: Boolean,
+    onOpenPauseMenu: () -> Unit,
+    onResumeFromPause: () -> Unit,
+    onReturnToMainMenu: () -> Unit,
     onSelectElement: (CreateElement) -> Unit,
     onSelectAnimalKind: (AnimalKind) -> Unit,
     onSelectTerrainTool: (TerrainTool) -> Unit,
@@ -363,7 +366,8 @@ fun HudOverlay(
             onSaveWorld = onSaveWorld,
             onSetSimSpeed = onSetSimSpeed,
             onSkipToDay = onSkipToDay,
-            onSkipToNight = onSkipToNight
+            onSkipToNight = onSkipToNight,
+            onOpenPauseMenu = onOpenPauseMenu
         )
 
         // --- Bottom stack: hint → create tray → control dock --------------
@@ -431,14 +435,20 @@ fun HudOverlay(
                 freeMode = freeMode,
                 createMode = createMode,
                 terrainMode = terrainMode,
-                simSpeed = simSpeed,
                 onCreateToggle = onCreateToggle,
                 onTerrainToggle = onTerrainToggle,
-                onCycleSpeed = onCycleSpeed,
                 waterQualityLabel = waterQualityLabel,
                 onCycleWaterQuality = onCycleWaterQuality,
                 onRegenerate = onRegenerate,
                 onResetAnchor = onResetAnchor
+            )
+        }
+
+        // --- Pause menu overlay -------------------------------------------
+        if (pauseMenuOpen) {
+            PauseMenuOverlay(
+                onResume = onResumeFromPause,
+                onReturnToMainMenu = onReturnToMainMenu
             )
         }
     }
@@ -458,7 +468,8 @@ private fun TopStatsBar(
     onSaveWorld: () -> Unit,
     onSetSimSpeed: (SimSpeed) -> Unit,
     onSkipToDay: () -> Unit,
-    onSkipToNight: () -> Unit
+    onSkipToNight: () -> Unit,
+    onOpenPauseMenu: () -> Unit
 ) {
     SideEffect { PerfCounters.onHudRecompose() }
     var timeMenuOpen by remember { mutableStateOf(false) }
@@ -617,6 +628,8 @@ private fun TopStatsBar(
                     value = tickSpeedLabel,
                     accent = Sage
                 )
+                CellDivider()
+                PauseIconButton(onClick = onOpenPauseMenu)
             }
             Spacer(Modifier.height(5.dp))
             PixelProgressBar(
@@ -658,6 +671,115 @@ private fun TopStatsBar(
                 SavePillButton(onClick = onSaveWorld)
             }
         }
+    }
+}
+
+@Composable
+private fun PauseIconButton(onClick: () -> Unit) {
+    val interaction = remember { MutableInteractionSource() }
+    Box(
+        modifier = Modifier
+            .size(28.dp)
+            .pixelPanel(
+                bg = Color(0xFF1A2333),
+                hi = Amber,
+                shadow = RetroShadow,
+                borderWidth = 2.dp
+            )
+            .clickable(
+                interactionSource = interaction,
+                indication = null,
+                onClick = onClick
+            )
+            .padding(4.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Canvas(modifier = Modifier.fillMaxSize()) {
+            drawSprite(SPR_PAUSE, SpeedPalette)
+        }
+    }
+}
+
+@Composable
+private fun PauseMenuOverlay(
+    onResume: () -> Unit,
+    onReturnToMainMenu: () -> Unit
+) {
+    val scrimInteraction = remember { MutableInteractionSource() }
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color(0xB0050812))
+            .clickable(
+                interactionSource = scrimInteraction,
+                indication = null,
+                onClick = {}
+            ),
+        contentAlignment = Alignment.Center
+    ) {
+        Column(
+            modifier = Modifier
+                .width(220.dp)
+                .pixelPanel(
+                    bg = RetroPanel,
+                    hi = RetroHi,
+                    shadow = RetroShadow,
+                    borderWidth = 3.dp
+                )
+                .padding(horizontal = 16.dp, vertical = 14.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            PixelText(
+                text = "PAUSED",
+                color = Gold,
+                fontSize = 16.sp,
+                letterSpacing = 2.sp
+            )
+            PauseMenuButton(
+                label = "RESUME",
+                accent = Sage,
+                onClick = onResume
+            )
+            PauseMenuButton(
+                label = "MAIN MENU",
+                accent = Cyan,
+                onClick = onReturnToMainMenu
+            )
+        }
+    }
+}
+
+@Composable
+private fun PauseMenuButton(
+    label: String,
+    accent: Color,
+    onClick: () -> Unit
+) {
+    val interaction = remember { MutableInteractionSource() }
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .pixelPanel(
+                bg = Color(0xFF1A2333),
+                hi = accent,
+                shadow = RetroShadow,
+                borderWidth = 2.dp
+            )
+            .clickable(
+                interactionSource = interaction,
+                indication = null,
+                onClick = onClick
+            )
+            .padding(vertical = 10.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        PixelText(
+            text = label,
+            color = accent,
+            fontSize = 10.sp,
+            letterSpacing = 1.8.sp
+        )
     }
 }
 
@@ -768,20 +890,13 @@ private fun BottomControlBar(
     freeMode: Boolean,
     createMode: Boolean,
     terrainMode: Boolean,
-    simSpeed: SimSpeed,
     waterQualityLabel: String,
     onCreateToggle: () -> Unit,
     onTerrainToggle: () -> Unit,
-    onCycleSpeed: () -> Unit,
     onCycleWaterQuality: () -> Unit,
     onRegenerate: () -> Unit,
     onResetAnchor: () -> Unit
 ) {
-    val speedIcon = when (simSpeed) {
-        SimSpeed.PAUSE -> HudIcon.PAUSE
-        SimSpeed.X2, SimSpeed.X5 -> HudIcon.FAST
-        else -> HudIcon.PLAY
-    }
     Box(
         modifier = Modifier
             .fillMaxWidth()
@@ -806,13 +921,6 @@ private fun BottomControlBar(
                 tint = Color(0xFFD9A56B),
                 active = terrainMode,
                 onClick = onTerrainToggle
-            )
-            SquareTileButton(
-                icon = speedIcon,
-                label = simSpeed.label,
-                tint = Amber,
-                active = simSpeed != SimSpeed.X1,
-                onClick = onCycleSpeed
             )
             SquareTileButton(
                 icon = HudIcon.WATER,

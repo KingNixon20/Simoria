@@ -91,6 +91,8 @@ class MainActivity : ComponentActivity() {
     private var statusHint by mutableStateOf("Tap a surface to place the island")
     private var statusHintLockedUntil = 0L
     private var speedMode by mutableStateOf(SimSpeed.X1)
+    private var pauseMenuOpen by mutableStateOf(false)
+    private var speedBeforePauseMenu by mutableStateOf(SimSpeed.X1)
     private var createMode by mutableStateOf(false)
     private var selectedElement by mutableStateOf(CreateElement.SAND)
     private var selectedAnimalKind by mutableStateOf(AnimalKind.CHICKEN)
@@ -134,6 +136,7 @@ class MainActivity : ComponentActivity() {
     // ------------------------------------------------------------------
 
     private fun showModePicker() {
+        pauseMenuOpen = false
         val picker = ComposeView(this).apply {
             setBackgroundColor(AndroidColor.TRANSPARENT)
             setViewCompositionStrategy(
@@ -247,7 +250,8 @@ class MainActivity : ComponentActivity() {
                     Box(
                         Modifier
                             .fillMaxSize()
-                            .pointerInput(freeMode, isPlaced, createMode, terrainMode, selectedElement) {
+                            .pointerInput(freeMode, isPlaced, createMode, terrainMode, selectedElement, pauseMenuOpen) {
+                                if (pauseMenuOpen) return@pointerInput
                                 if ((createMode || terrainMode) && (isPlaced || freeMode)) {
                                     awaitEachGesture {
                                         val down = awaitFirstDown(requireUnconsumed = true)
@@ -308,7 +312,8 @@ class MainActivity : ComponentActivity() {
                                     }
                                 }
                             }
-                            .pointerInput(freeMode, isPlaced, createMode, terrainMode) {
+                            .pointerInput(freeMode, isPlaced, createMode, terrainMode, pauseMenuOpen) {
+                                if (pauseMenuOpen) return@pointerInput
                                 if ((createMode || terrainMode) && (isPlaced || freeMode)) {
                                     // Paint-mode gestures are handled by the combined
                                     // tap/drag pointerInput above.
@@ -490,6 +495,10 @@ class MainActivity : ComponentActivity() {
                                     renderer.setBrushSize(level)
                                 }
                             },
+                            pauseMenuOpen = pauseMenuOpen,
+                            onOpenPauseMenu = { openPauseMenu() },
+                            onResumeFromPause = { closePauseMenu() },
+                            onReturnToMainMenu = { returnToMainMenu() },
                             onCreateToggle = {
                                 createMode = !createMode
                                 if (createMode) terrainMode = false
@@ -563,10 +572,6 @@ class MainActivity : ComponentActivity() {
                                 glView?.queueEvent { simulation.regenerate() }
                                 synth.playTone(293.66f, durationMs = 420, gain = 0.12f, partials = 3)
                             },
-                            onCycleSpeed = {
-                                applySpeedMode(speedMode.next())
-                                synth.playTone(392.0f, durationMs = 180, gain = 0.08f, partials = 2)
-                            },
                             onCycleWaterQuality = {
                                 val next = waterQuality.next()
                                 waterQuality = next
@@ -605,6 +610,38 @@ class MainActivity : ComponentActivity() {
         }
 
         Log.i(TAG, "enterMode: GLSurfaceView + HUD installed (freeMode=$freeMode)")
+    }
+
+    private fun openPauseMenu() {
+        if (pauseMenuOpen) return
+        speedBeforePauseMenu = speedMode
+        pauseMenuOpen = true
+        if (!simulation.isPaused) simulation.isPaused = true
+    }
+
+    private fun closePauseMenu() {
+        if (!pauseMenuOpen) return
+        pauseMenuOpen = false
+        applySpeedMode(speedBeforePauseMenu)
+    }
+
+    private fun returnToMainMenu() {
+        pauseMenuOpen = false
+        simulation.setActivityActive(false)
+        glView?.onPause()
+        if (!freeMode) arController?.pause()
+        glView = null
+        arController?.destroy()
+        arController = null
+        freeCamera = null
+        isPlaced = false
+        createMode = false
+        terrainMode = false
+        statusHint = "Tap a surface to place the island"
+        // Restore the speed the player had before pausing so re-entering the
+        // world starts running again.
+        applySpeedMode(speedBeforePauseMenu)
+        showModePicker()
     }
 
     private fun applySpeedMode(mode: SimSpeed) {
@@ -652,6 +689,7 @@ class MainActivity : ComponentActivity() {
         uiScope.launch {
             var lastBirths = 0
             var lastMateChecks = 0
+            var lastEcoSig = ""
             while (true) {
                 // Read published scalar stats only — never touch the live
                 // simulation lists from the UI thread. Throttled to ~4 Hz and
@@ -664,6 +702,25 @@ class MainActivity : ComponentActivity() {
                 hudState.storedFood = simulation.hudStoredFood
                 hudState.barnCount = simulation.hudBarns
                 hudState.births = simulation.hudBirths
+                hudState.chickens = simulation.hudChickens
+                hudState.chicks = simulation.hudChicks
+                hudState.eggs = simulation.hudEggs
+                hudState.cows = simulation.hudCows
+                hudState.calves = simulation.hudCalves
+                hudState.grassToDirt = simulation.hudGrassToDirt
+                hudState.predatorFlees = simulation.hudPredatorFlees
+                val ecoSig = "chickens=${simulation.hudChickens} chicks=${simulation.hudChicks} " +
+                    "eggs=${simulation.hudEggs} laid=${simulation.hudEggsLaid} " +
+                    "hatched=${simulation.hudEggsHatched} spoiled=${simulation.hudEggsSpoiled} " +
+                    "collected=${simulation.hudEggsCollected} stolen=${simulation.hudEggsStolen} " +
+                    "cows=${simulation.hudCows} calves=${simulation.hudCalves} " +
+                    "births=${simulation.hudCowBirths} mates=${simulation.hudCowMateAttempts}/" +
+                    "${simulation.hudCowMateSuccess} g2d=${simulation.hudGrassToDirt} " +
+                    "regrown=${simulation.hudGrassRegrown} flees=${simulation.hudPredatorFlees}"
+                if (ecoSig != lastEcoSig) {
+                    Log.i("ECOLOGY", ecoSig)
+                    lastEcoSig = ecoSig
+                }
                 val births = simulation.hudBirths
                 val mateChecks = simulation.hudMateChecks
                 if (births != lastBirths || mateChecks != lastMateChecks) {

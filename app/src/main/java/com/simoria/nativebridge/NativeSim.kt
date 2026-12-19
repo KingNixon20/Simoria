@@ -77,6 +77,29 @@ object NativeSim {
     const val H_BIRTHS = 172
     const val H_MATE_CHECKS = 176
     const val H_STOCKPILES = 180
+    // Ecology telemetry block appended after campfires (int32 slots).
+    const val TELEMETRY_OFFSET = 64576
+    const val H_CHICKENS = 0
+    const val H_CHICKS = 1
+    const val H_EGGS = 2
+    const val H_COWS = 3
+    const val H_CALVES = 4
+    const val H_GRASS_TO_DIRT = 5
+    const val H_PREDATOR_FLEES = 6
+    const val H_EGGS_LAID = 7
+    const val H_EGGS_HATCHED = 8
+    const val H_EGGS_SPOILED = 9
+    const val H_EGGS_COLLECTED = 10
+    const val H_EGGS_STOLEN = 11
+    const val H_COW_MATE_ATTEMPTS = 12
+    const val H_COW_MATE_SUCCESS = 13
+    const val H_COW_BIRTHS = 14
+    const val H_GRASS_REGROWN = 15
+    const val H_CULLED = 16
+    const val H_WATER_DRIED = 17
+    const val H_RAIN_ACTIVE = 18
+    const val H_CHICKEN_FEMALES = 19
+    const val H_COW_FEMALES = 20
 
     @JvmStatic external fun nativeCreate(
         seed: Long, sizeX: Int, sizeY: Int, sizeZ: Int, startWorker: Boolean
@@ -122,6 +145,10 @@ object NativeSim {
     @JvmStatic external fun nativeSkipDay(handle: Long)
     @JvmStatic external fun nativeSkipNight(handle: Long)
 
+    @JvmStatic external fun nativeGodFood(handle: Long, worldX: Float, worldZ: Float)
+    @JvmStatic external fun nativeCull(handle: Long, worldX: Float, worldZ: Float, radius: Float)
+    @JvmStatic external fun nativeDryWater(handle: Long, worldX: Float, worldZ: Float, radius: Float)
+    @JvmStatic external fun nativeWeather(handle: Long, rain: Boolean, duration: Float)
     @JvmStatic external fun nativeGenerateTerrain(handle: Long)
     @JvmStatic external fun nativeTerrainRevision(handle: Long): Int
     @JvmStatic external fun nativeTerrainChunkCount(handle: Long): Int

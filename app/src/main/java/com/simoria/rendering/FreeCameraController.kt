@@ -121,7 +121,9 @@ class FreeCameraController {
         // while deep zooms never clip into nearby micro-voxels.
         val d = (distance * fitScale).coerceAtLeast(0.02f)
         val near = (d * 0.02f).coerceIn(0.0005f, 0.05f)
-        val far = (d * 10f).coerceIn(2f, 60f)
+        // Keep the far plane beyond the whole diorama even at close-up zoom so
+        // nearby ground and the far side of the island never clip away.
+        val far = (d * 10f).coerceIn(5f, 60f)
         Matrix.perspectiveM(out, 0, FOV_DEG, a, near, far)
     }
 

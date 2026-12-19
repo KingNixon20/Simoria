@@ -139,6 +139,30 @@ Java_com_simoria_nativebridge_NativeSim_nativeSkipNight(JNIEnv*, jclass, jlong h
 }
 
 JNIEXPORT void JNICALL
+Java_com_simoria_nativebridge_NativeSim_nativeGodFood(
+    JNIEnv*, jclass, jlong handle, jfloat worldX, jfloat worldZ) {
+    if (auto* s = simFrom(handle)) s->enqueueGodFood(worldX, worldZ);
+}
+
+JNIEXPORT void JNICALL
+Java_com_simoria_nativebridge_NativeSim_nativeCull(
+    JNIEnv*, jclass, jlong handle, jfloat worldX, jfloat worldZ, jfloat radius) {
+    if (auto* s = simFrom(handle)) s->enqueueCull(worldX, worldZ, radius);
+}
+
+JNIEXPORT void JNICALL
+Java_com_simoria_nativebridge_NativeSim_nativeDryWater(
+    JNIEnv*, jclass, jlong handle, jfloat worldX, jfloat worldZ, jfloat radius) {
+    if (auto* s = simFrom(handle)) s->enqueueDryWater(worldX, worldZ, radius);
+}
+
+JNIEXPORT void JNICALL
+Java_com_simoria_nativebridge_NativeSim_nativeWeather(
+    JNIEnv*, jclass, jlong handle, jboolean rain, jfloat duration) {
+    if (auto* s = simFrom(handle)) s->enqueueWeather(rain == JNI_TRUE, duration);
+}
+
+JNIEXPORT void JNICALL
 Java_com_simoria_nativebridge_NativeSim_nativeGenerateTerrain(JNIEnv*, jclass, jlong handle) {
     if (auto* s = simFrom(handle)) s->enqueueGenerateTerrain();
 }

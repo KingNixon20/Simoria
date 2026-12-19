@@ -4,6 +4,7 @@
 #include <cstring>
 #include <ctime>
 #include <vector>
+#include <memory>
 
 using namespace sim;
 
@@ -177,6 +178,8 @@ int main() {
         check(varied > 0, "generated terrain has hills");
         check(grass > 0, "generated terrain has grass biomes");
         check(hmax >= 12, "generated terrain has taller hills/mountains");
+        check(gen.waterBlockCount() > 0, "generated lakes/streams contain water");
+        check(gen.waterCellCount() > 0, "generated water cells registered for sim");
 
         // Round-trip chunk download works (used by Kotlin mirror resync).
         int total = gen.terrainChunkCount();
@@ -257,6 +260,112 @@ int main() {
         check(ef2.get<int32_t>(68) == humans, "humans round trip");
         check(ef2.get<int32_t>(160) == storedWood, "stored wood round trip");
         check(ef2.get<int32_t>(168) == barns, "barns round trip");
+    }
+
+    // 9) Autonomous chicken AI: egg laying, hatching, spoiling, growth/persistence.
+    {
+        auto eco = std::make_unique<Simulation>(42ULL, 256, 64, 256, false);
+        for (int z = 60; z <= 200; ++z)
+            for (int x = 60; x <= 200; ++x) eco->setBlockImmediate(x, 1, z, kGrass);
+        eco->enqueuePlaceObject(ANIMAL_ELEM, 120.f, 120.f, 2.f, CHICKEN);
+        eco->enqueuePlaceObject(ANIMAL_ELEM, 124.f, 120.f, 2.f, CHICKEN);
+        eco->enqueueSpawnElement(WATER_ELEM, 150.f, 100.f, 2.f, 1.f, 4);
+        eco->drainCommands();
+        for (int i = 0; i < 60; ++i) eco->advance(0.05f);
+        auto cf = std::make_unique<FrameView>();
+        // 300,000 raw-timer ms: three 5-minute wall-clock egg windows.
+        for (int i = 0; i < 60000; ++i) eco->advance(0.05f);
+        cf->reload(*eco);
+        int chickens = cf->get<int32_t>(kFrameTelemetryOffset + TEL_CHICKENS * 4);
+        int chicks = cf->get<int32_t>(kFrameTelemetryOffset + TEL_CHICKS * 4);
+        int laid = cf->get<int32_t>(kFrameTelemetryOffset + TEL_EGGS_LAID * 4);
+        int hatched = cf->get<int32_t>(kFrameTelemetryOffset + TEL_EGGS_HATCHED * 4);
+        int spoiled = cf->get<int32_t>(kFrameTelemetryOffset + TEL_EGGS_SPOILED * 4);
+        std::printf("chickens: total=%d chicks=%d laid=%d hatched=%d spoiled=%d\n",
+                    chickens, chicks, laid, hatched, spoiled);
+        check(chickens >= 1, "chicken population survives with grass+water");
+        check(laid >= 1, "adult hen laid eggs on 5-minute timer");
+        check(hatched >= 1, "fertile egg hatched into a chick");
+        check(spoiled >= 1, "uncollected egg spoiled");
+        // v3 save/load preserves egg/lifecycle state and telemetry counters.
+        std::vector<uint8_t> eblob = eco->exportState();
+        auto eco2 = std::make_unique<Simulation>(9ULL, 256, 64, 256, false);
+        eco2->importState(eblob.data(), eblob.size());
+        auto cf2 = std::make_unique<FrameView>();
+        cf2->reload(*eco2);
+        check(cf2->get<int32_t>(kFrameTelemetryOffset + TEL_CHICKENS * 4) == chickens,
+              "chicken count round trip");
+        check(cf2->get<int32_t>(kFrameTelemetryOffset + TEL_EGGS_LAID * 4) == laid,
+              "egg laying counter round trip");
+        check(cf2->get<int32_t>(kFrameTelemetryOffset + TEL_EGGS * 4) ==
+              cf->get<int32_t>(kFrameTelemetryOffset + TEL_EGGS * 4),
+              "live egg count round trip");
+    }
+
+    // 10) Cow AI: grazing grass->dirt, regrowth, mating/gestation -> calf.
+    {
+        auto cows = std::make_unique<Simulation>(99ULL, 256, 64, 256, false);
+        for (int z = 40; z <= 220; ++z)
+            for (int x = 40; x <= 220; ++x) cows->setBlockImmediate(x, 1, z, kGrass);
+        cows->enqueuePlaceObject(ANIMAL_ELEM, 120.f, 120.f, 2.f, COW);
+        cows->enqueuePlaceObject(ANIMAL_ELEM, 126.f, 120.f, 2.f, COW);
+        cows->drainCommands();
+        auto cf = std::make_unique<FrameView>();
+        for (int i = 0; i < 3000; ++i) cows->advance(0.05f);
+        cf->reload(*cows);
+        int calves = cf->get<int32_t>(kFrameTelemetryOffset + TEL_CALVES * 4);
+        int attempts = cf->get<int32_t>(kFrameTelemetryOffset + TEL_COW_MATE_ATTEMPTS * 4);
+        int births = cf->get<int32_t>(kFrameTelemetryOffset + TEL_COW_BIRTHS * 4);
+        int g2d = cf->get<int32_t>(kFrameTelemetryOffset + TEL_GRASS_TO_DIRT * 4);
+        int regrown = cf->get<int32_t>(kFrameTelemetryOffset + TEL_GRASS_REGROWN * 4);
+        std::printf("cows: calves=%d mateAttempts=%d births=%d g2d=%d regrown=%d\n",
+                    calves, attempts, births, g2d, regrown);
+        check(attempts >= 1, "eligible cow pair attempted mating");
+        check(births >= 1 && calves >= 1, "cow gestation produced a calf");
+        check(g2d >= 1, "cow grazing converted grass to dirt");
+        check(regrown >= 1, "grazed dirt regrew into grass");
+    }
+
+    // 11) Predator flee reaction + god-hand weather/cull hooks.
+    {
+        auto god = std::make_unique<Simulation>(7ULL, 256, 64, 256, false);
+        for (int z = 80; z <= 180; ++z)
+            for (int x = 80; x <= 180; ++x) god->setBlockImmediate(x, 1, z, kGrass);
+        god->enqueuePlaceObject(ANIMAL_ELEM, 120.f, 120.f, 2.f, CHICKEN);
+        god->enqueuePlaceObject(ANIMAL_ELEM, 124.f, 120.f, 2.f, COW);
+        god->enqueuePlaceObject(ANIMAL_ELEM, 130.f, 120.f, 2.f, WOLF);
+        god->enqueueWeather(true, 60.f);
+        god->enqueueGodFood(140.f, 140.f);
+        god->drainCommands();
+        auto gf = std::make_unique<FrameView>();
+        for (int i = 0; i < 40; ++i) god->advance(0.05f);
+        gf->reload(*god);
+        int flees = gf->get<int32_t>(kFrameTelemetryOffset + TEL_PREDATOR_FLEES * 4);
+        int rain = gf->get<int32_t>(kFrameTelemetryOffset + TEL_RAIN_ACTIVE * 4);
+        check(flees >= 1, "chicken/cow flee from nearby predator");
+        check(rain == 1, "weather hook activates rain");
+        god->enqueueCull(120.f, 120.f, 100.f);
+        for (int i = 0; i < 5; ++i) god->advance(0.05f);
+        gf->reload(*god);
+        check(gf->get<int32_t>(kFrameTelemetryOffset + TEL_CULLED * 4) >= 1,
+              "god-hand cull removes an animal");
+    }
+
+    // 12) Population caps: max 30 humans and 20 chickens.
+    {
+        auto caps = std::make_unique<Simulation>(31ULL, 256, 64, 256, false);
+        for (int i = 0; i < 36; ++i) {
+            caps->enqueuePlaceObject(HUMAN, 60.f + (i % 6) * 7.f, 60.f + (i / 6) * 7.f, 2.f, -1);
+            caps->enqueuePlaceObject(ANIMAL_ELEM, 170.f + (i % 6) * 5.f, 120.f + (i / 6) * 5.f, 2.f, CHICKEN);
+        }
+        caps->drainCommands();
+        auto cf = std::make_unique<FrameView>();
+        cf->reload(*caps);
+        int humans = cf->get<int32_t>(68);
+        int animals = cf->get<int32_t>(72);
+        std::printf("caps: humans=%d chickens=%d\n", humans, animals);
+        check(humans == kMaxHumans, "human population capped at 30");
+        check(animals == kMaxChickens, "chicken population capped at 20");
     }
 
     if (failures == 0) {

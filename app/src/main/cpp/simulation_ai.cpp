@@ -902,7 +902,8 @@ int Simulation::findEligiblePartner(int viIdx) const {
 }
 
 int Simulation::spawnChild(int parentIdx) {
-    if (viCount_ >= kMaxVillagers || parentIdx < 0 || parentIdx >= viCount_) return -1;
+    if (viCount_ >= kMaxVillagers || livingVillagerCount() >= kMaxHumans ||
+        parentIdx < 0 || parentIdx >= viCount_) return -1;
     int sx = world_.sizeX(), sz = world_.sizeZ();
     float bx = clampf(viX_[parentIdx] + (rng_.nextFloat() - 0.5f) * 4.f, 2.f, sx - 3.f);
     float bz = clampf(viZ_[parentIdx] + (rng_.nextFloat() - 0.5f) * 4.f, 2.f, sz - 3.f);
@@ -981,8 +982,25 @@ void Simulation::spawnAmbience() {
 // ---------------------------------------------------------------------------
 // Entity storage (SoA)
 // ---------------------------------------------------------------------------
+int Simulation::livingKindCount(int kind) const {
+    int n = 0;
+    for (int i = 0; i < anCount_; ++i) {
+        if (anHealth_[i] > 0.f && anKind_[i] == kind) ++n;
+    }
+    return n;
+}
+
+int Simulation::livingVillagerCount() const {
+    int n = 0;
+    for (int i = 0; i < viCount_; ++i) {
+        if (viHealth_[i] > 0.f) ++n;
+    }
+    return n;
+}
+
 int Simulation::addAnimal(int id, int kind, float x, float z, float y) {
     if (anCount_ >= kMaxAnimals) return -1;
+    if (kind == CHICKEN && livingKindCount(CHICKEN) >= kMaxChickens) return -1;
     int i = anCount_++;
     const AnimalKindInfo& info = animalKindInfo(kind);
     Rng r(seed_ + 9000ULL + static_cast<uint64_t>(id) * 31ULL);
@@ -990,25 +1008,36 @@ int Simulation::addAnimal(int id, int kind, float x, float z, float y) {
     anKind_[i] = kind;
     anState_[i] = info.isHerbivore ? GRAZE : WANDER_A;
     anX_[i] = x; anZ_[i] = z; anY_[i] = y;
-    anHunger_[i] = info.isHerbivore ? 0.25f : 0.4f;
+    // Hunger/thirst are 0..100 satiety/fullness (100 = full/quenched).
+    anHunger_[i] = info.isHerbivore ? 75.f : 60.f;
+    anThirst_[i] = 75.f;
     anHealth_[i] = 1.f;
     anYaw_[i] = r.nextFloat() * 360.f;
     anMoving_[i] = 0;
     anHopPhase_[i] = r.nextFloat() * 6.28f;
     anAge_[i] = info.isFarm ? info.maturitySeconds : 0.f;
+    float mat = info.maturitySeconds;
+    anGrowth_[i] = (!info.isFarm || mat <= 0.f) ? 1.f : clampf(anAge_[i] / mat, 0.f, 1.f);
+    anStage_[i] = (anGrowth_[i] >= 0.999f) ? STAGE_ADULT : STAGE_JUVENILE;
+    // Deterministic alternating sex so small mixed groups can breed.
+    anSex_[i] = (id & 1) ? ANIMAL_SEX_FEMALE : ANIMAL_SEX_MALE;
     anGestation_[i] = 0.f;
     anBreedCd_[i] = 0.f;
     anHomeX_[i] = x; anHomeZ_[i] = z;
     anBirthReq_[i] = 0;
     anTargetX_[i] = x; anTargetZ_[i] = z;
+    anTargetId_[i] = -1;
     anStateTimer_[i] = 1.f + r.nextFloat() * 3.f;
     anPackX_[i] = x; anPackZ_[i] = z;
+    anNextEggTime_[i] = wallClockSeconds_ + kChickenEggIntervalSeconds;
+    anNextMateTime_[i] = wallClockSeconds_;
     anRng_[i] = r.exportState();
     return i;
 }
 
 int Simulation::addVillager(int id, float x, float z, float y) {
     if (viCount_ >= kMaxVillagers) return -1;
+    if (livingVillagerCount() >= kMaxHumans) return -1;
     int i = viCount_++;
     Rng r(seed_ + 5000ULL + static_cast<uint64_t>(id) * 97ULL);
     viId_[i] = id;
@@ -1052,6 +1081,11 @@ void Simulation::removeAnimalAt(int idx) {
     anTargetX_[idx] = anTargetX_[last]; anTargetZ_[idx] = anTargetZ_[last];
     anStateTimer_[idx] = anStateTimer_[last];
     anPackX_[idx] = anPackX_[last]; anPackZ_[idx] = anPackZ_[last];
+    anSex_[idx] = anSex_[last]; anStage_[idx] = anStage_[last];
+    anThirst_[idx] = anThirst_[last]; anGrowth_[idx] = anGrowth_[last];
+    anTargetId_[idx] = anTargetId_[last];
+    anNextEggTime_[idx] = anNextEggTime_[last];
+    anNextMateTime_[idx] = anNextMateTime_[last];
     anRng_[idx] = anRng_[last];
 }
 
@@ -1092,6 +1126,9 @@ void Simulation::rebuildSpatialGrids() {
     barnFreeGrid_.clear();
     stockpileFreeGrid_.clear();
     storageFoodGrid_.clear();
+    chickenGrid_->clear();
+    cowGrid_->clear();
+    eggGrid_->clear();
     for (int k = 0; k < ANIMAL_KIND_COUNT; ++k) {
         herdCX_[k] = 0.f; herdCZ_[k] = 0.f; herdCount_[k] = 0;
     }
@@ -1119,6 +1156,8 @@ void Simulation::rebuildSpatialGrids() {
         int kind = anKind_[i];
         if (animalKindInfo(kind).isHerbivore) herbivoreGrid_.add(anX_[i], anZ_[i], i);
         else predatorGrid_.add(anX_[i], anZ_[i], i);
+        if (kind == CHICKEN) chickenGrid_->add(anX_[i], anZ_[i], i);
+        else if (kind == COW) cowGrid_->add(anX_[i], anZ_[i], i);
         herdCX_[kind] += anX_[i];
         herdCZ_[kind] += anZ_[i];
         herdCount_[kind]++;
@@ -1135,6 +1174,9 @@ void Simulation::rebuildSpatialGrids() {
         int kind = reKind_[i];
         if (kind == BERRY || kind == CROP) foodGrid_.add(reX_[i], reZ_[i], i);
         else if (kind == TREE) treeGrid_.add(reX_[i], reZ_[i], i);
+    }
+    for (int i = 0; i < eggCount_; ++i) {
+        eggGrid_->add(eggX_[i], eggZ_[i], i);
     }
 }
 
@@ -1155,14 +1197,18 @@ void Simulation::updateAnimal(int i, float dt, float centerX, float centerZ,
     int state = anState_[i];
     bool moving = anMoving_[i] != 0;
 
-    hunger = std::min(1.f, hunger + dt * (isHerb ? 0.014f : 0.02f));
+    hunger = std::max(0.f, hunger - dt * (isHerb ? 1.4f : 2.0f));
     stateTimer -= dt;
 
     if (info.isFarm) {
         age += dt;
+        float gm = info.maturitySeconds;
+        float gp = gm <= 0.f ? 1.f : clampf(age / gm, 0.f, 1.f);
+        anGrowth_[i] = gp;
+        anStage_[i] = gp >= 0.999f ? STAGE_ADULT : STAGE_JUVENILE;
         if (breedCd > 0.f) breedCd = std::max(0.f, breedCd - dt);
         if (gestation > 0.f) {
-            hunger = std::min(1.f, hunger + dt * 0.010f);
+            hunger = std::max(0.f, hunger - dt * 1.0f);
             gestation -= dt;
             if (gestation <= 0.f) {
                 gestation = 0.f;
@@ -1205,7 +1251,7 @@ void Simulation::updateAnimal(int i, float dt, float centerX, float centerZ,
             stateTimer = 1.5f + rng.nextFloat() * 3.f;
             pickWander(rng, centerX, centerZ, worldBounds * 0.85f, 0.2f, 0.75f, targetX, targetZ);
         } else {
-            hunger = std::max(0.f, hunger - dt * 0.03f);
+            hunger = std::min(100.f, hunger + dt * 3.0f);
             if (!moving && rng.nextFloat() < 0.02f) {
                 if (info.isFarm) {
                     float hx = clampf(homeX - x, -14.4f, 14.4f);
@@ -1237,7 +1283,23 @@ void Simulation::updateAnimal(int i, float dt, float centerX, float centerZ,
             }
             stateTimer = 2.5f + rng.nextFloat() * 4.f;
         }
-        if (!isHerb && hunger > 0.45f) {
+        // Predators steal/eat persistent chicken eggs when hungry.
+        if (!isHerb && hunger < 85.f && eggGrid_->count() > 0) {
+            int ei = eggGrid_->nearest(x, z, 60.f);
+            if (ei >= 0 && ei < eggCount_) {
+                targetX = eggX_[ei];
+                targetZ = eggZ_[ei];
+                if (dist2(x, z, eggX_[ei], eggZ_[ei]) < 4.5f * 4.5f) {
+                    removeEggAt(ei);
+                    ++eggsStolenCount_;
+                    hunger = std::min(100.f, hunger + 30.f);
+                    state = REST;
+                    stateTimer = 1.5f + rng.nextFloat();
+                    targetX = x; targetZ = z;
+                }
+            }
+        }
+        if (state != REST && !isHerb && hunger < 55.f) {
             int pi = herbivoreGrid_.nearest(x, z, 84.f);
             if (pi >= 0 && pi < anCount_) {
                 state = HUNT;
@@ -1246,14 +1308,14 @@ void Simulation::updateAnimal(int i, float dt, float centerX, float centerZ,
                 targetZ = anZ_[pi];
             }
         }
-        if (isHerb && hunger > 0.5f && stateTimer < 1.f) {
+        if (isHerb && hunger < 50.f && stateTimer < 1.f) {
             state = GRAZE;
             stateTimer = 3.f + rng.nextFloat() * 3.f;
         }
     } else if (state == HUNT) {
         int pi = herbivoreGrid_.nearest(x, z, 3.4e38f);
         bool valid = pi >= 0 && pi < anCount_ && anHealth_[pi] > 0.f;
-        if (!valid || stateTimer <= 0.f || hunger < 0.15f) {
+        if (!valid || stateTimer <= 0.f || hunger > 85.f) {
             state = WANDER_A;
             stateTimer = 2.f + rng.nextFloat() * 3.f;
         } else {
@@ -1261,7 +1323,7 @@ void Simulation::updateAnimal(int i, float dt, float centerX, float centerZ,
             targetZ = anZ_[pi];
             if (dist2(x, z, anX_[pi], anZ_[pi]) < 12.f * 12.f) {
                 anHealth_[pi] = std::max(0.f, anHealth_[pi] - 0.45f);
-                hunger = std::max(0.f, hunger - 0.55f);
+                hunger = std::min(100.f, hunger + 55.f);
                 state = REST;
                 stateTimer = 2.5f + rng.nextFloat() * 2.f;
             }
@@ -1271,7 +1333,7 @@ void Simulation::updateAnimal(int i, float dt, float centerX, float centerZ,
             state = isHerb ? GRAZE : WANDER_A;
             stateTimer = 2.f + rng.nextFloat() * 3.f;
         }
-        hunger = std::max(0.f, hunger - dt * 0.01f);
+        hunger = std::min(100.f, hunger + dt * 1.0f);
     }
 
     float growth = 1.f;
@@ -1481,6 +1543,24 @@ void Simulation::updateVillager(int i, float dt, float centerX, float centerZ,
                             hunger = std::min(100.f, hunger + kHumanEatAppleRestore);
                         }
                         gatherTimer = 0.8f;
+                    }
+                }
+            }
+            // Collect persistent chicken eggs as food before hunting.
+            if (!eh && eggGrid_->count() > 0) {
+                int ei = eggGrid_->nearest(x, z, 3.4e38f);
+                if (ei >= 0 && ei < eggCount_) {
+                    state = H_EAT;
+                    handled = true;
+                    eh = true;
+                    targetX = eggX_[ei];
+                    targetZ = eggZ_[ei];
+                    targetId = -100 - eggId_[ei];
+                    if (dist2(x, z, eggX_[ei], eggZ_[ei]) < 4.5f * 4.5f) {
+                        removeEggAt(ei);
+                        ++eggsCollectedCount_;
+                        hunger = std::min(100.f, hunger + 30.f);
+                        gatherTimer = 0.6f;
                     }
                 }
             }
@@ -1729,17 +1809,20 @@ void Simulation::farmMatchmaking() {
     for (int i = 0; i < n; ++i) {
         if (anCount_ >= kMaxAnimals) break;
         if (anHealth_[i] <= 0.f) continue;
-        const AnimalKindInfo& info = animalKindInfo(anKind_[i]);
+        int kind = anKind_[i];
+        // Chicken egg-laying and cow mating run in their dedicated AIs.
+        if (kind == CHICKEN || kind == COW) continue;
+        const AnimalKindInfo& info = animalKindInfo(kind);
         if (!info.isFarm) continue;
         float growth = info.maturitySeconds <= 0.f ? 1.f :
             (0.45f + 0.55f * clampf(anAge_[i] / info.maturitySeconds, 0.f, 1.f));
         if (growth < 0.999f || anGestation_[i] > 0.f || anBreedCd_[i] > 0.f ||
-            anHunger_[i] > 0.6f || anHealth_[i] < 0.5f) continue;
+            anHunger_[i] < 40.f || anHealth_[i] < 0.5f) continue;
         int pi = herbivoreGrid_.nearest(anX_[i], anZ_[i], 46.f, i);
         if (pi < 0 || pi >= n || pi == i) continue;
-        if (anKind_[pi] != anKind_[i] || anHealth_[pi] <= 0.f ||
+        if (anKind_[pi] != kind || anHealth_[pi] <= 0.f ||
             anGestation_[pi] > 0.f || anBreedCd_[pi] > 0.f ||
-            anHunger_[pi] > 0.7f || anHealth_[pi] < 0.5f) continue;
+            anHunger_[pi] < 30.f || anHealth_[pi] < 0.5f) continue;
         const AnimalKindInfo& pinfo = animalKindInfo(anKind_[pi]);
         if (!pinfo.isFarm) continue;
         anGestation_[i] = info.gestationSeconds;
@@ -1762,10 +1845,15 @@ void Simulation::processBirths() {
         int ni = addAnimal(id, anKind_[i], bx, bz, by);
         if (ni >= 0) {
             anAge_[ni] = 0.f;
-            anHunger_[ni] = 0.2f;
+            anGrowth_[ni] = 0.f;
+            anStage_[ni] = STAGE_JUVENILE;
+            anHunger_[ni] = 70.f;
+            anThirst_[ni] = 75.f;
             anHealth_[ni] = 1.f;
             anHomeX_[ni] = anHomeX_[i];
             anHomeZ_[ni] = anHomeZ_[i];
+            anTargetId_[ni] = -1;
+            if (anKind_[ni] == COW) ++cowBirthsCount_;
         }
     }
 }
@@ -1777,6 +1865,792 @@ void Simulation::processDeadEntities() {
     for (int i = viCount_ - 1; i >= 0; --i) {
         if (viHealth_[i] <= 0.f) removeVillagerAt(i);
     }
+}
+
+
+// ---------------------------------------------------------------------------
+// Chickens, cows, eggs and grass regrowth
+// ---------------------------------------------------------------------------
+bool Simulation::isWaterColumn(int ix, int iz) const {
+    if (ix < 0 || iz < 0 || ix >= world_.sizeX() || iz >= world_.sizeZ()) return true;
+    int topAny = world_.topAnyY(ix, iz);
+    if (topAny >= 0 && world_.getBlockId(ix, topAny, iz) == kWater) return true;
+    int surf = world_.surfaceY(ix, iz);
+    if (surf >= 0 && world_.getBlockId(ix, surf + 1, iz) == kWater) return true;
+    return false;
+}
+
+bool Simulation::isWalkableLand(float x, float z) const {
+    int ix = static_cast<int>(std::floor(x));
+    int iz = static_cast<int>(std::floor(z));
+    if (ix < 1 || iz < 1 || ix >= world_.sizeX() - 1 || iz >= world_.sizeZ() - 1) return false;
+    return !isWaterColumn(ix, iz);
+}
+
+bool Simulation::isNearWaterTile(int ix, int iy, int iz) const {
+    int sx = world_.sizeX(), sy = world_.sizeY(), sz = world_.sizeZ();
+    for (int dz = -2; dz <= 2; ++dz) {
+        for (int dx = -2; dx <= 2; ++dx) {
+            int x = ix + dx, z = iz + dz;
+            if (x < 0 || z < 0 || x >= sx || z >= sz) continue;
+            for (int y = std::max(0, iy - 1); y <= std::min(sy - 1, iy + 1); ++y) {
+                if (world_.getBlockId(x, y, z) == kWater) return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool Simulation::findNearbyGrassTile(float x, float z, int maxRadius, int& gx, int& gz) const {
+    int cx = static_cast<int>(std::floor(x));
+    int cz = static_cast<int>(std::floor(z));
+    int sx = world_.sizeX(), sz = world_.sizeZ();
+    int bestX = -1, bestZ = -1;
+    int bestD = 1 << 30;
+    int r = std::max(0, maxRadius);
+    for (int dz = -r; dz <= r; ++dz) {
+        int zz = cz + dz;
+        if (zz < 1 || zz >= sz - 1) continue;
+        for (int dx = -r; dx <= r; ++dx) {
+            int xx = cx + dx;
+            if (xx < 1 || xx >= sx - 1) continue;
+            int d2 = dx * dx + dz * dz;
+            if (d2 >= bestD) continue;
+            if (isWaterColumn(xx, zz)) continue;
+            int top = world_.terrainTop(xx, zz);
+            if (top < 0 || top >= world_.sizeY() - 1) continue;
+            if (!isGrass(world_.getBlockId(xx, top, zz))) continue;
+            bestD = d2;
+            bestX = xx; bestZ = zz;
+        }
+    }
+    if (bestX < 0) return false;
+    gx = bestX; gz = bestZ;
+    return true;
+}
+
+void Simulation::registerGrassRegrow(int gx, int gy, int gz) {
+    if (grassRegrowCount_ >= kMaxGrassRegrow) return;
+    int e = grassRegrowCount_++;
+    grX_[e] = gx; grY_[e] = gy; grZ_[e] = gz;
+    grTimer_[e] = isNearWaterTile(gx, gy, gz)
+        ? kGrassRegrowNearWaterSeconds : kGrassRegrowSeconds;
+}
+
+void Simulation::convertGrassToDirt(int gx, int gy, int gz) {
+    uint8_t b = world_.getBlockId(gx, gy, gz);
+    if (!isGrass(b)) return;
+    setBlockTracked(gx, gy, gz, kDirt);
+    ++grassToDirtCount_;
+    registerGrassRegrow(gx, gy, gz);
+}
+
+void Simulation::processGrassRegrowth(float dt) {
+    if (grassRegrowCount_ <= 0) return;
+    float rate = raining_ ? 2.5f : 1.f;
+    int i = 0;
+    while (i < grassRegrowCount_) {
+        grTimer_[i] -= dt * rate;
+        bool remove = false;
+        if (grTimer_[i] <= 0.f) {
+            int x = grX_[i], y = grY_[i], z = grZ_[i];
+            if (world_.inBounds(x, y, z)) {
+                uint8_t b = world_.getBlockId(x, y, z);
+                if (b == kDirt || b == kDirtDark) {
+                    setBlockTracked(x, y, z, kGrass);
+                    ++grassRegrownCount_;
+                }
+            }
+            remove = true;
+        }
+        if (remove) {
+            int last = --grassRegrowCount_;
+            if (i < last) {
+                grX_[i] = grX_[last]; grY_[i] = grY_[last]; grZ_[i] = grZ_[last];
+                grTimer_[i] = grTimer_[last];
+            }
+        } else {
+            ++i;
+        }
+    }
+}
+
+int Simulation::spawnEgg(float x, float y, float z, bool fertile) {
+    (void)y;
+    if (eggCount_ >= kMaxEggs) return -1;
+    int sx = world_.sizeX(), sz = world_.sizeZ();
+    float ex = clampf(x, 2.f, sx - 3.f);
+    float ez = clampf(z, 2.f, sz - 3.f);
+    int ix = static_cast<int>(std::floor(ex));
+    int iz = static_cast<int>(std::floor(ez));
+    if (isWaterColumn(ix, iz)) {
+        // Nudge the egg onto the nearest walkable column.
+        bool found = false;
+        for (int r = 1; r <= 3 && !found; ++r) {
+            for (int dz = -r; dz <= r && !found; ++dz) {
+                for (int dx = -r; dx <= r && !found; ++dx) {
+                    int nx = ix + dx, nz = iz + dz;
+                    if (!isWaterColumn(nx, nz)) {
+                        ix = nx; iz = nz; found = true;
+                    }
+                }
+            }
+        }
+        if (!found) return -1;
+        ex = ix + 0.5f; ez = iz + 0.5f;
+    }
+    int e = eggCount_++;
+    eggId_[e] = nextEggId_++;
+    eggX_[e] = ex; eggZ_[e] = ez;
+    eggY_[e] = world_.walkSurfaceY(ix, iz);
+    eggAge_[e] = 0.f;
+    eggSpoil_[e] = kChickenEggSpoilSeconds;
+    eggFertile_[e] = fertile ? 1 : 0;
+    return e;
+}
+
+void Simulation::removeEggAt(int idx) {
+    if (idx < 0 || idx >= eggCount_) return;
+    int last = --eggCount_;
+    if (idx == last) return;
+    eggId_[idx] = eggId_[last];
+    eggX_[idx] = eggX_[last]; eggY_[idx] = eggY_[last]; eggZ_[idx] = eggZ_[last];
+    eggAge_[idx] = eggAge_[last]; eggSpoil_[idx] = eggSpoil_[last];
+    eggFertile_[idx] = eggFertile_[last];
+}
+
+void Simulation::updateEggs(float dt) {
+    int i = 0;
+    while (i < eggCount_) {
+        eggAge_[i] += dt;
+        eggSpoil_[i] -= dt;
+        bool remove = false;
+        if (eggSpoil_[i] <= 0.f) {
+            ++eggsSpoiledCount_;
+            remove = true;
+        } else if (eggFertile_[i] && eggAge_[i] >= kChickenIncubationSeconds &&
+                   livingKindCount(CHICKEN) < kMaxChickens &&
+                   anCount_ < kMaxAnimals) {
+            int id = nextAnimalId_++;
+            float by = eggY_[i];
+            int ci = addAnimal(id, CHICKEN, eggX_[i], eggZ_[i], by);
+            if (ci >= 0) {
+                anAge_[ci] = 0.f;
+                anGrowth_[ci] = 0.f;
+                anStage_[ci] = STAGE_JUVENILE;
+                anHunger_[ci] = 70.f;
+                anThirst_[ci] = 75.f;
+                anHomeX_[ci] = eggX_[i];
+                anHomeZ_[ci] = eggZ_[i];
+                anTargetX_[ci] = eggX_[i]; anTargetZ_[ci] = eggZ_[i];
+                ++eggsHatchedCount_;
+                remove = true;
+            }
+        }
+        if (remove) removeEggAt(i);
+        else ++i;
+    }
+}
+
+void Simulation::addSeparation(float x, float z, float radius, int selfIdx,
+                               const SpatialGrid& grid, float& tx, float& tz) const {
+    float sepX = 0.f, sepZ = 0.f;
+    grid.forEachWithin(x, z, radius, [&](float nx, float nz, int idx) {
+        if (idx == selfIdx || idx < 0 || idx >= anCount_) return;
+        if (anKind_[idx] != anKind_[selfIdx] || anHealth_[idx] <= 0.f) return;
+        float dx = x - nx, dz = z - nz;
+        float d2 = dx * dx + dz * dz;
+        if (d2 < 1e-4f) return;
+        float d = std::sqrt(d2);
+        float w = (radius - d) / radius;
+        sepX += (dx / d) * w;
+        sepZ += (dz / d) * w;
+    });
+    tx += sepX * 6.f;
+    tz += sepZ * 6.f;
+}
+
+void Simulation::applyFleeStep(float& tx, float& tz, float x, float z,
+                               float threatX, float threatZ, float dist) {
+    float dx = x - threatX, dz = z - threatZ;
+    float len = std::sqrt(dx * dx + dz * dz);
+    if (len < 1e-3f) { dx = 1.f; dz = 0.f; len = 1.f; }
+    tx = x + (dx / len) * dist;
+    tz = z + (dz / len) * dist;
+}
+
+int Simulation::findChickenFlockTarget(int selfIdx, float x, float z, float homeX, float homeZ,
+                                       float homeRange, float& tx, float& tz, Rng& rng) const {
+    float sumX = x, sumZ = z;
+    int count = 1;
+    chickenGrid_->forEachWithin(x, z, 26.f, [&](float nx, float nz, int idx) {
+        if (idx == selfIdx || idx < 0 || idx >= anCount_) return;
+        if (anKind_[idx] != CHICKEN || anHealth_[idx] <= 0.f) return;
+        sumX += nx; sumZ += nz;
+        ++count;
+    });
+    float baseX = count > 1 ? sumX / static_cast<float>(count) : homeX;
+    float baseZ = count > 1 ? sumZ / static_cast<float>(count) : homeZ;
+    if (dist2(baseX, baseZ, homeX, homeZ) > homeRange * homeRange) {
+        baseX = homeX; baseZ = homeZ;
+    }
+    int sx = world_.sizeX(), sz = world_.sizeZ();
+    float reach = count > 1 ? 18.f : 16.f;
+    for (int attempt = 0; attempt < 6; ++attempt) {
+        float ang = rng.nextFloat() * 6.2831855f;
+        float rad = reach * (0.25f + rng.nextFloat() * 0.75f);
+        float cx = clampf(baseX + std::cos(ang) * rad, 2.f, sx - 3.f);
+        float cz = clampf(baseZ + std::sin(ang) * rad, 2.f, sz - 3.f);
+        if (isWalkableLand(cx, cz)) {
+            tx = cx; tz = cz;
+            return count;
+        }
+    }
+    tx = x; tz = z;
+    return count;
+}
+
+int Simulation::findCowHerdTarget(int selfIdx, float x, float z, float homeX, float homeZ,
+                                  float homeRange, float& tx, float& tz, Rng& rng) const {
+    float sumX = x, sumZ = z;
+    int count = 1;
+    cowGrid_->forEachWithin(x, z, 42.f, [&](float nx, float nz, int idx) {
+        if (idx == selfIdx || idx < 0 || idx >= anCount_) return;
+        if (anKind_[idx] != COW || anHealth_[idx] <= 0.f) return;
+        sumX += nx; sumZ += nz;
+        ++count;
+    });
+    float baseX = count > 1 ? sumX / static_cast<float>(count) : homeX;
+    float baseZ = count > 1 ? sumZ / static_cast<float>(count) : homeZ;
+    if (dist2(baseX, baseZ, homeX, homeZ) > homeRange * homeRange) {
+        baseX = homeX; baseZ = homeZ;
+    }
+    int sx = world_.sizeX(), sz = world_.sizeZ();
+    float reach = count > 1 ? 26.f : 24.f;
+    for (int attempt = 0; attempt < 6; ++attempt) {
+        float ang = rng.nextFloat() * 6.2831855f;
+        float rad = reach * (0.25f + rng.nextFloat() * 0.75f);
+        float cx = clampf(baseX + std::cos(ang) * rad, 2.f, sx - 3.f);
+        float cz = clampf(baseZ + std::sin(ang) * rad, 2.f, sz - 3.f);
+        if (isWalkableLand(cx, cz)) {
+            tx = cx; tz = cz;
+            return count;
+        }
+    }
+    tx = x; tz = z;
+    return count;
+}
+
+int Simulation::findCowMatePartner(int selfIdx, float x, float z, float& px, float& pz) const {
+    int best = -1;
+    float bestD = 30.f * 30.f;
+    cowGrid_->forEachWithin(x, z, 30.f, [&](float nx, float nz, int idx) {
+        if (idx == selfIdx || idx < 0 || idx >= anCount_) return;
+        if (anKind_[idx] != COW || anHealth_[idx] <= 0.f) return;
+        if (anSex_[idx] != ANIMAL_SEX_MALE || anStage_[idx] != STAGE_ADULT) return;
+        if (wallClockSeconds_ < anNextMateTime_[idx]) return;
+        if (anGestation_[idx] > 0.f) return;
+        float d = dist2(x, z, nx, nz);
+        if (d < bestD) { bestD = d; best = idx; px = nx; pz = nz; }
+    });
+    return best;
+}
+
+void Simulation::updateChickenAI(int i, float dt, float centerX, float centerZ, float worldBounds) {
+    if (i < 0 || i >= anCount_ || anHealth_[i] <= 0.f) return;
+    Rng rng(anRng_[i]);
+    const AnimalKindInfo& info = animalKindInfo(CHICKEN);
+    float x = anX_[i], z = anZ_[i], y = anY_[i];
+    float yaw = anYaw_[i], hunger = anHunger_[i], thirst = anThirst_[i], health = anHealth_[i];
+    float hopPhase = anHopPhase_[i], age = anAge_[i];
+    float targetX = anTargetX_[i], targetZ = anTargetZ_[i];
+    float stateTimer = anStateTimer_[i];
+    int targetId = anTargetId_[i];
+    int state = anState_[i];
+    bool moving = anMoving_[i] != 0;
+    float homeX = anHomeX_[i], homeZ = anHomeZ_[i];
+
+    hunger = std::max(0.f, hunger - dt * kChickenHungerDecayPerSec);
+    thirst = std::max(0.f, thirst - dt * kChickenThirstDecayPerSec);
+    if (raining_) thirst = std::min(100.f, thirst + dt * kRainThirstRestorePerSec);
+    if (hunger <= 0.f || thirst <= 0.f) health = std::max(0.f, health - dt * 0.015f);
+    age += dt;
+    stateTimer -= dt;
+    float maturity = info.maturitySeconds;
+    float growth = maturity <= 0.f ? 1.f : clampf(age / maturity, 0.f, 1.f);
+    uint8_t stage = growth >= 0.999f ? STAGE_ADULT : STAGE_JUVENILE;
+    if (age >= info.lifespanSeconds) {
+        anHealth_[i] = 0.f;
+        anRng_[i] = rng.exportState();
+        return;
+    }
+    if (health <= 0.f) {
+        anHealth_[i] = 0.f;
+        anRng_[i] = rng.exportState();
+        return;
+    }
+
+    int threat = predatorGrid_.nearest(x, z, 70.f);
+    float threatDist = threat >= 0 ? std::sqrt(predatorGrid_.bestDist2()) : 3.4e38f;
+    bool threatActive = false;
+    if (threat >= 0) {
+        threatActive = true;
+        if (state != FLEE && state != PANIC) {
+            state = threatDist < 26.f ? PANIC : FLEE;
+            stateTimer = 3.f + rng.nextFloat() * 2.f;
+            ++predatorFleeCount_;
+        }
+        applyFleeStep(targetX, targetZ, x, z, predatorGrid_.bestX(), predatorGrid_.bestZ(), 44.f);
+        targetId = -1;
+    } else if (state == FLEE || state == PANIC) {
+        threatActive = true;
+        if (stateTimer <= 0.f) {
+            state = ALERTED;
+            stateTimer = 2.2f + rng.nextFloat() * 1.5f;
+            targetX = x; targetZ = z;
+        }
+    } else if (state == ALERTED) {
+        threatActive = true;
+        targetX = x; targetZ = z;
+        if (stateTimer <= 0.f) {
+            state = WANDER_A;
+            stateTimer = 0.5f;
+        }
+    }
+
+    if (!threatActive) {
+        if (state == DOZE || state == REST) {
+            if (hunger < 45.f || thirst < 40.f || stateTimer <= 0.f) {
+                state = WANDER_A;
+                stateTimer = 0.f;
+            } else {
+                targetX = x; targetZ = z;
+            }
+        }
+        if (state != DOZE && state != REST) {
+            if (thirst < 45.f || (state == DRINK && thirst < 88.f)) {
+                int shoreY = shoreGrid_.count() > 0 ? shoreGrid_.nearest(x, z, 3.4e38f) : -1;
+                if (shoreY >= 0) {
+                    state = DRINK;
+                    targetX = shoreGrid_.bestX();
+                    targetZ = shoreGrid_.bestZ();
+                    targetId = shoreY;
+                    if (reached(x, z, targetX, targetZ, 1.8f)) {
+                        if (hasAdjacentWater(targetX, targetZ, shoreY)) {
+                            thirst = std::min(100.f, thirst + dt * kAnimalDrinkRatePerSec);
+                            if (thirst >= 88.f) { state = WANDER_A; stateTimer = 0.2f; }
+                        } else {
+                            shoreDirty_ = true;
+                        }
+                    }
+                } else {
+                    state = WANDER_A;
+                    stateTimer = 0.f;
+                }
+            } else if (hunger < 55.f || state == GRAZE) {
+                if (state == GRAZE && hunger >= 88.f) {
+                    state = WANDER_A;
+                    stateTimer = 0.2f;
+                } else {
+                    int ri = foodGrid_.count() > 0 ? foodGrid_.nearest(x, z, 140.f) : -1;
+                    if (ri >= 0 && ri < reCount_ && reAlive_[ri]) {
+                        state = GRAZE;
+                        targetX = reX_[ri]; targetZ = reZ_[ri];
+                        targetId = ri;
+                        if (dist2(x, z, reX_[ri], reZ_[ri]) < 3.4f * 3.4f) {
+                            hunger = std::min(100.f, hunger + dt * 16.f);
+                            if (hunger >= 88.f) { state = WANDER_A; stateTimer = 0.2f; }
+                        }
+                    } else {
+                        int ix = static_cast<int>(std::floor(x));
+                        int iz = static_cast<int>(std::floor(z));
+                        int top = world_.terrainTop(ix, iz);
+                        bool onGrass = top >= 0 && isGrass(world_.getBlockId(ix, top, iz));
+                        if (onGrass) {
+                            state = GRAZE;
+                            targetX = x; targetZ = z; targetId = -1;
+                            hunger = std::min(100.f, hunger + dt * 5.f);
+                            if (hunger >= 88.f) { state = WANDER_A; stateTimer = 0.2f; }
+                        } else {
+                            state = WANDER_A;
+                            if (stateTimer <= 0.f || reached(x, z, targetX, targetZ, 1.2f)) {
+                                int gx = 0, gz = 0;
+                                if (findNearbyGrassTile(x, z, 10, gx, gz)) {
+                                    targetX = gx + 0.5f; targetZ = gz + 0.5f;
+                                } else {
+                                    findChickenFlockTarget(i, x, z, homeX, homeZ,
+                                                           info.farmRange, targetX, targetZ, rng);
+                                }
+                                stateTimer = 2.f + rng.nextFloat() * 3.f;
+                                targetId = -1;
+                            }
+                        }
+                    }
+                }
+            } else {
+                state = WANDER_A;
+                if (reached(x, z, targetX, targetZ, 1.2f) || stateTimer <= 0.f) {
+                    int gx = 0, gz = 0;
+                    if (hunger < 85.f && rng.nextFloat() < 0.5f &&
+                        findNearbyGrassTile(x, z, 7, gx, gz)) {
+                        targetX = gx + 0.5f; targetZ = gz + 0.5f;
+                    } else {
+                        findChickenFlockTarget(i, x, z, homeX, homeZ,
+                                               info.farmRange, targetX, targetZ, rng);
+                    }
+                    targetId = -1;
+                    stateTimer = 2.5f + rng.nextFloat() * 4.f;
+                    if (hunger >= 78.f && thirst >= 68.f && rng.nextFloat() < 0.14f) {
+                        state = DOZE;
+                        stateTimer = 4.f + rng.nextFloat() * 4.f;
+                        targetX = x; targetZ = z;
+                    }
+                }
+            }
+        }
+    }
+
+    // Egg laying: female adults on a wall-clock 5-minute timer, 50% roll when
+    // hunger >= 70%, egg gets 30% chance to be fertile and hatch later.
+    if (anSex_[i] == ANIMAL_SEX_FEMALE && stage == STAGE_ADULT &&
+        wallClockSeconds_ >= anNextEggTime_[i] &&
+        state != FLEE && state != PANIC && state != ALERTED) {
+        anNextEggTime_[i] = wallClockSeconds_ + kChickenEggIntervalSeconds;
+        if (hunger >= 70.f && rng.nextFloat() < 0.5f) {
+            int sx = world_.sizeX(), sz = world_.sizeZ();
+            float ex = clampf(x + (rng.nextFloat() - 0.5f) * 3.f, 2.f, sx - 3.f);
+            float ez = clampf(z + (rng.nextFloat() - 0.5f) * 3.f, 2.f, sz - 3.f);
+            int e = spawnEgg(ex, y, ez, rng.nextFloat() < 0.30f);
+            if (e >= 0) ++eggsLaidCount_;
+        }
+    }
+
+    float speed;
+    if (state == PANIC) speed = 36.f;
+    else if (state == FLEE) speed = 30.f;
+    else if (state == GRAZE) speed = 6.f;
+    else if (state == DRINK) speed = 15.f;
+    else if (state == REST || state == DOZE) speed = 0.f;
+    else speed = 12.f;
+    speed *= (0.55f + 0.45f * growth);
+
+    float desiredX = targetX, desiredZ = targetZ;
+    if (state == WANDER_A || state == GRAZE || state == DRINK) {
+        addSeparation(x, z, 2.6f, i, *chickenGrid_, desiredX, desiredZ);
+    }
+    float dx = desiredX - x, dz = desiredZ - z;
+    float d = std::sqrt(dx * dx + dz * dz);
+    moving = d > 0.35f && speed > 0.01f;
+    if (moving) {
+        float step = std::min(speed * dt, d);
+        float nx = x + (dx / d) * step;
+        float nz = z + (dz / d) * step;
+        if (!isWalkableLand(nx, nz)) {
+            if (isWalkableLand(x + (dx / d) * step, z)) {
+                nx = x + (dx / d) * step; nz = z;
+            } else if (isWalkableLand(x, z + (dz / d) * step)) {
+                nx = x; nz = z + (dz / d) * step;
+            } else {
+                nx = x; nz = z; moving = false;
+                targetX = x; targetZ = z; stateTimer = 0.f;
+            }
+        }
+        x = nx; z = nz;
+        if (moving) {
+            yaw = static_cast<float>(std::atan2(dz, dx) * 180.0 / 3.14159265358979323846);
+            hopPhase += dt * ((state == FLEE || state == PANIC) ? 15.f : 9.f);
+        }
+    } else {
+        hopPhase += dt * 1.5f;
+    }
+
+    float ox = x - centerX, oz = z - centerZ;
+    float r = std::sqrt(ox * ox + oz * oz);
+    if (r > worldBounds && r > 1e-4f) {
+        x = centerX + ox / r * worldBounds;
+        z = centerZ + oz / r * worldBounds;
+    }
+    float hdx = x - homeX, hdz = z - homeZ;
+    float hr = std::sqrt(hdx * hdx + hdz * hdz);
+    float lim = info.farmRange * 1.25f;
+    if (hr > lim && hr > 1e-4f) {
+        x = homeX + hdx / hr * lim;
+        z = homeZ + hdz / hr * lim;
+    }
+
+    anX_[i] = x; anZ_[i] = z; anY_[i] = y;
+    anYaw_[i] = yaw;
+    anHunger_[i] = hunger;
+    anThirst_[i] = thirst;
+    anHealth_[i] = health;
+    anHopPhase_[i] = hopPhase;
+    anAge_[i] = age;
+    anGrowth_[i] = growth;
+    anStage_[i] = stage;
+    anTargetX_[i] = targetX; anTargetZ_[i] = targetZ;
+    anTargetId_[i] = targetId;
+    anStateTimer_[i] = stateTimer;
+    anState_[i] = state;
+    anMoving_[i] = moving ? 1 : 0;
+    anRng_[i] = rng.exportState();
+}
+
+void Simulation::updateCowAI(int i, float dt, float centerX, float centerZ, float worldBounds) {
+    if (i < 0 || i >= anCount_ || anHealth_[i] <= 0.f) return;
+    Rng rng(anRng_[i]);
+    const AnimalKindInfo& info = animalKindInfo(COW);
+    float x = anX_[i], z = anZ_[i], y = anY_[i];
+    float yaw = anYaw_[i], hunger = anHunger_[i], thirst = anThirst_[i], health = anHealth_[i];
+    float hopPhase = anHopPhase_[i], age = anAge_[i];
+    float gestation = anGestation_[i];
+    float targetX = anTargetX_[i], targetZ = anTargetZ_[i];
+    float stateTimer = anStateTimer_[i];
+    int targetId = anTargetId_[i];
+    int state = anState_[i];
+    bool moving = anMoving_[i] != 0;
+    float homeX = anHomeX_[i], homeZ = anHomeZ_[i];
+
+    hunger = std::max(0.f, hunger - dt * kCowHungerDecayPerSec);
+    thirst = std::max(0.f, thirst - dt * kCowThirstDecayPerSec);
+    if (raining_) thirst = std::min(100.f, thirst + dt * kRainThirstRestorePerSec);
+    if (hunger <= 0.f || thirst <= 0.f) health = std::max(0.f, health - dt * 0.012f);
+    age += dt;
+    stateTimer -= dt;
+    if (gestation > 0.f) {
+        hunger = std::max(0.f, hunger - dt * 0.4f);
+        gestation -= dt;
+        if (gestation <= 0.f) {
+            gestation = 0.f;
+            anBirthReq_[i] = 1;
+            state = REST;
+            stateTimer = 3.f + rng.nextFloat() * 2.f;
+        }
+    }
+    float maturity = info.maturitySeconds;
+    float growth = maturity <= 0.f ? 1.f : clampf(age / maturity, 0.f, 1.f);
+    uint8_t stage = growth >= 0.999f ? STAGE_ADULT : STAGE_JUVENILE;
+    if (age >= info.lifespanSeconds) {
+        anHealth_[i] = 0.f;
+        anRng_[i] = rng.exportState();
+        return;
+    }
+    if (health <= 0.f) {
+        anHealth_[i] = 0.f;
+        anRng_[i] = rng.exportState();
+        return;
+    }
+
+    int threat = predatorGrid_.nearest(x, z, 82.f);
+    float threatDist = threat >= 0 ? std::sqrt(predatorGrid_.bestDist2()) : 3.4e38f;
+    bool threatActive = false;
+    if (threat >= 0) {
+        threatActive = true;
+        if (state != FLEE && state != PANIC) {
+            state = threatDist < 34.f ? PANIC : FLEE;
+            stateTimer = 3.2f + rng.nextFloat() * 2.f;
+            ++predatorFleeCount_;
+        }
+        applyFleeStep(targetX, targetZ, x, z, predatorGrid_.bestX(), predatorGrid_.bestZ(), 50.f);
+        targetId = -1;
+    } else if (state == FLEE || state == PANIC) {
+        threatActive = true;
+        if (stateTimer <= 0.f) {
+            state = ALERTED;
+            stateTimer = 2.4f + rng.nextFloat() * 1.6f;
+            targetX = x; targetZ = z;
+        }
+    } else if (state == ALERTED) {
+        threatActive = true;
+        targetX = x; targetZ = z;
+        if (stateTimer <= 0.f) {
+            state = WANDER_A;
+            stateTimer = 0.5f;
+        }
+    }
+
+    if (!threatActive) {
+        if (state == DOZE || state == REST) {
+            if (hunger < 45.f || thirst < 40.f || stateTimer <= 0.f) {
+                state = WANDER_A;
+                stateTimer = 0.f;
+            } else {
+                targetX = x; targetZ = z;
+            }
+        }
+        if (state != DOZE && state != REST) {
+            if (thirst < 42.f || (state == DRINK && thirst < 88.f)) {
+                int shoreY = shoreGrid_.count() > 0 ? shoreGrid_.nearest(x, z, 3.4e38f) : -1;
+                if (shoreY >= 0) {
+                    state = DRINK;
+                    targetX = shoreGrid_.bestX();
+                    targetZ = shoreGrid_.bestZ();
+                    targetId = shoreY;
+                    if (reached(x, z, targetX, targetZ, 2.0f)) {
+                        if (hasAdjacentWater(targetX, targetZ, shoreY)) {
+                            thirst = std::min(100.f, thirst + dt * (kAnimalDrinkRatePerSec * 0.8f));
+                            if (thirst >= 88.f) { state = WANDER_A; stateTimer = 0.2f; }
+                        } else {
+                            shoreDirty_ = true;
+                        }
+                    }
+                } else {
+                    state = WANDER_A;
+                    stateTimer = 0.f;
+                }
+            } else if (hunger < 58.f || state == GRAZE) {
+                if (state == GRAZE && hunger >= 88.f) {
+                    state = WANDER_A;
+                    stateTimer = 0.2f;
+                } else {
+                    int ix = static_cast<int>(std::floor(x));
+                    int iz = static_cast<int>(std::floor(z));
+                    int top = world_.terrainTop(ix, iz);
+                    bool ate = false;
+                    if (top >= 0 && isGrass(world_.getBlockId(ix, top, iz))) {
+                        convertGrassToDirt(ix, top, iz);
+                        hunger = std::min(100.f, hunger + 24.f);
+                        state = GRAZE;
+                        targetX = x; targetZ = z; targetId = -1;
+                        stateTimer = 1.4f + rng.nextFloat() * 1.4f;
+                        ate = true;
+                    }
+                    if (!ate) {
+                        state = GRAZE;
+                        int tgx = static_cast<int>(std::floor(targetX));
+                        int tgz = static_cast<int>(std::floor(targetZ));
+                        int tt = world_.terrainTop(tgx, tgz);
+                        bool targetGrass = tt >= 0 && isGrass(world_.getBlockId(tgx, tt, tgz));
+                        if (!targetGrass) {
+                            int gx = 0, gz = 0;
+                            if (findNearbyGrassTile(x, z, 14, gx, gz)) {
+                                targetX = gx + 0.5f; targetZ = gz + 0.5f;
+                            } else {
+                                findCowHerdTarget(i, x, z, homeX, homeZ,
+                                                  info.farmRange, targetX, targetZ, rng);
+                            }
+                            targetId = -1;
+                        }
+                    }
+                }
+            } else {
+                // Mating: eligible adult females attempt once per 30 wall-clock
+                // minutes when well fed and watered; cooldown resets on attempt.
+                bool didMate = false;
+                if (anSex_[i] == ANIMAL_SEX_FEMALE && stage == STAGE_ADULT &&
+                    hunger >= 70.f && thirst >= 50.f && gestation <= 0.f &&
+                    wallClockSeconds_ >= anNextMateTime_[i]) {
+                    float px = 0.f, pz = 0.f;
+                    int pi = findCowMatePartner(i, x, z, px, pz);
+                    if (pi >= 0) {
+                        anNextMateTime_[i] = wallClockSeconds_ + kCowMateCooldownSeconds;
+                        anNextMateTime_[pi] = wallClockSeconds_ + kCowMateCooldownSeconds;
+                        ++cowMateAttempts_;
+                        state = MATE;
+                        stateTimer = 4.f;
+                        targetX = px; targetZ = pz;
+                        targetId = anId_[pi];
+                        if (rng.nextFloat() < 0.65f) {
+                            gestation = kCowGestationSeconds;
+                            ++cowMateSuccess_;
+                            anNextMateTime_[i] = wallClockSeconds_ + kCowMateCooldownSeconds;
+                        }
+                        didMate = true;
+                    }
+                }
+                if (!didMate) {
+                    if (state == MATE && stateTimer > 0.f) {
+                        // Finish the short pairing animation in place.
+                    } else {
+                        state = WANDER_A;
+                        if (reached(x, z, targetX, targetZ, 1.8f) || stateTimer <= 0.f) {
+                            findCowHerdTarget(i, x, z, homeX, homeZ,
+                                              info.farmRange, targetX, targetZ, rng);
+                            targetId = -1;
+                            stateTimer = 3.5f + rng.nextFloat() * 5.f;
+                            float nf = nightFactor(timeOfDay_);
+                            if (hunger >= 76.f && thirst >= 66.f &&
+                                (nf > 0.3f || rng.nextFloat() < 0.12f)) {
+                                state = DOZE;
+                                stateTimer = 5.f + rng.nextFloat() * 5.f;
+                                targetX = x; targetZ = z;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    float speed;
+    if (state == PANIC) speed = 34.f;
+    else if (state == FLEE) speed = 29.f;
+    else if (state == MATE) speed = 8.f;
+    else if (state == GRAZE) speed = 5.5f;
+    else if (state == DRINK) speed = 14.f;
+    else if (state == REST || state == DOZE) speed = 0.f;
+    else speed = 7.5f;
+    speed *= (0.55f + 0.45f * growth);
+
+    float desiredX = targetX, desiredZ = targetZ;
+    if (state == WANDER_A || state == GRAZE || state == DRINK) {
+        addSeparation(x, z, 5.2f, i, *cowGrid_, desiredX, desiredZ);
+    }
+    float dx = desiredX - x, dz = desiredZ - z;
+    float d = std::sqrt(dx * dx + dz * dz);
+    moving = d > 0.8f && speed > 0.01f;
+    if (moving) {
+        float step = std::min(speed * dt, d);
+        float nx = x + (dx / d) * step;
+        float nz = z + (dz / d) * step;
+        if (!isWalkableLand(nx, nz)) {
+            if (isWalkableLand(x + (dx / d) * step, z)) {
+                nx = x + (dx / d) * step; nz = z;
+            } else if (isWalkableLand(x, z + (dz / d) * step)) {
+                nx = x; nz = z + (dz / d) * step;
+            } else {
+                nx = x; nz = z; moving = false;
+                targetX = x; targetZ = z; stateTimer = 0.f;
+            }
+        }
+        x = nx; z = nz;
+        if (moving) {
+            yaw = static_cast<float>(std::atan2(dz, dx) * 180.0 / 3.14159265358979323846);
+            hopPhase += dt * ((state == FLEE || state == PANIC) ? 11.f : 5.f);
+        }
+    } else {
+        hopPhase += dt * 1.1f;
+    }
+
+    float ox = x - centerX, oz = z - centerZ;
+    float r = std::sqrt(ox * ox + oz * oz);
+    if (r > worldBounds && r > 1e-4f) {
+        x = centerX + ox / r * worldBounds;
+        z = centerZ + oz / r * worldBounds;
+    }
+    float hdx = x - homeX, hdz = z - homeZ;
+    float hr = std::sqrt(hdx * hdx + hdz * hdz);
+    float lim = info.farmRange * 1.25f;
+    if (hr > lim && hr > 1e-4f) {
+        x = homeX + hdx / hr * lim;
+        z = homeZ + hdz / hr * lim;
+    }
+
+    anX_[i] = x; anZ_[i] = z; anY_[i] = y;
+    anYaw_[i] = yaw;
+    anHunger_[i] = hunger;
+    anThirst_[i] = thirst;
+    anHealth_[i] = health;
+    anHopPhase_[i] = hopPhase;
+    anAge_[i] = age;
+    anGestation_[i] = gestation;
+    anGrowth_[i] = growth;
+    anStage_[i] = stage;
+    anTargetX_[i] = targetX; anTargetZ_[i] = targetZ;
+    anTargetId_[i] = targetId;
+    anStateTimer_[i] = stateTimer;
+    anState_[i] = state;
+    anMoving_[i] = moving ? 1 : 0;
+    anRng_[i] = rng.exportState();
 }
 
 // ---------------------------------------------------------------------------
@@ -1805,8 +2679,18 @@ void Simulation::tickOnce(float dt) {
         if (viMateCd_[i] > 0) --viMateCd_[i];
     }
 
-    // Rebuild shoreline tile cache lazily (throttled; only when humans exist).
-    if (shoreDirty_ && viCount_ > 0 &&
+    // Weather hook: rain restores thirst and speeds grass regrowth.
+    if (raining_) {
+        rainTimer_ -= dt;
+        if (rainTimer_ <= 0.f) {
+            raining_ = false;
+            rainTimer_ = 0.f;
+        }
+    }
+
+    // Rebuild shoreline tile cache lazily (throttled; needed by humans and
+    // drinking chickens/cows).
+    if (shoreDirty_ && (viCount_ > 0 || anCount_ > 0) &&
         (shoreGrid_.count() == 0 || tick_ - lastShoreRebuildTick_ >= 8)) {
         rebuildShoreGrid();
     }
@@ -1814,11 +2698,13 @@ void Simulation::tickOnce(float dt) {
     rebuildSpatialGrids();
     auto aiStart = std::chrono::steady_clock::now();
 
-    uint32_t cohort = (++aiTickCounter_) & 1u;
+    // Staggered cohorts: evaluate when id % k == tick % k.
+    ++aiTickCounter_;
+    uint32_t cohort = static_cast<uint32_t>(tick_ % kAiStaggerCohorts);
     float aiDt = dt * kAiStaggerDt;
 
     for (int i = 0; i < viCount_; ++i) {
-        if ((static_cast<uint32_t>(viId_[i]) & 1u) != cohort) continue;
+        if ((static_cast<uint32_t>(viId_[i]) % kAiStaggerCohorts) != cohort) continue;
         if (viHealth_[i] <= 0.f) continue;
         updateVillager(i, aiDt, cx, cz, bounds);
     }
@@ -1832,12 +2718,20 @@ void Simulation::tickOnce(float dt) {
 
     int nAnimals = anCount_;
     for (int i = 0; i < nAnimals; ++i) {
-        if ((static_cast<uint32_t>(anId_[i]) & 1u) != cohort) continue;
+        if ((static_cast<uint32_t>(anId_[i]) % kAiStaggerCohorts) != cohort) continue;
         if (anHealth_[i] <= 0.f) continue;
         int k = anKind_[i];
         if (k < 0 || k >= ANIMAL_KIND_COUNT) k = DEER;
-        updateAnimal(i, aiDt, cx, cz, bounds, herdCX_[k], herdCZ_[k], herdCount_[k]);
+        if (k == CHICKEN) {
+            updateChickenAI(i, aiDt, cx, cz, bounds);
+        } else if (k == COW) {
+            updateCowAI(i, aiDt, cx, cz, bounds);
+        } else {
+            updateAnimal(i, aiDt, cx, cz, bounds, herdCX_[k], herdCZ_[k], herdCount_[k]);
+        }
     }
+    updateEggs(dt);
+    processGrassRegrowth(dt);
     farmMatchmaking();
     processBirths();
     for (int i = 0; i < anCount_; ++i) {

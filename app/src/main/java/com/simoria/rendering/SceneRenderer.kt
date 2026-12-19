@@ -1280,10 +1280,20 @@ class SceneRenderer(
         val w = meshedWorld ?: return
         val meshes = if (water) waterMegaMeshes else opaqueMegaMeshes
         if (meshes.isEmpty() || megaCols <= 0) return
-        val cullDist = camBaseline * preset.terrainCullDistanceRatio
-        val lodDist = camBaseline * preset.lodDistanceRatio
         val sizeY = w.sizeY.toFloat()
+        val islandSpan = maxOf(w.sizeX, w.sizeZ).toFloat().coerceAtLeast(1f)
         val megaBlocks = (MEGA_FINE_FACTOR * FINE_CHUNK_BLOCKS).toFloat()
+        // Close-up cameras must never cull the terrain around them: camBaseline
+        // shrinks to the orbit radius when zoomed in, so floor the cull radius
+        // at the island footprint instead of the camera->centre distance.
+        val cullDist = maxOf(
+            camBaseline * preset.terrainCullDistanceRatio,
+            islandSpan * 1.6f
+        )
+        val lodDist = maxOf(
+            camBaseline * preset.lodDistanceRatio,
+            megaBlocks * 0.85f
+        )
         for (mi in meshes.indices) {
             val full = meshes[mi]
             if (full == null || full.isEmpty) continue
@@ -1294,11 +1304,15 @@ class SceneRenderer(
             val maxX = (minX + megaBlocks).coerceAtMost(w.sizeX.toFloat())
             val maxZ = (minZ + megaBlocks).coerceAtMost(w.sizeZ.toFloat())
             if (!boxInFrustum(minX, 0f, minZ, maxX, sizeY, maxZ)) continue
-            val cx = (minX + maxX) * 0.5f
-            val cz = (minZ + maxZ) * 0.5f
-            val dx = cx - camLocalX
-            val dz = cz - camLocalZ
-            val dist = sqrt(dx * dx + dz * dz)
+            // Distance to the batch AABB (not its centre): a batch the camera
+            // is inside or touching has distance 0 and is always drawn.
+            val nearX = camLocalX.coerceIn(minX, maxX)
+            val nearY = camLocalY.coerceIn(0f, sizeY)
+            val nearZ = camLocalZ.coerceIn(minZ, maxZ)
+            val dx = nearX - camLocalX
+            val dy = nearY - camLocalY
+            val dz = nearZ - camLocalZ
+            val dist = sqrt(dx * dx + dy * dy + dz * dz)
             if (dist > cullDist) continue
             val lod = if (!water && dist > lodDist) opaqueLodMeshes[mi] else null
             val chosen = lod ?: full
@@ -1956,7 +1970,12 @@ class SceneRenderer(
         val hasEntities = snap.villagers.isNotEmpty() || snap.animals.isNotEmpty() ||
             snap.particles.isNotEmpty() || snap.campfires.isNotEmpty()
         if (hasEntities) {
-            val maxDist = camBaseline * preset.entityCullDistanceRatio
+            val w = sim.world
+            val islandSpan = maxOf(w.sizeX, w.sizeZ).toFloat().coerceAtLeast(1f)
+            val maxDist = maxOf(
+                camBaseline * preset.entityCullDistanceRatio,
+                islandSpan * 1.6f
+            )
             val mesh = entityRenderer.buildEntityMesh(
                 villagers = snap.villagers,
                 animals = snap.animals,
