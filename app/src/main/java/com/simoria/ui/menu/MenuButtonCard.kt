@@ -1,0 +1,532 @@
+package com.simoria.ui.menu
+
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.withTransform
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+
+enum class MenuIcon { ArReticle, FloatingIsland, ArchiveLayers }
+
+enum class MenuButtonStyle { Primary, Secondary, Tertiary }
+
+private class SurfacePalette(
+    val fill: Brush,
+    val rim: Brush,
+    val topHighlight: Brush,
+    val glow: Color,
+    val title: Color,
+    val subtitle: Color,
+    val iconPrimary: Color,
+    val iconSecondary: Color,
+    val badgeText: Color,
+    val badgeFill: Color,
+    val badgeRim: Color,
+    val shadow: Color
+)
+
+private val PrimaryPalette = SurfacePalette(
+    fill = Brush.verticalGradient(
+        0f to Color(0xFF69AE82),
+        0.42f to Color(0xFF358466),
+        1f to Color(0xFF1E5A4A)
+    ),
+    rim = Brush.verticalGradient(
+        0f to Color(0xFFFFF2CE),
+        0.45f to Color(0xFFE3C27D),
+        1f to Color(0xFF9BB894)
+    ),
+    topHighlight = Brush.verticalGradient(
+        0f to Color(0x52FFFFFF),
+        1f to Color(0x00FFFFFF)
+    ),
+    glow = Color(0xFFFFE7A8),
+    title = Color(0xFFFFFCF2),
+    subtitle = Color(0xFFD5E9D9),
+    iconPrimary = Color(0xFFFFF4D6),
+    iconSecondary = Color(0xFFBFDEB9),
+    badgeText = Color(0xFF1E4A3D),
+    badgeFill = Color(0x33FFF2CE),
+    badgeRim = Color(0x88FFF2CE),
+    shadow = Color(0xFF173A2E)
+)
+
+private val SecondaryPalette = SurfacePalette(
+    fill = Brush.verticalGradient(
+        0f to Color(0xE0344750),
+        0.5f to Color(0xD8203038),
+        1f to Color(0xE0162229)
+    ),
+    rim = Brush.verticalGradient(
+        0f to Color(0xAAE8F4F0),
+        0.5f to Color(0x559FD3C7),
+        1f to Color(0x6688A6A0)
+    ),
+    topHighlight = Brush.verticalGradient(
+        0f to Color(0x3DFFFFFF),
+        1f to Color(0x00FFFFFF)
+    ),
+    glow = Color(0xFFBFEFE2),
+    title = Color(0xFFF4F8F3),
+    subtitle = Color(0xFFB4C8C5),
+    iconPrimary = Color(0xFFBFEAE0),
+    iconSecondary = Color(0xFF9CC7A4),
+    badgeText = Color(0xFFE9F3EE),
+    badgeFill = Color(0x2EFFFFFF),
+    badgeRim = Color(0x55FFFFFF),
+    shadow = Color(0xFF0B1418)
+)
+
+private val TertiaryPalette = SurfacePalette(
+    fill = Brush.verticalGradient(
+        0f to Color(0xCC36454C),
+        0.55f to Color(0xBA26343B),
+        1f to Color(0xCC1C282E)
+    ),
+    rim = Brush.verticalGradient(
+        0f to Color(0x99F8E7BE),
+        0.5f to Color(0x44D9B264),
+        1f to Color(0x447C9490)
+    ),
+    topHighlight = Brush.verticalGradient(
+        0f to Color(0x33FFFFFF),
+        1f to Color(0x00FFFFFF)
+    ),
+    glow = Color(0xFFF9E3A9),
+    title = Color(0xFFF6F1E3),
+    subtitle = Color(0xFFA9BDB9),
+    iconPrimary = Color(0xFFF2D48A),
+    iconSecondary = Color(0xFFBFD9C6),
+    badgeText = Color(0xFFF3DC9E),
+    badgeFill = Color(0x29F2D48A),
+    badgeRim = Color(0x66F2D48A),
+    shadow = Color(0xFF0A1216)
+)
+
+private fun paletteFor(style: MenuButtonStyle): SurfacePalette = when (style) {
+    MenuButtonStyle.Primary -> PrimaryPalette
+    MenuButtonStyle.Secondary -> SecondaryPalette
+    MenuButtonStyle.Tertiary -> TertiaryPalette
+}
+
+/**
+ * Tactile, elevated pill/card button with hand-shaded surface, bevel rim,
+ * inner top highlight, spring press-scale, glow and light haptics.
+ */
+@Composable
+fun MenuButtonCard(
+    title: String,
+    subtitle: String,
+    icon: MenuIcon,
+    style: MenuButtonStyle,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    muted: Boolean = false,
+    badge: String? = null,
+    height: Dp = when (style) {
+        MenuButtonStyle.Primary -> 96.dp
+        MenuButtonStyle.Secondary -> 82.dp
+        MenuButtonStyle.Tertiary -> 68.dp
+    }
+) {
+    val palette = paletteFor(style)
+    val interaction = remember { MutableInteractionSource() }
+    val pressed by interaction.collectIsPressedAsState()
+    val haptic = LocalHapticFeedback.current
+
+    LaunchedEffect(pressed) {
+        if (pressed) {
+            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+        }
+    }
+
+    val scaleState: State<Float> = animateFloatAsState(
+        targetValue = if (pressed) 0.97f else 1f,
+        animationSpec = spring(dampingRatio = 0.55f, stiffness = 700f),
+        label = "pressScale"
+    )
+    val glowState: State<Float> = animateFloatAsState(
+        targetValue = if (pressed) 1f else 0f,
+        animationSpec = spring(dampingRatio = 0.7f, stiffness = 520f),
+        label = "pressGlow"
+    )
+
+    val density = LocalDensity.current
+    val shape = remember { RoundedCornerShape(26.dp) }
+    // convert dp to px once so the DrawScope never builds a Stroke/CornerRadius per frame
+    val cornerRadius = remember(density) { CornerRadius(with(density) { 26.dp.toPx() }) }
+    val borderPx = remember(density) { with(density) { 1.4.dp.toPx() } }
+    val glowStrokePx = remember(density) { with(density) { 3.2.dp.toPx() } }
+    val borderStroke = remember(borderPx) { Stroke(width = borderPx) }
+    val glowStroke = remember(glowStrokePx) { Stroke(width = glowStrokePx) }
+    val edgeCorner = remember(borderPx) { CornerRadius(borderPx) }
+    val highlightColor = remember { Color(0x40FFFFFF) }
+
+    Box(
+        modifier = modifier
+            .graphicsLayer {
+                scaleX = scaleState.value
+                scaleY = scaleState.value
+                alpha = if (muted) 0.78f else 1f
+            }
+            .shadow(
+                elevation = if (enabled) 16.dp else 0.dp,
+                shape = shape,
+                clip = false,
+                ambientColor = palette.shadow,
+                spotColor = palette.shadow
+            )
+            .clip(shape)
+            .clickable(
+                interactionSource = interaction,
+                indication = null,
+                enabled = enabled,
+                role = Role.Button,
+                onClick = onClick
+            )
+            .height(height),
+        contentAlignment = Alignment.Center
+    ) {
+        Canvas(Modifier.matchParentSize()) {
+            val g = glowState.value
+            val w = size.width
+            val h = size.height
+            val innerInset = borderPx * 1.6f
+
+            // Base surface gradient
+            drawRoundRect(
+                brush = palette.fill,
+                cornerRadius = cornerRadius
+            )
+
+            // Soft inner top highlight (bevel sheen)
+            drawRoundRect(
+                brush = palette.topHighlight,
+                topLeft = Offset(innerInset, innerInset),
+                size = Size(w - innerInset * 2f, h * 0.48f),
+                cornerRadius = cornerRadius
+            )
+
+            // Thin bevel rim; brightens on press
+            drawRoundRect(
+                brush = palette.rim,
+                cornerRadius = cornerRadius,
+                style = borderStroke,
+                alpha = 0.9f + g * 0.1f
+            )
+
+            // Press glow halo just inside the rim
+            if (g > 0.01f) {
+                drawRoundRect(
+                    color = palette.glow,
+                    cornerRadius = cornerRadius,
+                    style = glowStroke,
+                    alpha = g * 0.55f
+                )
+            }
+
+            // Subtle top edge line for a chiselled lip
+            drawRoundRect(
+                color = highlightColor,
+                topLeft = Offset(cornerRadius.x, borderPx * 0.6f),
+                size = Size(w - cornerRadius.x * 2f, borderPx * 0.7f),
+                cornerRadius = edgeCorner,
+                alpha = 0.55f + g * 0.35f
+            )
+        }
+
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(
+                    horizontal = if (style == MenuButtonStyle.Primary) 20.dp else 18.dp,
+                    vertical = 10.dp
+                ),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            IconBubble(
+                icon = icon,
+                primary = palette.iconPrimary,
+                secondary = palette.iconSecondary,
+                bubbleFill = if (style == MenuButtonStyle.Primary) {
+                    Color(0x33FFF3D2)
+                } else {
+                    Color(0x24FFFFFF)
+                },
+                size = if (style == MenuButtonStyle.Primary) 52.dp else 44.dp
+            )
+            Spacer(Modifier.width(14.dp))
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.Center
+            ) {
+                Text(
+                    text = title,
+                    color = palette.title,
+                    fontSize = if (style == MenuButtonStyle.Primary) 17.sp else 15.sp,
+                    letterSpacing = 2.2.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1
+                )
+                Spacer(Modifier.height(3.dp))
+                Text(
+                    text = subtitle,
+                    color = palette.subtitle,
+                    fontSize = 9.5.sp,
+                    letterSpacing = 0.7.sp,
+                    maxLines = 1
+                )
+            }
+            if (badge != null) {
+                Box(
+                    modifier = Modifier.padding(start = 8.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    BadgeChip(
+                        text = badge,
+                        textColor = palette.badgeText,
+                        fill = palette.badgeFill,
+                        rim = palette.badgeRim
+                    )
+                }
+            } else {
+                ChevronGlyph(
+                    color = palette.title,
+                    modifier = Modifier
+                        .padding(start = 8.dp)
+                        .size(16.dp)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun BadgeChip(
+    text: String,
+    textColor: Color,
+    fill: Color,
+    rim: Color
+) {
+    val density = LocalDensity.current
+    val rimStroke = remember(density) { Stroke(width = with(density) { 1.dp.toPx() }) }
+    Box(
+        modifier = Modifier
+            .clip(RoundedCornerShape(50))
+    ) {
+        Canvas(Modifier.matchParentSize()) {
+            val radius = CornerRadius(size.height * 0.5f)
+            drawRoundRect(color = fill, cornerRadius = radius)
+            drawRoundRect(color = rim, cornerRadius = radius, style = rimStroke)
+        }
+        Text(
+            text = text,
+            color = textColor,
+            fontSize = 8.sp,
+            letterSpacing = 1.1.sp,
+            fontWeight = FontWeight.Medium,
+            textAlign = TextAlign.Center,
+            maxLines = 1,
+            modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
+        )
+    }
+}
+
+@Composable
+private fun ChevronGlyph(
+    color: Color,
+    modifier: Modifier = Modifier
+) {
+    Canvas(modifier) {
+        val w = size.width
+        val h = size.height
+        val stroke = 2.2.dp.toPx()
+        drawLine(
+            color = color,
+            start = Offset(w * 0.36f, h * 0.22f),
+            end = Offset(w * 0.68f, h * 0.5f),
+            strokeWidth = stroke,
+            cap = StrokeCap.Round,
+            alpha = 0.85f
+        )
+        drawLine(
+            color = color,
+            start = Offset(w * 0.68f, h * 0.5f),
+            end = Offset(w * 0.36f, h * 0.78f),
+            strokeWidth = stroke,
+            cap = StrokeCap.Round,
+            alpha = 0.85f
+        )
+    }
+}
+
+@Composable
+private fun IconBubble(
+    icon: MenuIcon,
+    primary: Color,
+    secondary: Color,
+    bubbleFill: Color,
+    size: Dp
+) {
+    val density = LocalDensity.current
+    val rimStroke = remember(density) { Stroke(width = with(density) { 1.dp.toPx() }) }
+    val rimColor = remember { Color(0x66FFF6DE) }
+    Box(
+        modifier = Modifier.size(size),
+        contentAlignment = Alignment.Center
+    ) {
+        Canvas(Modifier.matchParentSize()) {
+            val r = this.size.minDimension * 0.5f
+            drawCircle(color = bubbleFill, radius = r, center = Offset(r, r))
+            drawCircle(
+                color = rimColor,
+                radius = r - rimStroke.width * 0.5f,
+                center = Offset(r, r),
+                style = rimStroke
+            )
+        }
+        when (icon) {
+            MenuIcon.ArReticle -> ArReticleIcon(primary, secondary, Modifier.size(size * 0.62f))
+            MenuIcon.FloatingIsland -> FloatingIslandIcon(primary, secondary, Modifier.size(size * 0.66f))
+            MenuIcon.ArchiveLayers -> ArchiveLayersIcon(primary, secondary, Modifier.size(size * 0.63f))
+        }
+    }
+}
+
+@Composable
+private fun ArReticleIcon(
+    primary: Color,
+    secondary: Color,
+    modifier: Modifier = Modifier
+) {
+    val topFace = remember { Path().apply { moveTo(50f, 30f); lineTo(68f, 39f); lineTo(50f, 48f); lineTo(32f, 39f); close() } }
+    val leftFace = remember { Path().apply { moveTo(32f, 39f); lineTo(50f, 48f); lineTo(50f, 68f); lineTo(32f, 59f); close() } }
+    val rightFace = remember { Path().apply { moveTo(50f, 48f); lineTo(68f, 39f); lineTo(68f, 59f); lineTo(50f, 68f); close() } }
+    val topFill = remember(primary) { primary.copy(alpha = 0.92f) }
+    val leftFill = remember(secondary) { secondary.copy(alpha = 0.55f) }
+    val rightFill = remember(primary) { primary.copy(alpha = 0.34f) }
+    val edge = remember(primary) { primary.copy(alpha = 0.95f) }
+    val cubeStroke = remember { Stroke(width = 2.6f, join = StrokeJoin.Round) }
+
+    Canvas(modifier) {
+        withTransform({ scale(size.width / 100f, size.height / 100f, pivot = Offset.Zero) }) {
+            val bracketStroke = 5.5f
+            // Four AR reticle corner brackets
+            drawLine(edge, Offset(16f, 36f), Offset(16f, 16f), bracketStroke, cap = StrokeCap.Round)
+            drawLine(edge, Offset(16f, 16f), Offset(36f, 16f), bracketStroke, cap = StrokeCap.Round)
+            drawLine(edge, Offset(64f, 16f), Offset(84f, 16f), bracketStroke, cap = StrokeCap.Round)
+            drawLine(edge, Offset(84f, 16f), Offset(84f, 36f), bracketStroke, cap = StrokeCap.Round)
+            drawLine(edge, Offset(84f, 64f), Offset(84f, 84f), bracketStroke, cap = StrokeCap.Round)
+            drawLine(edge, Offset(84f, 84f), Offset(64f, 84f), bracketStroke, cap = StrokeCap.Round)
+            drawLine(edge, Offset(36f, 84f), Offset(16f, 84f), bracketStroke, cap = StrokeCap.Round)
+            drawLine(edge, Offset(16f, 84f), Offset(16f, 64f), bracketStroke, cap = StrokeCap.Round)
+
+            drawPath(rightFace, color = rightFill)
+            drawPath(leftFace, color = leftFill)
+            drawPath(topFace, color = topFill)
+            drawPath(topFace, color = edge, style = cubeStroke)
+            drawPath(leftFace, color = edge, style = cubeStroke)
+            drawPath(rightFace, color = edge, style = cubeStroke)
+        }
+    }
+}
+
+@Composable
+private fun FloatingIslandIcon(
+    primary: Color,
+    secondary: Color,
+    modifier: Modifier = Modifier
+) {
+    val topPlate = remember { Path().apply { moveTo(50f, 26f); lineTo(80f, 41f); lineTo(50f, 56f); lineTo(20f, 41f); close() } }
+    val leftSide = remember { Path().apply { moveTo(20f, 41f); lineTo(50f, 56f); lineTo(50f, 71f); lineTo(20f, 56f); close() } }
+    val rightSide = remember { Path().apply { moveTo(50f, 56f); lineTo(80f, 41f); lineTo(80f, 56f); lineTo(50f, 71f); close() } }
+    val pine = remember { Path().apply { moveTo(50f, 6f); lineTo(60f, 30f); lineTo(40f, 30f); close() } }
+    val topFill = remember(secondary) { secondary.copy(alpha = 0.95f) }
+    val leftFill = remember(primary) { primary.copy(alpha = 0.72f) }
+    val rightFill = remember(primary) { primary.copy(alpha = 0.4f) }
+    val edge = remember(primary) { primary.copy(alpha = 0.95f) }
+    val plateStroke = remember { Stroke(width = 2.4f, join = StrokeJoin.Round) }
+
+    Canvas(modifier) {
+        withTransform({ scale(size.width / 100f, size.height / 100f, pivot = Offset.Zero) }) {
+            drawPath(rightSide, color = rightFill)
+            drawPath(leftSide, color = leftFill)
+            drawPath(topPlate, color = topFill)
+            drawPath(topPlate, color = edge, style = plateStroke)
+            drawPath(leftSide, color = edge, style = plateStroke)
+            drawPath(rightSide, color = edge, style = plateStroke)
+            drawPath(pine, color = primary, alpha = 0.95f)
+            drawCircle(color = primary, radius = 4.5f, center = Offset(62f, 42f), alpha = 0.85f)
+        }
+    }
+}
+
+@Composable
+private fun ArchiveLayersIcon(
+    primary: Color,
+    secondary: Color,
+    modifier: Modifier = Modifier
+) {
+    val top = remember { Path().apply { moveTo(50f, 14f); lineTo(78f, 28f); lineTo(50f, 42f); lineTo(22f, 28f); close() } }
+    val mid = remember { Path().apply { moveTo(50f, 32f); lineTo(78f, 46f); lineTo(50f, 60f); lineTo(22f, 46f); close() } }
+    val bottom = remember { Path().apply { moveTo(50f, 50f); lineTo(78f, 64f); lineTo(50f, 78f); lineTo(22f, 64f); close() } }
+    val topFill = remember(primary) { primary.copy(alpha = 0.86f) }
+    val midFill = remember(secondary) { secondary.copy(alpha = 0.28f) }
+    val edge = remember(primary) { primary.copy(alpha = 0.9f) }
+    val edgeSoft = remember(secondary) { secondary.copy(alpha = 0.8f) }
+    val layerStroke = remember { Stroke(width = 2.6f, join = StrokeJoin.Round) }
+
+    Canvas(modifier) {
+        withTransform({ scale(size.width / 100f, size.height / 100f, pivot = Offset.Zero) }) {
+            drawPath(mid, color = midFill)
+            drawPath(top, color = topFill)
+            drawPath(bottom, color = edgeSoft, style = layerStroke)
+            drawPath(mid, color = edge, style = layerStroke, alpha = 0.85f)
+            drawPath(top, color = edge, style = layerStroke)
+            drawCircle(color = secondary, radius = 4.5f, center = Offset(50f, 28f))
+        }
+    }
+}

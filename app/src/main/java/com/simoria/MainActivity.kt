@@ -44,7 +44,7 @@ import com.simoria.simulation.TerrainTool
 import com.simoria.simulation.WaterQuality
 import com.simoria.ui.HudOverlay
 import com.simoria.ui.HudState
-import com.simoria.ui.ModeSelectScreen
+import com.simoria.ui.menu.MainMenuScreen
 import com.simoria.ui.ScaledUi
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -57,7 +57,7 @@ import kotlinx.coroutines.withContext
 /**
  * Host activity with a startup mode choice: AR or NON-AR.
  *
- * Phase 1 — full-screen [ModeSelectScreen] (opaque).
+ * Phase 1 — full-screen [MainMenuScreen] (opaque).
  * Phase 2 — after a choice:
  *
  *   FrameLayout (content view)
@@ -142,13 +142,13 @@ class MainActivity : ComponentActivity() {
             setContent {
                 MaterialTheme(colorScheme = darkColorScheme()) {
                     ScaledUi {
-                        ModeSelectScreen(
-                            onPickAr = { enterMode(arMode = true) },
-                            onPickFree = { enterMode(arMode = false) },
+                        MainMenuScreen(
+                            onStartAr = { enterMode(arMode = true) },
+                            onStartNonAr = { enterMode(arMode = false) },
+                            onLoadWorld = { info -> loadSaveFromMenu(info) },
                             saves = saves,
                             loadedName = loadedWorldName,
-                            onRefreshSaves = { saves = worldStore.listSaves() },
-                            onLoadSave = { info -> loadSaveFromMenu(info) }
+                            onRefreshSaves = { saves = worldStore.listSaves() }
                         )
                     }
                 }
