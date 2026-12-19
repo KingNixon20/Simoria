@@ -877,8 +877,9 @@ void main() {
 """.trimIndent()
 
     /**
-     * Atmosphere VOLUME over the diorama: a full ellipsoid whose footprint
-     * spills past the table edges. The mesh only supplies one fragment per
+     * Atmosphere VOLUME over the diorama: a dome — the top half of an
+     * ellipsoid whose footprint ends at the terrain border and whose base
+     * ring sits on the tray floor. The mesh only supplies one fragment per
      * covered pixel (the wall the ray enters through); the fragment then
      * integrates a soft-bottomed haze density along the analytic ray–
      * ellipsoid chord and resolves it with Beer–Lambert alpha. Tangent rays
@@ -960,11 +961,10 @@ void main() {
     float t1 = (-b + sq) / (2.0 * a);
     if (t1 <= t0) discard;
 
-    // Fixed-step midpoint integration of a soft-bottomed haze layer: the
-    // density dissolves below the tabletop rim (so the volume melts onto
-    // the floor past the table edges) and thins with altitude. No band or
-    // graze terms — those brightened the tangent rim and made the shell
-    // read as a bubble.
+    // Fixed-step midpoint integration of the haze layer: densest at the tray
+    // floor and thinning with altitude, so the dome reads as air sitting on
+    // the map rather than a bubble around it. No band or graze terms — those
+    // brightened the tangent rim and made the shell read as a bubble.
     const int STEPS = 7;
     float dt = (t1 - t0) / float(STEPS);
     float ry = uAtmoR.y;

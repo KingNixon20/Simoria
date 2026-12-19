@@ -325,12 +325,17 @@ void VoxelWorld::buildTerrain(const int16_t* heights, const uint8_t* topIds, int
                         int hi = std::min(colTop, yEnd);
                         for (int y = yBase; y <= hi; ++y) {
                             uint8_t id;
+                            // Five-layer stone bedrock floor under every
+                            // column (matches generateTerrainInternal's
+                            // kBedrockLift): shallow/mire columns that would
+                            // otherwise be all topsoil still read a thick
+                            // stone base in the map's cross-section.
+                            constexpr int kBedrock = 5;
                             if (y > h) {
                                 id = kWater;
                                 if (y < sy_) ++waterBlocks_;
-                            } else if (y == 0) id = kStoneDark;
-                            else if (y == h) id = top;
-                            else if (y == 1) id = kStone;
+                            } else if (y == h) id = top;
+                            else if (y < kBedrock) id = (y == 0) ? kStoneDark : kStone;
                             else if (y > h - 4) {
                                 if (top == kSand || top == kSandstone) id = kSandstone;
                                 else if (top == kStone || top == kStoneDark || top == kSnow)

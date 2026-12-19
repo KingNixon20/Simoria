@@ -415,12 +415,31 @@ int main() {
         long emberBlocks = counts[kAsh] + counts[kBasalt] + counts[kMagma];
         long frozenBlocks = counts[kFrost] + counts[kIce];
         long mireBlocks = counts[kMud] + counts[kMoss];
-        std::printf("biomes: hmax=%d ember=%ld frozen=%ld mire=%ld reed=%ld\n",
-                    hmax, emberBlocks, frozenBlocks, mireBlocks, counts[kReed]);
+        int regional = (emberBlocks > 0 ? 1 : 0) + (frozenBlocks > 0 ? 1 : 0) +
+                       (mireBlocks > 0 ? 1 : 0);
+        long classicBlocks = counts[kGrass] + counts[kGrassLight] + counts[kGrassForest] +
+                             counts[kSand] + counts[kSnow] + counts[kDirt] + counts[kDirtDark];
+        std::printf("biomes: hmax=%d regional=%d ember=%ld frozen=%ld mire=%ld "
+                    "classic=%ld reed=%ld\n",
+                    hmax, regional, emberBlocks, frozenBlocks, mireBlocks,
+                    classicBlocks, counts[kReed]);
         check(hmax >= 95, "mountains are taller in the taller world");
-        check(emberBlocks > 0, "Ember Wastes biome generated (ash/basalt/magma)");
-        check(frozenBlocks > 0, "Frozen Reach biome generated (frost/ice)");
-        check(mireBlocks > 0, "Mire biome generated (mud/moss)");
+        // Every world carries the classic biome plus at most two regional
+        // biomes (the third is switched off per seed) — fewer types per map.
+        check(regional >= 1 && regional <= 2,
+              "map carries classic + at most two regional biomes");
+        check(classicBlocks > 0, "classic biome present on the map");
+        // Present regional biomes must be big contiguous territories, not
+        // speckles: 40k blocks ≈ 10k columns ≈ 4% of this test map.
+        if (emberBlocks > 0) {
+            check(emberBlocks > 40000, "Ember regions are large when present");
+        }
+        if (frozenBlocks > 0) {
+            check(frozenBlocks > 40000, "Frozen regions are large when present");
+        }
+        if (mireBlocks > 0) {
+            check(mireBlocks > 40000, "Mire regions are large when present");
+        }
 
         FrameView bf;
         bf.reload(bio);
@@ -433,9 +452,33 @@ int main() {
         std::printf("biome fauna: n=%d lizard=%d hare=%d frog=%d\n", nAnimals,
                     kindCounts[EMBER_LIZARD], kindCounts[SNOW_HARE],
                     kindCounts[MARSH_FROG]);
-        check(kindCounts[EMBER_LIZARD] > 0, "Ember Wastes spawns fauna");
-        check(kindCounts[SNOW_HARE] > 0, "Frozen Reach spawns fauna");
-        check(kindCounts[MARSH_FROG] > 0, "Mire spawns fauna");
+        // Fauna checks follow presence: a biome that is switched off for
+        // this seed never spawns its animal.
+        if (emberBlocks > 0) {
+            check(kindCounts[EMBER_LIZARD] > 0, "Ember Wastes spawns fauna");
+        }
+        if (frozenBlocks > 0) {
+            check(kindCounts[SNOW_HARE] > 0, "Frozen Reach spawns fauna");
+        }
+        if (mireBlocks > 0) {
+            check(kindCounts[MARSH_FROG] > 0, "Mire spawns fauna");
+        }
+
+        // Bedrock: the bottom five layers of every column are stone
+        // (generation's kBedrockLift shift + buildTerrain's bedrock rule).
+        const int chunksPerLayer = ((512 + 31) / 32) * ((512 + 31) / 32);
+        long badBedrock = 0;
+        for (int ord = 0; ord < totalChunks && ord < chunksPerLayer; ++ord) {
+            if (bio.downloadTerrainChunks(rec.data(), ord, 1) != 1) break;
+            for (int i = 8; i < 8 + kChunkVolume; ++i) {
+                int ly = (i - 8) >> (kChunkXShift + kChunkZShift);
+                if (ly >= 5) break;
+                uint8_t b = rec[i];
+                if (b != kStone && b != kStoneDark) ++badBedrock;
+            }
+        }
+        std::printf("bedrock: badCells=%ld\n", badBedrock);
+        check(badBedrock == 0, "bottom 5 layers of every column are stone");
     }
 
     // 11) New biome elements deposit their terrain blocks.

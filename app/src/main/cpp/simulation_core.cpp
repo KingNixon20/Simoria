@@ -153,6 +153,12 @@ void Simulation::generateTerrainInternal() {
     genSeed ^= rngSnap * 0xBF58476D1CE4E5B9ULL;
 
     const int waterLevel = std::min(5, sy - 2);
+    // Bedrock lift: after tops are resolved the whole column stack shifts
+    // up by K layers so every column grows a fresh K-layer stone base and
+    // the map reads K deeper. maxH reserves the headroom so peaks stay at
+    // or below sy-3 after the shift; the table rim rises by the same K
+    // (AntiqueTableBuilder BEDROCK_LIFT) to keep the same reveal.
+    constexpr int kBedrockLift = 5;
     const float worldScale = 2112.f / static_cast<float>(std::max(1, std::max(sx, sz)));
     const float worldScaleX = worldScale;
     const float worldScaleZ = worldScale;
@@ -178,6 +184,16 @@ void Simulation::generateTerrainInternal() {
     mireF.init(gw, gh);
     coneF.init(gw, gh);
 
+    // Every world features the classic biome plus exactly TWO of the three
+    // regional biomes, chosen from the generation seed: any one map then
+    // carries at most three biome types (was up to five with all three
+    // competing), and the two survivors get the whole regional area as one
+    // or two giant territories instead of a speckled mix of all three.
+    const uint64_t regionalPick = genSeed % 3ULL;
+    const bool emberOn = regionalPick != 0ULL;
+    const bool frostOn = regionalPick != 1ULL;
+    const bool mireOn = regionalPick != 2ULL;
+
     // Phase 1 (lock-free): evaluate every noise field on the coarse grid.
     for (int iz = 0; iz < gh; ++iz) {
         float fz = static_cast<float>(iz) * kFieldStep;
@@ -194,13 +210,20 @@ void Simulation::generateTerrainInternal() {
             tempF.v[i] = fbm2(fx / 520.f + 11.f, fz / 520.f - 7.f, genSeed ^ 0x1234ULL, 2);
             moistF.v[i] = fbm2(fx / 430.f - 19.f, fz / 430.f + 23.f, genSeed ^ 0x77AAULL, 2);
             bumpF.v[i] = fbm2(fx / 24.f + 9.7f, fz / 24.f - 13.4f, genSeed ^ 0x4E21ULL, 2);
-            // Biome region masks: long-wavelength single-octave noise so each
-            // biome forms a few large contiguous territories instead of the
-            // old speckle (short 2-octave masks at a high floor shattered into
-            // dozens of ~45x45 patches). Wavelengths ~1.5x the old ones.
-            emberF.v[i] = fbm2(fx / 360.f + 7.f, fz / 360.f - 11.f, genSeed ^ 0xE3B1ULL, 1);
-            frostF.v[i] = fbm2(fx / 390.f - 43.f, fz / 390.f + 19.f, genSeed ^ 0x4F9DULL, 1);
-            mireF.v[i] = fbm2(fx / 340.f + 61.f, fz / 340.f - 29.f, genSeed ^ 0x7C2AULL, 1);
+            // Very long-wavelength single-octave masks (~3 features across
+            // the normalized 2112-unit field): each enabled biome reads as
+            // one or two map-sized blobs with slow, clean borders instead
+            // of the earlier speckled medium-frequency patches. Disabled
+            // biomes stay at 0 and never claim a column.
+            emberF.v[i] = emberOn
+                ? fbm2(fx / 680.f + 7.f, fz / 680.f - 11.f, genSeed ^ 0xE3B1ULL, 1)
+                : 0.f;
+            frostF.v[i] = frostOn
+                ? fbm2(fx / 740.f - 43.f, fz / 740.f + 19.f, genSeed ^ 0x4F9DULL, 1)
+                : 0.f;
+            mireF.v[i] = mireOn
+                ? fbm2(fx / 640.f + 61.f, fz / 640.f - 29.f, genSeed ^ 0x7C2AULL, 1)
+                : 0.f;
             // Mid-frequency cinder-cone field for Ember Wastes landforms.
             coneF.v[i] = fbm2(fx / 72.f - 17.f, fz / 72.f + 41.f, genSeed ^ 0x3A71ULL, 2);
         }
@@ -367,7 +390,7 @@ void Simulation::generateTerrainInternal() {
                 if (h > riverH) h = riverH;
             }
             if (h < 1) h = 1;
-            int maxH = std::min(124, sy - 3);
+            int maxH = std::min(124, sy - 3 - kBedrockLift);
             if (h > maxH) h = maxH;
 
             uint8_t top;
@@ -427,8 +450,13 @@ void Simulation::generateTerrainInternal() {
 
     // Phase 3: install into the world under the state lock.
     terrainGenProgress_.store(0.82f, std::memory_order_relaxed);
+    // Shift every column up by the bedrock lift: the vacated bottom layers
+    // become the fresh stone base (tops keep their pre-shift materials).
+    for (size_t i = 0; i < cols; ++i) {
+        heights[i] = static_cast<int16_t>(heights[i] + kBedrockLift);
+    }
     std::lock_guard<std::mutex> lk(stateMutex_);
-    generateTerrainApply(heights.data(), tops.data(), sx, sy, sz, waterLevel);
+    generateTerrainApply(heights.data(), tops.data(), sx, sy, sz, waterLevel + kBedrockLift);
     terrainGenProgress_.store(1.0f, std::memory_order_relaxed);
     terrainGenerating_.store(false, std::memory_order_relaxed);
 }

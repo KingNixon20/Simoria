@@ -129,14 +129,13 @@ class SceneRenderer(
         private const val LIGHT_SAMPLE_EVERY_N_FRAMES = 6
 
         /**
-         * Atmosphere volume: a full ellipsoid (upper + lower half) whose
-         * footprint is [ATMOS_PAD]× the island so it clearly spills past the
-         * table edges, apex at [ATMOS_HEIGHT_FRAC] × span. At the padded
-         * island corners the shell still stands at ≈0.81 × apex = 0.21 span,
-         * clearing the cloud band (≤ 0.157 span).
+         * Atmosphere volume: a dome over the map only — the TOP half of the
+         * ellipsoid (base ring on the tray floor at y = 0, never below it),
+         * with an XZ footprint that touches the terrain border and never
+         * crosses it. Apex at [ATMOS_HEIGHT_FRAC] × span keeps the shell
+         * above the cloud band (≤ 0.157 span) over the middle of the map.
          */
         private const val ATMOS_HEIGHT_FRAC = 0.26f
-        private const val ATMOS_PAD = 2.4f
 
         /** Parallel sun shafts drawn over the island (1 draw call). */
         private const val BEAM_COUNT = 8
@@ -273,6 +272,8 @@ class SceneRenderer(
     private var tableHalfX = 0.9f
     private var tableHalfZ = 0.9f
     private var woodTexId = 0
+    // Spring-arm collision for the free camera: table AABBs + voxel map.
+    private val camCollision = CameraCollision()
 
     // Fine-detail terrain is streamed only in a small window around the camera;
     // the rest of the map is drawn with coarse LOD mega meshes so a fully
@@ -641,6 +642,11 @@ class SceneRenderer(
         deleteScaleTarget()
         ensureWaterFieldTexture()
         buildTableMeshes()
+        // Free camera spring arm: pull the eye in before it would enter the
+        // table or the map. Clouds, atmosphere and entities are not blockers.
+        freeCam?.springArm = { px, py, pz, ex, ey, ez, desired ->
+            camCollision.firstHit(sim.world, px, py, pz, ex, ey, ez, desired)
+        }
         woodTexId = 0
         ensureWoodTexture()
         profWindowStart = SystemClock.elapsedRealtimeNanos()
@@ -1504,6 +1510,12 @@ class SceneRenderer(
         tableLegsMesh?.delete()
         tableBodyMesh = GLMesh(table.body)
         tableLegsMesh = GLMesh(table.legs)
+        // Same transform buildFreeIslandModel applies, so the spring arm can
+        // test the table's boxes straight in free-render world space.
+        val span = maxOf(w.sizeX, w.sizeZ).toFloat().coerceAtLeast(1f)
+        camCollision.setTableBoxes(
+            table.collision, w.centerX, w.centerZ, FREE_ISLAND_SIZE / span
+        )
     }
 
     /**
@@ -1700,30 +1712,33 @@ class SceneRenderer(
     }
 
     /**
-     * Full ellipsoid shell in local voxel space: footprint [ATMOS_PAD]× the
-     * island (past the table edges), spanning ±[ATMOS_HEIGHT_FRAC] × span so
-     * the volume wraps below the tabletop too — near-side rays that dive
-     * under table level still pass through it. Outward normals from the
-     * implicit gradient; the fragment shader keeps only the entry wall, so
-     * winding never matters. This matches the ray–ellipsoid chord the
-     * fragment integrates exactly (no carrier/integration mismatch).
+     * Top-half ellipsoid shell (a dome) in local voxel space: [rx]/[rz] run
+     * from the map centre to the terrain border — never past it — and the
+     * latitude sweep stops at the equator, so the volume covers the terrain
+     * from the tray floor (y = 0) up and nothing below it. Outward normals
+     * from the implicit gradient; the fragment shader keeps only the entry
+     * wall, so winding never matters. This matches the ray–ellipsoid chord
+     * the fragment integrates exactly (no carrier/integration mismatch).
      */
-    private fun buildAtmosphereMesh(w: TerrainWorld): VoxelMeshBuilder.MeshData {
+    private fun buildAtmosphereMesh(
+        w: TerrainWorld,
+        rx: Float,
+        ry: Float,
+        rz: Float
+    ): VoxelMeshBuilder.MeshData {
         val lonSegs = 48
         val latSegs = 24
         val cx = w.centerX
         val cz = w.centerZ
-        val span = maxOf(w.sizeX, w.sizeZ).toFloat().coerceAtLeast(1f)
-        val rx = w.sizeX * 0.5f * ATMOS_PAD
-        val rz = w.sizeZ * 0.5f * ATMOS_PAD
-        val ry = span * ATMOS_HEIGHT_FRAC
         val vertCount = (lonSegs + 1) * (latSegs + 1)
         val verts = FloatArray(vertCount * 10)
         val pi = Math.PI.toFloat()
         val twoPi = (Math.PI * 2.0).toFloat()
+        // Latitude 0 (apex) → π/2 (base ring on the tray floor).
+        val latSpan = pi * 0.5f
         var o = 0
         for (lat in 0..latSegs) {
-            val phi = (lat.toFloat() / latSegs) * pi
+            val phi = (lat.toFloat() / latSegs) * latSpan
             val cosP = cos(phi)
             val sinP = sin(phi)
             for (lon in 0..lonSegs) {
@@ -1762,7 +1777,7 @@ class SceneRenderer(
         return VoxelMeshBuilder.MeshData(verts, idx, vertCount, ii)
     }
 
-    /** Draws the atmosphere volume (entry wall only, no depth writes). */
+    /** Draws the atmosphere dome (entry wall only, no depth writes). */
     private fun drawAtmosphere(
         ldx: Float, ldy: Float, ldz: Float,
         lr: Float, lg: Float, lb: Float,
@@ -1770,14 +1785,20 @@ class SceneRenderer(
     ) {
         val prog = atmoProgram ?: return
         val w = sim.world
+        val span = maxOf(w.sizeX, w.sizeZ).toFloat().coerceAtLeast(1f)
+        // Single source for the shell + the shader chord: the footprint ends
+        // at the terrain border and never crosses it, and the vertical
+        // semi-axis reaches up from the tray floor.
+        val rx = (w.sizeX - 1) * 0.5f
+        val ry = span * ATMOS_HEIGHT_FRAC
+        val rz = (w.sizeZ - 1) * 0.5f
         if (atmoMesh == null || atmoWorld !== w) {
             atmoMesh?.delete()
-            atmoMesh = GLMesh(buildAtmosphereMesh(w))
+            atmoMesh = GLMesh(buildAtmosphereMesh(w, rx, ry, rz))
             atmoWorld = w
         }
         val mesh = atmoMesh ?: return
         if (mesh.isEmpty) return
-        val span = maxOf(w.sizeX, w.sizeZ).toFloat().coerceAtLeast(1f)
         prog.use()
         prog.setMat4("uMvp", mvp)
         prog.setMat4("uModel", model)
@@ -1786,12 +1807,7 @@ class SceneRenderer(
         prog.setVec3("uLightDir", ldx, ldy, ldz)
         prog.setVec3("uLightColor", lr, lg, lb)
         prog.setFloat("uAmbient", amb)
-        prog.setVec3(
-            "uAtmoR",
-            w.sizeX * 0.5f * ATMOS_PAD,
-            span * ATMOS_HEIGHT_FRAC,
-            w.sizeZ * 0.5f * ATMOS_PAD
-        )
+        prog.setVec3("uAtmoR", rx, ry, rz)
         prog.setVec3("uAtmoCenter", w.centerX.toFloat(), 0f, w.centerZ.toFloat())
         // CPU-measured: with 0.5, typical background chords land at 8-12%
         // alpha (invisible over the room). 3.0 puts them at ~35-45%.

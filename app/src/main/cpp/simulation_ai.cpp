@@ -300,6 +300,10 @@ void Simulation::dropAcorns(int spIdx) {
     if (slots <= 0) return;
     int count = std::min(1 + rng_.nextInt(2), slots);
     float maxR = treeCanopyRadius(3, 5);
+    // Land past the parent's crown *and* past the clear ring: an acorn that
+    // drops inside kAcornClearRadius of its own parent can never germinate,
+    // and the extra reach is what keeps new oaks spread off the parent.
+    float minD = std::max(kAcornClearRadius + 2.f, maxR * 1.15f);
     int sx = world_.sizeX(), sy = world_.sizeY(), sz = world_.sizeZ();
     int baseY = spBaseY_[spIdx];
     int x0 = spX_[spIdx], z0 = spZ_[spIdx];
@@ -307,7 +311,7 @@ void Simulation::dropAcorns(int spIdx) {
     int trunkH = std::min(treeTrunkHeight(3, 5), std::max(3, headroom));
     for (int i = 0; i < count; ++i) {
         float ang = rng_.nextFloat() * 6.2831855f;
-        float dist = maxR * (0.60f + rng_.nextFloat() * 0.60f);
+        float dist = minD + rng_.nextFloat() * maxR * 0.25f;
         float ax = clampf(x0 + std::cos(ang) * dist, 2.f, sx - 3.f);
         float az = clampf(z0 + std::sin(ang) * dist, 2.f, sz - 3.f);
         float ay = std::min(baseY + trunkH * (0.55f + rng_.nextFloat() * 0.25f),
@@ -338,6 +342,9 @@ void Simulation::updateAcorns(float dt) {
     int i = 0;
     while (i < acCount_) {
         bool remove = false;
+        // Germination (and its clearance ring walk) opens only on the frames
+        // where the rest timer crosses a kAcornClearHz boundary.
+        bool clearanceDue = false;
         if (!acLanded_[i]) {
             acVy_[i] = std::max(-90.f, acVy_[i] - kAcornGravity * dt);
             acX_[i] = clampf(acX_[i] + acVx_[i] * dt, 1.f, sx - 2.f);
@@ -356,10 +363,13 @@ void Simulation::updateAcorns(float dt) {
                 continue;
             }
         } else {
+            float prevLife = acLife_[i];
             acLife_[i] += dt;
             if (acLife_[i] > kAcornRestSeconds) {
                 remove = true;
             } else {
+                clearanceDue = static_cast<int>(prevLife * kAcornClearHz) !=
+                              static_cast<int>(acLife_[i] * kAcornClearHz);
                 int ix = std::max(1, std::min(sx - 2, static_cast<int>(std::floor(acX_[i]))));
                 int iz = std::max(1, std::min(sz - 2, static_cast<int>(std::floor(acZ_[i]))));
                 int ground = acornGroundY(ix, iz, std::min(sy - 1, static_cast<int>(acY_[i])));
@@ -369,7 +379,7 @@ void Simulation::updateAcorns(float dt) {
         if (!remove) {
             int ix = std::max(1, std::min(sx - 2, static_cast<int>(std::floor(acX_[i]))));
             int iz = std::max(1, std::min(sz - 2, static_cast<int>(std::floor(acZ_[i]))));
-            if (tryGerminateAcorn(ix, iz, static_cast<int>(acY_[i]))) remove = true;
+            if (tryGerminateAcorn(ix, iz, static_cast<int>(acY_[i]), clearanceDue)) remove = true;
         }
         if (remove) {
             --acCount_;
@@ -384,11 +394,48 @@ void Simulation::updateAcorns(float dt) {
     }
 }
 
-bool Simulation::tryGerminateAcorn(int ix, int iz, int groundTop) {
+/**
+ * True when nothing of the built world stands inside the acorn's clear ring:
+ * no living tree trunk (world-gen, planted or grown-from-acorn) within
+ * [kAcornClearRadius], and no house/barn footprint that close either. Foliage
+ * and ground cover are ignored — they are not "trees or buildings".
+ */
+bool Simulation::acornAreaClear(int ix, int iz) const {
+    const float clearR2 = kAcornClearRadius * kAcornClearRadius;
+    for (int i = 0; i < reCount_; ++i) {
+        if (!reAlive_[i] || reKind_[i] != TREE) continue;
+        float dx = reX_[i] - static_cast<float>(ix);
+        float dz = reZ_[i] - static_cast<float>(iz);
+        if (dx * dx + dz * dz < clearR2) return false;
+    }
+    // Buildings keep the ring clear measured from their footprint edge:
+    // houses are 9x9 (±kHouseHalf), barns 5x5 (±2).
+    const float bR = kAcornClearRadius + static_cast<float>(kHouseHalf);
+    const float bR2 = bR * bR;
+    for (int i = 0; i < houseCount_; ++i) {
+        float dx = static_cast<float>(houseX_[i]) - static_cast<float>(ix);
+        float dz = static_cast<float>(houseZ_[i]) - static_cast<float>(iz);
+        if (dx * dx + dz * dz < bR2) return false;
+    }
+    const float barnR = kAcornClearRadius + 2.f;
+    const float barnR2 = barnR * barnR;
+    for (int i = 0; i < barnCount_; ++i) {
+        float dx = static_cast<float>(barnX_[i]) - static_cast<float>(ix);
+        float dz = static_cast<float>(barnZ_[i]) - static_cast<float>(iz);
+        if (dx * dx + dz * dz < barnR2) return false;
+    }
+    return true;
+}
+
+bool Simulation::tryGerminateAcorn(int ix, int iz, int groundTop, bool checkClearance) {
+    // The caller throttles this gate to kAcornClearHz: on the frames it is
+    // closed the acorn simply rests instead of re-walking the clear ring.
+    if (!checkClearance) return false;
     int sy = world_.sizeY();
     int soilY = groundTop - 1;
     if (soilY < 0 || groundTop >= sy - 8) return false;
     if (!isSoil(world_.getBlockId(ix, soilY, iz))) return false;
+    if (!acornAreaClear(ix, iz)) return false;
     for (int y = groundTop; y < sy; ++y) {
         if (world_.getBlockId(ix, y, iz) != kAir) return false;
     }

@@ -11,6 +11,10 @@ import kotlin.math.sin
  * - Two-finger drag pans the target horizontally across the ground plane
  * - Pinch dollies all the way down to micro-voxel close-ups
  * - Single tap fires [onTap] in view pixels
+ *
+ * The pivot→eye segment is a spring arm: [springArm] reports where solid
+ * geometry (table + map) starts along it, and the eye is held short of that
+ * hit — snapping in at once, easing back out when the path clears.
  */
 class FreeCameraController {
 
@@ -46,6 +50,19 @@ class FreeCameraController {
     @Volatile
     private var targetHeightInit = false
 
+    /**
+     * Spring-arm collision: (pivot xyz, desired-eye xyz, desired arm length)
+     * → distance from the pivot to the first blocking surface, or the
+     * desired length when the path is clear. Set by the renderer; null leaves
+     * the orbit unclamped (AR mode / tests).
+     */
+    var springArm: ((Float, Float, Float, Float, Float, Float, Float) -> Float)? = null
+
+    /** Arm actually used this frame: collision-limited, then smoothed. */
+    private var armNow = DEFAULT_DISTANCE
+    private var armSmoothed = DEFAULT_DISTANCE
+    private var armInit = false
+
     var onTap: ((x: Float, y: Float) -> Unit)? = null
 
     fun reset() {
@@ -55,6 +72,7 @@ class FreeCameraController {
         targetX = 0f
         targetZ = 0f
         targetHeightInit = false
+        armInit = false
     }
 
     /** Orbit by a drag delta in view pixels. */
@@ -97,7 +115,8 @@ class FreeCameraController {
         val yaw = Math.toRadians(yawDeg.toDouble()).toFloat()
         val pitch = Math.toRadians(pitchDeg.toDouble()).toFloat()
         val cp = cos(pitch)
-        val d = distance * fitScale
+        // Arm set by projectionMatrix, which runs first each frame.
+        val d = armNow
         val tx = targetX
         val ty = targetY
         val tz = targetZ
@@ -117,14 +136,55 @@ class FreeCameraController {
         // Portrait screens have a narrow horizontal FOV — pull the camera back
         // so the whole diorama stays framed at the 3/4 tabletop angle.
         fitScale = if (a < 1f) (1f / a).coerceIn(1f, 1.6f) else 1f
-        // Near/far track the zoom level so close-ups keep depth precision
-        // while deep zooms never clip into nearby micro-voxels.
-        val d = (distance * fitScale).coerceAtLeast(0.02f)
-        val near = (d * 0.02f).coerceIn(0.0005f, 0.05f)
+        // Spring arm first: near/far then track the arm the collision allows,
+        // so a camera pressed against geometry never clips through it.
+        armNow = updateArm()
+        val d = armNow.coerceAtLeast(0.02f)
+        // Near/far track the arm so close-ups keep depth precision while deep
+        // zooms never clip into nearby micro-voxels.
+        val near = (d * NEAR_FRAC).coerceIn(MIN_NEAR, MAX_NEAR)
         // Keep the far plane beyond the whole diorama even at close-up zoom so
         // nearby ground and the far side of the island never clip away.
         val far = (d * 10f).coerceIn(5f, 60f)
         Matrix.perspectiveM(out, 0, FOV_DEG, a, near, far)
+    }
+
+    /**
+     * Desired arm → collision-limited arm. Pulls in the instant geometry
+     * blocks the path and eases back out when it clears, and never reaches
+     * past the hit, so the eye cannot end up inside the table or the map.
+     */
+    private fun updateArm(): Float {
+        val desired = distance * fitScale
+        var allowed = desired
+        val cb = springArm
+        if (cb != null) {
+            val yaw = Math.toRadians(yawDeg.toDouble()).toFloat()
+            val pitch = Math.toRadians(pitchDeg.toDouble()).toFloat()
+            val cp = cos(pitch)
+            val px = targetX
+            val py = targetY
+            val pz = targetZ
+            val ex = px + desired * cp * sin(yaw)
+            val ey = py + desired * sin(pitch)
+            val ez = pz + desired * cp * cos(yaw)
+            val hit = cb(px, py, pz, ex, ey, ez, desired)
+            if (hit.isFinite() && hit < desired) {
+                // Stand off the surface by more than the near plane this hit
+                // length would produce, or the wall clips away in front of us.
+                val near = (hit * NEAR_FRAC).coerceIn(MIN_NEAR, MAX_NEAR)
+                allowed = (hit - near * SKIN_SCALE).coerceAtLeast(MIN_ARM)
+            }
+        }
+        if (!armInit) {
+            armSmoothed = allowed
+            armInit = true
+        } else if (allowed < armSmoothed) {
+            armSmoothed = allowed
+        } else {
+            armSmoothed += (allowed - armSmoothed) * ARM_LAG
+        }
+        return armSmoothed
     }
 
     companion object {
@@ -150,5 +210,19 @@ class FreeCameraController {
 
         /** Keep the pan target within the island footprint plus a small margin. */
         private const val MAX_PAN = 1.0f
+
+        /** Near plane as a fraction of the arm (see projectionMatrix). */
+        private const val NEAR_FRAC = 0.02f
+        private const val MIN_NEAR = 0.0005f
+        private const val MAX_NEAR = 0.05f
+
+        /** Spring-arm stand-off: comfortably wider than the near plane. */
+        private const val SKIN_SCALE = 1.25f
+
+        /** Never let the eye land exactly on the pivot (degenerate look-at). */
+        private const val MIN_ARM = 0.004f
+
+        /** Per-frame ease when the arm is allowed to grow back out. */
+        private const val ARM_LAG = 0.3f
     }
 }

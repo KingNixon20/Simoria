@@ -51,7 +51,16 @@ class VoxelTerrainGenerator(
         const val DEFAULT_SIZE_X = 2976
         const val DEFAULT_SIZE_Z = 1536
         const val DEFAULT_SIZE = DEFAULT_SIZE_X
-        const val DEFAULT_HEIGHT = COARSE_HEIGHT * RESOLUTION
+
+        /**
+         * Extra world height for the generated bedrock lift: native
+         * `generateTerrainInternal` shifts every column up by this many
+         * layers so each grows a fresh stone base (kBedrockLift). Kept in
+         * sync with AntiqueTableBuilder.BEDROCK_LIFT, which raises the
+         * tray rim by the same amount.
+         */
+        const val BEDROCK_LIFT = 5
+        const val DEFAULT_HEIGHT = COARSE_HEIGHT * RESOLUTION + BEDROCK_LIFT
 
         /** Props / entities are 3× larger in blocks to match the finer grid. */
         const val OBJECT_SCALE = 6

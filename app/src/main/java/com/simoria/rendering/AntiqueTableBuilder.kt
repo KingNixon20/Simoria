@@ -19,6 +19,12 @@ object AntiqueTableBuilder {
         val body: VoxelMeshBuilder.MeshData,
         /** Four turned legs + stretchers (free-orbit mode only). */
         val legs: VoxelMeshBuilder.MeshData,
+        /**
+         * Every box above as AABBs (minX,minY,minZ,maxX,maxY,maxZ per entry)
+         * in the same voxel-local space — the camera spring arm casts against
+         * these so the eye never ends up inside the table.
+         */
+        val collision: FloatArray,
         /** Floor height in free-mode render units. */
         val floorY: Float,
         /** Outer table half-extents in free-mode render units (for the room). */
@@ -39,6 +45,14 @@ object AntiqueTableBuilder {
     /** Free-mode render size of the map span (matches FREE_ISLAND_SIZE). */
     private const val RENDER_SPAN = 1.7f
 
+    /**
+     * The generated map carries a [VoxelTerrainGenerator.BEDROCK_LIFT]-layer
+     * stone base under every column, so the whole surface sits that much
+     * higher; the tray rim rises by the same amount to keep the same
+     * reveal above the lowland edges.
+     */
+    private const val BEDROCK_LIFT = 5f
+
     fun build(sizeX: Int, sizeZ: Int): TableMeshes {
         val span = maxOf(sizeX, sizeZ).toFloat().coerceAtLeast(1f)
         val u = span / RENDER_SPAN // voxels per free-mode render unit
@@ -50,7 +64,7 @@ object AntiqueTableBuilder {
         val minZ = -rimW
         val maxZ = sizeZ + rimW
 
-        val rimTop = r(0.020f)
+        val rimTop = r(0.020f) + BEDROCK_LIFT
         val bandOut = r(0.006f)
         val lipOut = r(0.012f)
         val lipIn = r(0.010f)
@@ -63,6 +77,14 @@ object AntiqueTableBuilder {
         val floorY = -r(0.750f)
 
         val body = VoxelMeshBuilder.BoxBatch(48)
+
+        // Same boxes, recorded as AABBs for the camera spring arm.
+        val hits = ArrayList<Float>(6 * 64)
+        fun hitBox(cx: Float, cy: Float, cz: Float, sx: Float, sy: Float, sz: Float) {
+            hits.add(cx - sx * 0.5f); hits.add(cy - sy * 0.5f); hits.add(cz - sz * 0.5f)
+            hits.add(cx + sx * 0.5f); hits.add(cy + sy * 0.5f); hits.add(cz + sz * 0.5f)
+        }
+
         fun box(
             batch: VoxelMeshBuilder.BoxBatch,
             x0: Float, x1: Float,
@@ -70,11 +92,14 @@ object AntiqueTableBuilder {
             z0: Float, z1: Float,
             color: FloatArray
         ) {
-            batch.addBox(
-                (x0 + x1) * 0.5f, (y0 + y1) * 0.5f, (z0 + z1) * 0.5f,
-                x1 - x0, y1 - y0, z1 - z0,
-                color
-            )
+            val cx = (x0 + x1) * 0.5f
+            val cy = (y0 + y1) * 0.5f
+            val cz = (z0 + z1) * 0.5f
+            val sx = x1 - x0
+            val sy = y1 - y0
+            val sz = z1 - z0
+            batch.addBox(cx, cy, cz, sx, sy, sz, color)
+            hitBox(cx, cy, cz, sx, sy, sz)
         }
 
         // Tabletop board under the map (seals the tray floor at y = 0).
@@ -121,6 +146,10 @@ object AntiqueTableBuilder {
 
         // --- Four turned legs + stretchers -----------------------------------
         val legs = VoxelMeshBuilder.BoxBatch(40)
+        fun legBox(cx: Float, cy: Float, cz: Float, sx: Float, sy: Float, sz: Float, color: FloatArray) {
+            legs.addBox(cx, cy, cz, sx, sy, sz, color)
+            hitBox(cx, cy, cz, sx, sy, sz)
+        }
         val legInset = r(0.062f)
         val cxL = minX + legInset
         val cxR = maxX - legInset
@@ -131,7 +160,7 @@ object AntiqueTableBuilder {
         fun addLeg(cx: Float, cz: Float) {
             var y = legTopY
             fun seg(width: Float, height: Float, color: FloatArray) {
-                legs.addBox(cx, y - height * 0.5f, cz, width, height, width, color)
+                legBox(cx, y - height * 0.5f, cz, width, height, width, color)
                 y -= height
             }
             seg(r(0.074f), r(0.105f), WOOD_LEG_TOP)  // square block under apron
@@ -146,7 +175,7 @@ object AntiqueTableBuilder {
             // Foot resting on the room floor.
             val foot = y - floorY
             if (foot > 0f) {
-                legs.addBox(cx, floorY + foot * 0.5f, cz, r(0.064f), foot, r(0.064f), WOOD_FOOT)
+                legBox(cx, floorY + foot * 0.5f, cz, r(0.064f), foot, r(0.064f), WOOD_FOOT)
             }
         }
 
@@ -158,19 +187,19 @@ object AntiqueTableBuilder {
         // H-stretcher frame low between the legs.
         val stretcherY = floorY + r(0.160f)
         val stretcherThick = r(0.028f)
-        legs.addBox(
+        legBox(
             (cxL + cxR) * 0.5f, stretcherY, czB,
             (cxR - cxL), stretcherThick, stretcherThick, WOOD_LEG
         )
-        legs.addBox(
+        legBox(
             (cxL + cxR) * 0.5f, stretcherY, czF,
             (cxR - cxL), stretcherThick, stretcherThick, WOOD_LEG
         )
-        legs.addBox(
+        legBox(
             cxL, stretcherY, (czB + czF) * 0.5f,
             stretcherThick, stretcherThick, (czF - czB), WOOD_LEG
         )
-        legs.addBox(
+        legBox(
             cxR, stretcherY, (czB + czF) * 0.5f,
             stretcherThick, stretcherThick, (czF - czB), WOOD_LEG
         )
@@ -178,6 +207,7 @@ object AntiqueTableBuilder {
         return TableMeshes(
             body = body.toMesh(),
             legs = legs.toMesh(),
+            collision = hits.toFloatArray(),
             floorY = floorY * (RENDER_SPAN / span),
             halfExtentX = ((maxX - minX) * 0.5f) * (RENDER_SPAN / span),
             halfExtentZ = ((maxZ - minZ) * 0.5f) * (RENDER_SPAN / span)

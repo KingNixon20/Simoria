@@ -30,6 +30,13 @@ constexpr int kMaxFireflies = 64;
 constexpr float kElementGravity = 110.f;
 constexpr float kAcornGravity = 78.f;
 constexpr float kAcornRestSeconds = 12.f;
+// A resting acorn only germinates when this clear ring (voxels) holds no
+// living tree trunk and no house/barn footprint: one mature canopy (17.5)
+// of breathing room, so sprouts never start inside a crown or a wall.
+constexpr float kAcornClearRadius = 18.f;
+// Clearance is re-scanned at this rate while an acorn rests — the ring walk
+// is too costly to run for every resting acorn on every frame.
+constexpr float kAcornClearHz = 4.f;
 constexpr float kWaterSettleGraceSeconds = 45.f;
 constexpr float kWaterRecheckInterval = 0.5f;
 constexpr int kWaterSlopeLookahead = 14;
@@ -294,7 +301,8 @@ private:
     void dropAcorns(int saplingIdx);
     void updateAcorns(float dt);
     int acornGroundY(int x, int z, int fromY) const;
-    bool tryGerminateAcorn(int ix, int iz, int groundTop);
+    bool tryGerminateAcorn(int ix, int iz, int groundTop, bool checkClearance);
+    bool acornAreaClear(int ix, int iz) const;
     int harvestResource(int resIdx, int kind, float fromX, float fromZ);
     void startTreeFall(int resIdx, float fromX, float fromZ, float fromY);
     void updateFallingTrees(float dt);
