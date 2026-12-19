@@ -14,17 +14,16 @@ void VoxelWorld::allocateBuffers() {
     chunksY_ = (sy_ + kChunkY - 1) >> kChunkYShift;
     chunksZ_ = (sz_ + kChunkZ - 1) >> kChunkZShift;
     totalChunks_ = chunksX_ * chunksY_ * chunksZ_;
+    if (maxChunks_ <= 0 || maxChunks_ > totalChunks_) maxChunks_ = totalChunks_;
 
-    arena_.reset(new uint8_t[static_cast<size_t>(maxChunks_) * kChunkVolume]);
+    blocks_.clear();
+    blocks_.reserve(static_cast<size_t>((maxChunks_ + kSlotBlock - 1) >> kSlotBlockShift));
     chunkMap_.reset(new int32_t[totalChunks_]);
     dirtyFlags_.reset(new uint8_t[totalChunks_]);
     freeList_.reset(new int32_t[maxChunks_]);
     heightMap_.reset(new int16_t[static_cast<size_t>(sx_) * sz_]);
     topAnyMap_.reset(new int16_t[static_cast<size_t>(sx_) * sz_]);
 
-    // Give out chunks from the end so first allocations are deterministic.
-    for (int i = 0; i < maxChunks_; ++i) freeList_[i] = maxChunks_ - 1 - i;
-    freeTop_ = maxChunks_;
     clearAllChunks();
 }
 
@@ -41,9 +40,9 @@ void VoxelWorld::clearAllChunks() {
     std::fill(dirtyFlags_.get(), dirtyFlags_.get() + totalChunks_, 0);
     dirtyCount_ = 0;
     allocatedChunks_ = 0;
+    nextFreshSlot_ = 0;
+    freeTop_ = 0;
     waterBlocks_ = 0;
-    for (int i = 0; i < maxChunks_; ++i) freeList_[i] = maxChunks_ - 1 - i;
-    freeTop_ = maxChunks_;
     std::fill(heightMap_.get(), heightMap_.get() + static_cast<size_t>(sx_) * sz_, int16_t(-1));
     std::fill(topAnyMap_.get(), topAnyMap_.get() + static_cast<size_t>(sx_) * sz_, int16_t(-1));
 }
@@ -92,9 +91,18 @@ void VoxelWorld::resetFlat(int layers, uint8_t baseId, uint8_t fillId) {
 }
 
 int VoxelWorld::allocChunk() {
-    if (freeTop_ <= 0) return -1;
-    int slot = freeList_[--freeTop_];
-    std::memset(arena_.get() + static_cast<size_t>(slot) * kChunkVolume, 0, kChunkVolume);
+    int slot;
+    if (freeTop_ > 0) {
+        slot = freeList_[--freeTop_];
+    } else {
+        if (nextFreshSlot_ >= maxChunks_) return -1;
+        slot = nextFreshSlot_++;
+        int block = slot >> kSlotBlockShift;
+        while (static_cast<int>(blocks_.size()) <= block) {
+            blocks_.emplace_back(new uint8_t[static_cast<size_t>(kSlotBlock) * kChunkVolume]());
+        }
+    }
+    std::memset(chunkBytesBySlot(slot), 0, kChunkVolume);
     ++allocatedChunks_;
     return slot;
 }
@@ -116,10 +124,10 @@ bool VoxelWorld::setBlockId(int x, int y, int z, uint8_t newId) {
         if (slot < 0) return false;
         chunkMap_[ci] = slot;
     } else {
-        oldId = arena_[static_cast<size_t>(slot) * kChunkVolume + li];
+        oldId = chunkBytesBySlot(slot)[li];
     }
     if (oldId == newId) return false;
-    arena_[static_cast<size_t>(slot) * kChunkVolume + li] = newId;
+    chunkBytesBySlot(slot)[li] = newId;
 
     bool oldLiquid = isLiquid(oldId);
     bool newLiquid = isLiquid(newId);
@@ -247,8 +255,8 @@ void VoxelWorld::uploadChunks(const uint8_t* packed, int count) {
     std::fill(dirtyFlags_.get(), dirtyFlags_.get() + totalChunks_, 0);
     dirtyCount_ = 0;
     allocatedChunks_ = 0;
-    for (int i = 0; i < maxChunks_; ++i) freeList_[i] = maxChunks_ - 1 - i;
-    freeTop_ = maxChunks_;
+    nextFreshSlot_ = 0;
+    freeTop_ = 0;
     waterBlocks_ = 0;
 
     const uint8_t* p = packed;
@@ -297,7 +305,7 @@ void VoxelWorld::buildTerrain(const int16_t* heights, const uint8_t* topIds, int
             for (int cy = 0; cy <= topCy; ++cy) {
                 int ci = (cy * chunksZ_ + cz) * chunksX_ + cx;
                 int slot = allocChunk();
-                if (slot < 0) return;
+                if (slot < 0) continue;
                 chunkMap_[ci] = slot;
                 uint8_t* c = chunkBytesBySlot(slot);
                 int yBase = cy << kChunkYShift;

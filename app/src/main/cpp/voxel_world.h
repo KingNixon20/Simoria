@@ -2,6 +2,7 @@
 
 #include "sim_types.h"
 #include <memory>
+#include <vector>
 
 namespace sim {
 
@@ -15,7 +16,8 @@ enum DirtyBits : uint8_t {
 // are flat pre-allocated column arrays.
 class VoxelWorld {
 public:
-    VoxelWorld(int sizeX, int sizeY, int sizeZ, int maxChunks = 8192);
+    // maxChunks <= 0 means "as many as the world has" (chunks allocated on demand).
+    explicit VoxelWorld(int sizeX, int sizeY, int sizeZ, int maxChunks = 0);
 
     void resetDimensions(int sizeX, int sizeY, int sizeZ);
     void resetFlat(int layers, uint8_t baseId, uint8_t fillId);
@@ -62,7 +64,8 @@ public:
         int ci = chunkIndexAt(x, y, z);
         int slot = chunkMap_[ci];
         if (slot < 0) return kAir;
-        return arena_[static_cast<size_t>(slot) * kChunkVolume + localIndexAt(x, y, z)];
+        return blocks_[slot >> kSlotBlockShift].get()[
+            static_cast<size_t>(slot & (kSlotBlock - 1)) * kChunkVolume + localIndexAt(x, y, z)];
     }
 
     inline bool isAir(int x, int y, int z) const { return getBlockId(x, y, z) == kAir; }
@@ -78,10 +81,12 @@ public:
     int terrainTop(int x, int z) const;
 
     uint8_t* chunkBytesBySlot(int slot) {
-        return arena_.get() + static_cast<size_t>(slot) * kChunkVolume;
+        return blocks_[slot >> kSlotBlockShift].get() +
+               static_cast<size_t>(slot & (kSlotBlock - 1)) * kChunkVolume;
     }
     const uint8_t* chunkBytesBySlot(int slot) const {
-        return arena_.get() + static_cast<size_t>(slot) * kChunkVolume;
+        return blocks_[slot >> kSlotBlockShift].get() +
+               static_cast<size_t>(slot & (kSlotBlock - 1)) * kChunkVolume;
     }
     int chunkSlot(int ci) const { return chunkMap_[ci]; }
     const uint8_t* chunkBytes(int ci) const {
@@ -120,6 +125,9 @@ public:
     }
 
 private:
+    static constexpr int kSlotBlockShift = 8; // 256 chunks (2 MiB) per block
+    static constexpr int kSlotBlock = 1 << kSlotBlockShift;
+
     void allocateBuffers();
     int allocChunk();
     void freeChunkSlot(int slot);
@@ -129,10 +137,14 @@ private:
     int chunksX_ = 0, chunksY_ = 0, chunksZ_ = 0, totalChunks_ = 0;
     int maxChunks_ = 0;
     int allocatedChunks_ = 0;
+    int nextFreshSlot_ = 0;
     int waterBlocks_ = 0;
     uint64_t terrainVersion_ = 0;
 
-    std::unique_ptr<uint8_t[]> arena_;
+    // Chunks are stored in growable 2 MiB blocks so the arena only backs the
+    // chunks actually used (a full generated 2112² world needs ~13k chunks,
+    // far past a small fixed arena).
+    std::vector<std::unique_ptr<uint8_t[]>> blocks_;
     std::unique_ptr<int32_t[]> chunkMap_;
     std::unique_ptr<uint8_t[]> dirtyFlags_;
     int dirtyCount_ = 0;
