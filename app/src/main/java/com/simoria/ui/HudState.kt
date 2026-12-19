@@ -31,4 +31,6 @@ class HudState {
     var grassToDirt by mutableIntStateOf(0)
     var predatorFlees by mutableIntStateOf(0)
     var fps by mutableFloatStateOf(0f)
+    var deathSerial by mutableIntStateOf(0)
+    var deathCause by mutableIntStateOf(0)
 }

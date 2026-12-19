@@ -265,6 +265,7 @@ int main() {
     // 9) Autonomous chicken AI: egg laying, hatching, spoiling, growth/persistence.
     {
         auto eco = std::make_unique<Simulation>(42ULL, 256, 64, 256, false);
+        eco->setTickHz(10.f);
         for (int z = 60; z <= 200; ++z)
             for (int x = 60; x <= 200; ++x) eco->setBlockImmediate(x, 1, z, kGrass);
         eco->enqueuePlaceObject(ANIMAL_ELEM, 120.f, 120.f, 2.f, CHICKEN);

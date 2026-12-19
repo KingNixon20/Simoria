@@ -74,7 +74,9 @@ enum class BlockType(
     BARN_WALL(40, 0xFF8E5B36.toInt()),
     BARN_ROOF(41, 0xFF6B3F28.toInt()),
     STOCK_WOOD(42, 0xFFA8764A.toInt()),
-    STOCK_FOOD(43, 0xFFD8B84E.toInt());
+    STOCK_FOOD(43, 0xFFD8B84E.toInt()),
+    ORE(44, 0xFF7C8FA6.toInt()),
+    GRAVE(45, 0xFF8B9096.toInt());
 
     companion object {
         private val byId: Array<BlockType?> = arrayOfNulls<BlockType>(48).also { arr ->

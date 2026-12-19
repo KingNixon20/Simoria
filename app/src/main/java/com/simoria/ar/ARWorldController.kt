@@ -29,6 +29,9 @@ import kotlin.math.atan2
  */
 class ARWorldController(private val context: Context) {
 
+    /** App context for renderer resources (procedural scene textures). */
+    val appContext: Context get() = context
+
     enum class Tracking {
         UNAVAILABLE,
         INSTALLING,

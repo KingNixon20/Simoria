@@ -37,10 +37,11 @@ class EcosystemSimulation(
     startWorker: Boolean = false
 ) {
     companion object {
-        const val DEFAULT_TICK_HZ = 10
-        const val DEFAULT_ISLAND = VoxelTerrainGenerator.DEFAULT_SIZE
+        const val DEFAULT_TICK_HZ = 8
+        const val DEFAULT_ISLAND_X = VoxelTerrainGenerator.DEFAULT_SIZE_X
+        const val DEFAULT_ISLAND_Z = VoxelTerrainGenerator.DEFAULT_SIZE_Z
         const val DEFAULT_HEIGHT = VoxelTerrainGenerator.DEFAULT_HEIGHT
-        const val DAY_LENGTH_SECONDS = 120f
+        const val DAY_LENGTH_SECONDS = 1440f
         const val OBJECT_RANGE_SCALE =
             VoxelTerrainGenerator.RESOLUTION.toFloat() * VoxelTerrainGenerator.OBJECT_SCALE
         private const val MAX_DIRTY_BATCHES_PER_FRAME = 2
@@ -64,7 +65,7 @@ class EcosystemSimulation(
         private set
 
     private var gen: VoxelTerrainGenerator.GenerationResult = VoxelTerrainGenerator(seed).generate(
-        DEFAULT_ISLAND, DEFAULT_HEIGHT, DEFAULT_ISLAND
+        DEFAULT_ISLAND_X, DEFAULT_HEIGHT, DEFAULT_ISLAND_Z
     )
     val world: TerrainWorld get() = gen.world
 
@@ -210,6 +211,8 @@ class EcosystemSimulation(
     // Observable loading state for the in-game loading screen.
     @Volatile private var terrainLoadInFlight = false
     @Volatile private var terrainLoadProgressValue = 0f
+    @Volatile private var deathSerialValue = 0
+    @Volatile private var deathCauseValue = 0
 
     init {
         wireWorld(world)
@@ -233,7 +236,7 @@ class EcosystemSimulation(
         cancelTerrainResync()
         seed = newSeed
         gen = VoxelTerrainGenerator(newSeed)
-            .generate(DEFAULT_ISLAND, DEFAULT_HEIGHT, DEFAULT_ISLAND)
+            .generate(DEFAULT_ISLAND_X, DEFAULT_HEIGHT, DEFAULT_ISLAND_Z)
         wireWorld(gen.world)
         if (!destroyed) {
             NativeSim.nativeReset(
@@ -276,6 +279,12 @@ class EcosystemSimulation(
 
     /** 0..1 progress of the terrain load, driven by native gen + mirror resync. */
     val terrainLoadProgress: Float get() = terrainLoadProgressValue
+
+    /** Incrementing serial of the latest human death event (0 = none yet). */
+    val lastDeathSerial: Int get() = deathSerialValue
+
+    /** 1 = starved, 2 = dehydration, 3 = predator, 0 = other. */
+    val lastDeathCause: Int get() = deathCauseValue
 
     // ------------------------------------------------------------------
     // Render-thread frame handoff
@@ -720,6 +729,16 @@ class EcosystemSimulation(
             v.thirst = frameBuffer.getFloat(off + 44)
             off += NativeSim.VILLAGER_STRIDE_FLOATS * 4
         }
+        for (i in 0 until nVillagers) {
+            val v = snapVillagers[i]
+            val pack = frameBuffer.getInt(NativeSim.EXTRA_CARRY_OFFSET + i * 4)
+            v.carryWood = pack and 0xF
+            v.carryFood = (pack ushr 4) and 0xF
+            v.carryRock = (pack ushr 8) and 0xF
+            v.carryOre = (pack ushr 12) and 0xF
+        }
+        deathSerialValue = frameBuffer.getInt(NativeSim.EXTRA_DEATH_SERIAL_OFFSET)
+        deathCauseValue = frameBuffer.getInt(NativeSim.EXTRA_DEATH_CAUSE_OFFSET)
 
         val nAnimals = frameBuffer.getInt(NativeSim.H_ANIMALS)
         snapAnimals.clearCount()

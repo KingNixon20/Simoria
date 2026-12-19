@@ -53,6 +53,8 @@ uniform float uTime;
 uniform float uVoxelTerrain;
 uniform float uWoodGrain;
 uniform float uWoodScale;
+uniform float uUseWoodTex;
+uniform sampler2D uWoodTex;
 
 uniform sampler2D uShadowMap;
 uniform mat4 uLightVP;
@@ -123,7 +125,24 @@ void main() {
             float p = fract(normAcross * 8.0);
             plank = 0.55 + 0.45 * smoothstep(0.0, 0.06, min(p, 1.0 - p));
         }
-        albedo *= (0.82 + 0.26 * ring) * mix(0.62, 1.0, plank);
+        if (uUseWoodTex > 0.5) {
+            // Triplanar HD wood scan (CC0 ambientCG Wood066): grain runs
+            // along the long axis on the tabletop and vertically on legs/rims.
+            vec2 wuv;
+            if (an.y > 0.5) wuv = q.xz * uWoodScale;
+            else if (an.x > 0.5) wuv = vec2(q.y, q.z) * uWoodScale;
+            else wuv = vec2(q.y, q.x) * uWoodScale;
+            wuv *= 2.4;
+            vec3 tex = texture(uWoodTex, wuv).rgb;
+            // Keep the piece-to-piece antique tinting from the vertex colours
+            // (lighter cap lip, darker molding) while using the scanned grain.
+            vec3 rel = clamp(albedo / vec3(0.35, 0.225, 0.13), 0.48, 1.42);
+            albedo = tex * rel * 1.32;
+            // Subtle plank seams still break up the top surface.
+            albedo *= mix(0.80, 1.0, plank);
+        } else {
+            albedo *= (0.82 + 0.26 * ring) * mix(0.62, 1.0, plank);
+        }
     }
 
     vec3 l = normalize(uLightDir);
@@ -330,6 +349,8 @@ uniform vec3 uLightColor;
 uniform float uAmbient;
 uniform float uTime;
 uniform vec3 uCamPos;
+uniform float uTableHalfX;
+uniform float uTableHalfZ;
 
 out vec4 fragColor;
 
@@ -422,15 +443,19 @@ void main() {
             float grain = 0.93 + 0.07 * sin(px * 22.0 + p.z * 5.0 + stagger * 8.0);
             albedo *= tone * grain * (1.0 - 0.42 * seam);
 
-            float rugX = abs(p.x) / 2.35;
-            float rugZ = abs(p.z) / 1.90;
+            float rugHalfX = uTableHalfX + 1.42;
+            float rugHalfZ = uTableHalfZ + 0.95;
+            float rugX = abs(p.x) / rugHalfX;
+            float rugZ = abs(p.z) / rugHalfZ;
             float rugD = max(rugX, rugZ);
             if (rugD < 1.0) {
                 vec3 rugA = vec3(0.44, 0.19, 0.15);
                 vec3 rugB = vec3(0.80, 0.69, 0.51);
                 vec3 rugC = vec3(0.21, 0.34, 0.37);
-                float diamond = abs(fract((p.x + p.z) * 0.62) - 0.5) +
-                                abs(fract((p.x - p.z) * 0.86) - 0.5);
+                float rpx = p.x / rugHalfX * 2.35;
+                float rpz = p.z / rugHalfZ * 1.90;
+                float diamond = abs(fract((rpx + rpz) * 0.62) - 0.5) +
+                                abs(fract((rpx - rpz) * 0.86) - 0.5);
                 float motif = smoothstep(0.48, 0.56, diamond);
                 vec3 rug = mix(rugA, rugB, motif * 0.32);
                 float medallion = 1.0 - smoothstep(0.22, 0.30, max(rugX, rugZ) * 0.8);
@@ -441,7 +466,8 @@ void main() {
                 albedo = mix(albedo, rug, 1.0 - smoothstep(0.975, 1.0, rugD));
             }
 
-            vec2 q = vec2(max(abs(p.x) - 0.92, 0.0), max(abs(p.z) - 0.92, 0.0));
+            vec2 q = vec2(max(abs(p.x) - uTableHalfX, 0.0),
+                          max(abs(p.z) - uTableHalfZ, 0.0));
             float shadow = 1.0 - smoothstep(0.0, 0.40, length(q));
             albedo *= 1.0 - 0.42 * shadow;
         } else {

@@ -20,7 +20,10 @@ object SimTypes {
         GATHER_WOOD,
         MATE,
         ROAM,
-        FLEE
+        FLEE,
+        GATHER_ROCK,
+        GATHER_ORE,
+        BUILD_HOUSE
     }
 
     /**
@@ -86,7 +89,8 @@ object SimTypes {
         CROP,
         TREE,
         WOOD,
-        ROCK
+        ROCK,
+        ORE
     }
 
     data class ResourceNode(
@@ -111,7 +115,11 @@ object SimTypes {
         var energy: Float = 0f,
         var health: Float = 1f,
         var moving: Boolean = false,
-        var bobPhase: Float = 0f
+        var bobPhase: Float = 0f,
+        var carryWood: Int = 0,
+        var carryFood: Int = 0,
+        var carryRock: Int = 0,
+        var carryOre: Int = 0
     )
 
     class AnimalSnapshot(

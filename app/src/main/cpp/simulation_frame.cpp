@@ -76,6 +76,12 @@ void Simulation::captureSnapshot() {
         nextVisV_.health[o] = viHealth_[i];
         nextVisV_.bobPhase[o] = viBobPhase_[i];
         nextVisV_.thirst[o] = viThirst_[i];
+        uint32_t wood = static_cast<uint32_t>(std::min(15, static_cast<int>(viCarryWood_[i])));
+        uint32_t food = static_cast<uint32_t>(std::min(15,
+            static_cast<int>(viCarryApple_[i]) + static_cast<int>(viCarryMeat_[i])));
+        uint32_t rock = static_cast<uint32_t>(std::min(15, static_cast<int>(viCarryRock_[i])));
+        uint32_t ore = static_cast<uint32_t>(std::min(15, static_cast<int>(viCarryOre_[i])));
+        nextVisV_.carry[o] = wood | (food << 4) | (rock << 8) | (ore << 12);
     }
 
     std::swap(prevVisA_, nextVisA_);
@@ -229,9 +235,15 @@ void Simulation::publishFrame() {
         putI32(buf, o + 36, nextVisV_.moving[i] ? 1 : 0);
         putF32(buf, o + 40, bob);
         putF32(buf, o + 44, nextVisV_.thirst[i]);
+        if (vWritten < kFrameVillagerCap) {
+            putI32(buf, kFrameCarryOffset + vWritten * 4,
+                   static_cast<int32_t>(nextVisV_.carry[i]));
+        }
         ++vWritten;
     }
     putI32(buf, 68, vWritten);
+    putI32(buf, kFrameDeathSerialOffset, deathSerial_);
+    putI32(buf, kFrameDeathCauseOffset, deathCause_);
 
     // --- Interpolated animals -------------------------------------------
     int aWritten = 0;
@@ -471,7 +483,7 @@ std::vector<uint8_t> Simulation::exportState() {
     std::lock_guard<std::mutex> lk(stateMutex_);
     std::vector<uint8_t> out;
     out.reserve(1 << 16);
-    int32_t version = 3;
+    int32_t version = 4;
     writeVal(out, version);
     writeVal(out, seed_);
     writeVal(out, timeOfDay_);
@@ -676,6 +688,31 @@ std::vector<uint8_t> Simulation::exportState() {
         writeVal(out, idx);
         writeVal(out, act);
     }
+    // --- v4: houses, rock/ore storage, and per-villager extras ---
+    n = houseCount_;
+    writeVal(out, n);
+    for (int i = 0; i < houseCount_; ++i) {
+        writeVal(out, houseX_[i]); writeVal(out, houseY_[i]); writeVal(out, houseZ_[i]);
+        writeVal(out, housePhase_[i]);
+        writeVal(out, houseWood_[i]); writeVal(out, houseRock_[i]);
+        writeVal(out, houseOre_[i]); writeVal(out, houseFood_[i]);
+    }
+    n = viCount_;
+    writeVal(out, n);
+    for (int i = 0; i < viCount_; ++i) {
+        writeVal(out, viCarryRock_[i]); writeVal(out, viCarryOre_[i]);
+        writeVal(out, viHouse_[i]);
+    }
+    n = spileCount_;
+    writeVal(out, n);
+    for (int i = 0; i < spileCount_; ++i) {
+        writeVal(out, spileRock_[i]); writeVal(out, spileOre_[i]);
+    }
+    n = barnCount_;
+    writeVal(out, n);
+    for (int i = 0; i < barnCount_; ++i) {
+        writeVal(out, barnRock_[i]); writeVal(out, barnOre_[i]);
+    }
     return out;
 }
 
@@ -686,7 +723,7 @@ void Simulation::importState(const uint8_t* data, size_t len) {
     int32_t version = 0;
     if (!readVal(p, end, version)) return;
     const bool legacyV1 = (version == 1);
-    if (version != 1 && version != 2 && version != 3) return;
+    if (version != 1 && version != 2 && version != 3 && version != 4) return;
 
     readVal(p, end, seed_);
     readVal(p, end, timeOfDay_);
@@ -786,6 +823,14 @@ void Simulation::importState(const uint8_t* data, size_t len) {
     ffCount_ = 0;
     spileCount_ = 0;
     barnCount_ = 0;
+    houseCount_ = 0;
+    deathSerial_ = 0;
+    deathCause_ = 0;
+    for (int i = 0; i < kMaxStockpiles; ++i) { spileRock_[i] = 0; spileOre_[i] = 0; }
+    for (int i = 0; i < kMaxBarns; ++i) { barnRock_[i] = 0; barnOre_[i] = 0; }
+    for (int i = 0; i < kMaxVillagers; ++i) {
+        viCarryRock_[i] = 0; viCarryOre_[i] = 0; viHouse_[i] = -1; viDeathCause_[i] = 0;
+    }
     water_.reset();
     shoreDirty_ = true;
     lastShoreRebuildTick_ = 0;
@@ -1037,6 +1082,50 @@ void Simulation::importState(const uint8_t* data, size_t len) {
     }
     if (water_.cellCount() > 0 && waterGraceTimer_ > 0.f) water_.wakeAll();
     (void)sy;
+
+    if (version >= 4) {
+        if (readVal(p, end, n)) {
+            if (n < 0) n = 0;
+            if (n > kMaxHouses) n = kMaxHouses;
+            for (int i = 0; i < n; ++i) {
+                readVal(p, end, houseX_[i]); readVal(p, end, houseY_[i]);
+                readVal(p, end, houseZ_[i]);
+                readVal(p, end, housePhase_[i]);
+                readVal(p, end, houseWood_[i]); readVal(p, end, houseRock_[i]);
+                readVal(p, end, houseOre_[i]); readVal(p, end, houseFood_[i]);
+                houseResidents_[i] = 0;
+                houseCount_ = i + 1;
+            }
+        }
+        if (readVal(p, end, n)) {
+            if (n < 0) n = 0;
+            if (n > kMaxVillagers) n = kMaxVillagers;
+            for (int i = 0; i < n; ++i) {
+                uint8_t cr = 0, co = 0;
+                int32_t hh = -1;
+                readVal(p, end, cr); readVal(p, end, co); readVal(p, end, hh);
+                if (i < viCount_) {
+                    viCarryRock_[i] = cr;
+                    viCarryOre_[i] = co;
+                    viHouse_[i] = hh;
+                }
+            }
+        }
+        if (readVal(p, end, n)) {
+            if (n < 0) n = 0;
+            if (n > kMaxStockpiles) n = kMaxStockpiles;
+            for (int i = 0; i < n; ++i) {
+                readVal(p, end, spileRock_[i]); readVal(p, end, spileOre_[i]);
+            }
+        }
+        if (readVal(p, end, n)) {
+            if (n < 0) n = 0;
+            if (n > kMaxBarns) n = kMaxBarns;
+            for (int i = 0; i < n; ++i) {
+                readVal(p, end, barnRock_[i]); readVal(p, end, barnOre_[i]);
+            }
+        }
+    }
 
     world_.rebuildMapsFromChunks();
     if (legacyV1) {

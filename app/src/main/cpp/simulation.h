@@ -33,7 +33,9 @@ constexpr float kAcornRestSeconds = 12.f;
 constexpr float kWaterSettleGraceSeconds = 45.f;
 constexpr float kWaterRecheckInterval = 0.5f;
 constexpr int kWaterSlopeLookahead = 14;
-constexpr float kDayLengthSeconds = 120.f;
+// 24 in-game hours = 1440 in-game minutes; at 1x normal speed one in-game
+// minute elapses per real second (full day = 24 real minutes).
+constexpr float kDayLengthSeconds = 1440.f;
 constexpr float kObjectRangeScale = 2.f * 6.f; // RESOLUTION * OBJECT_SCALE
 constexpr int kObjectSize = 12;                 // 2 * 6
 constexpr int kInitialRockLayers = 2;
@@ -63,6 +65,9 @@ constexpr float kGrassRegrowNearWaterSeconds = 20.f;
 // --- Human survival / persistent economy tuning -----------------------------
 constexpr int kMaxStockpiles = 32;
 constexpr int kMaxBarns = 8;
+constexpr int kMaxHouses = 8;
+constexpr int kHouseFoodCapacity = 32;
+constexpr int kMaxRockNodes = 96; // generated rock/ore outcrops
 constexpr int kCarryCapacity = 8;      // total wood + apples + meat per human
 constexpr int kStockpileCapacity = 16; // total units per ground stockpile
 constexpr int kBarnCapacity = 120;     // total units per barn
@@ -109,6 +114,7 @@ struct VisualVillagers {
     float x[kMaxVillagers], y[kMaxVillagers], z[kMaxVillagers];
     float yaw[kMaxVillagers], hunger[kMaxVillagers], energy[kMaxVillagers];
     float health[kMaxVillagers], bobPhase[kMaxVillagers], thirst[kMaxVillagers];
+    uint32_t carry[kMaxVillagers]; // packed carried items (wood/food/rock/ore nibbles)
 };
 
 struct VisualAnimals {
@@ -184,6 +190,13 @@ public:
     float terrainGenProgress() const { return terrainGenProgress_.load(std::memory_order_relaxed); }
     int waterBlockCount();
     int terrainChunkCount();
+    int houseTotal() const { return houseCount_; }
+    int houseStage(int i) const {
+        return (i >= 0 && i < houseCount_) ? housePhase_[i] : -1;
+    }
+    int houseFoodStored(int i) const {
+        return (i >= 0 && i < houseCount_) ? houseFood_[i] : 0;
+    }
     int downloadTerrainChunks(uint8_t* dst, int startOrdinal, int maxChunks);
     void downloadColumnMaps(int16_t* heights, int16_t* tops, int startCol, int count);
 
@@ -277,6 +290,19 @@ private:
     void harvestResource(int resIdx, int kind, float fromX, float fromZ);
     void placeCampfireCluster(int fx, int baseY, int fz);
     void spawnAmbience();
+    void spawnGeneratedRocks();
+    int findNearestRockNode(float x, float z, int kind) const;
+    void buildHousePhase(int hIdx);
+    void advanceHousePhases(int hIdx);
+    void completeHouse(int hIdx);
+    bool selectHouseSite(int& bx, int& bz);
+    bool planNewHouse();
+    bool findMaterialStorage(float x, float z, int kind, bool& isBarn, int& idx,
+                             float& tx, float& tz);
+    bool findHouseFood(float x, float z, int& idx, float& tx, float& tz);
+    void removeMaterialFromStorage(bool isBarn, int idx, int kind, int amount);
+    void handleHumanDeath(int idx);
+    void recordHumanDeath(int cause, float x, float z);
     void awardXp(int amount);
 
     // Human survival / persistent economy helpers
@@ -288,10 +314,12 @@ private:
     void refreshStockpileVisual(int idx);
     int totalStoredWood() const;
     int totalStoredFood() const;
+    int totalStoredRock() const;
+    int totalStoredOre() const;
     int totalStorageCapacity() const;
     int totalFreeStorage() const;
     bool storageNearlyFull() const;
-    void storageAdd(bool isBarn, int idx, int wood, int food);
+    void storageAdd(bool isBarn, int idx, int wood, int food, int rock = 0, int ore = 0);
     bool storageFree(bool isBarn, int idx) const;
     bool storageTakeFood(bool isBarn, int idx);
     void removeWoodFromStorage(int amount);
@@ -334,7 +362,7 @@ private:
     std::mutex cmdMutex_;
     std::atomic<bool> paused_{false};
     std::atomic<float> simSpeed_{1.f};
-    std::atomic<float> tickHz_{10.f};
+    std::atomic<float> tickHz_{8.f};
     std::atomic<int> waterQuality_{1};
     std::atomic<int> terrainRevision_{1};
     std::atomic<bool> stopWorker_{false};
@@ -424,6 +452,10 @@ private:
     uint8_t viCarryWood_[kMaxVillagers];
     uint8_t viCarryApple_[kMaxVillagers];
     uint8_t viCarryMeat_[kMaxVillagers];
+    uint8_t viCarryRock_[kMaxVillagers];
+    uint8_t viCarryOre_[kMaxVillagers];
+    int viHouse_[kMaxVillagers];      // completed house index, -1 none
+    uint8_t viDeathCause_[kMaxVillagers]; // 0 old/other, 1 starved, 2 thirst, 3 predator
     float viX_[kMaxVillagers], viY_[kMaxVillagers], viZ_[kMaxVillagers];
     float viYaw_[kMaxVillagers], viHunger_[kMaxVillagers], viThirst_[kMaxVillagers];
     float viEnergy_[kMaxVillagers];
@@ -440,11 +472,28 @@ private:
     int spileCount_ = 0;
     int spileX_[kMaxStockpiles], spileZ_[kMaxStockpiles];
     int spileWood_[kMaxStockpiles], spileFood_[kMaxStockpiles];
+    int spileRock_[kMaxStockpiles], spileOre_[kMaxStockpiles];
 
     // Built barns (large persistent storage).
     int barnCount_ = 0;
     int barnX_[kMaxBarns], barnY_[kMaxBarns], barnZ_[kMaxBarns];
     int barnWood_[kMaxBarns], barnFood_[kMaxBarns];
+    int barnRock_[kMaxBarns], barnOre_[kMaxBarns];
+
+    // Human houses (5-phase construction, food storage, residents).
+    int houseCount_ = 0;
+    int houseX_[kMaxHouses], houseY_[kMaxHouses], houseZ_[kMaxHouses];
+    int housePhase_[kMaxHouses];   // 0..4 under construction, 5 complete
+    int houseWood_[kMaxHouses];    // delivered totals toward construction
+    int houseRock_[kMaxHouses];
+    int houseOre_[kMaxHouses];
+    int houseFood_[kMaxHouses];    // stored food
+    int houseResidents_[kMaxHouses];
+
+    // Death event broadcast (latest human death for HUD notification).
+    int deathSerial_ = 0;
+    int deathCause_ = 0;
+    float deathX_ = 0.f, deathZ_ = 0.f;
 
     // Barn construction reservation/site state.
     bool barnSitePending_ = false;

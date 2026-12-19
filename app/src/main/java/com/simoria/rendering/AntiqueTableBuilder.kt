@@ -21,8 +21,9 @@ object AntiqueTableBuilder {
         val legs: VoxelMeshBuilder.MeshData,
         /** Floor height in free-mode render units. */
         val floorY: Float,
-        /** Outer table half-extent in free-mode render units (for the room). */
-        val halfExtent: Float
+        /** Outer table half-extents in free-mode render units (for the room). */
+        val halfExtentX: Float,
+        val halfExtentZ: Float
     )
 
     // Antique dark walnut / oak palette (linear-ish albedo).
@@ -178,7 +179,8 @@ object AntiqueTableBuilder {
             body = body.toMesh(),
             legs = legs.toMesh(),
             floorY = floorY * (RENDER_SPAN / span),
-            halfExtent = ((maxX - minX) * 0.5f) * (RENDER_SPAN / span)
+            halfExtentX = ((maxX - minX) * 0.5f) * (RENDER_SPAN / span),
+            halfExtentZ = ((maxZ - minZ) * 0.5f) * (RENDER_SPAN / span)
         )
     }
 }

@@ -105,7 +105,7 @@ class MainActivity : ComponentActivity() {
     private var settingsOpen by mutableStateOf(false)
     private var shadowsEnabled by mutableStateOf(true)
     private var audioMuted by mutableStateOf(false)
-    private var simTickHz by mutableStateOf(10f)
+    private var simTickHz by mutableStateOf(8f)
     private var terrainLoading by mutableStateOf(false)
     private var terrainLoadProgress by mutableFloatStateOf(0f)
     private var terrainLoadSeenActive = false
@@ -767,6 +767,8 @@ class MainActivity : ComponentActivity() {
                 hudState.calves = simulation.hudCalves
                 hudState.grassToDirt = simulation.hudGrassToDirt
                 hudState.predatorFlees = simulation.hudPredatorFlees
+                hudState.deathSerial = simulation.lastDeathSerial
+                hudState.deathCause = simulation.lastDeathCause
                 val ecoSig = "chickens=${simulation.hudChickens} chicks=${simulation.hudChicks} " +
                     "eggs=${simulation.hudEggs} laid=${simulation.hudEggsLaid} " +
                     "hatched=${simulation.hudEggsHatched} spoiled=${simulation.hudEggsSpoiled} " +
@@ -966,7 +968,7 @@ class MainActivity : ComponentActivity() {
         waterQuality = runCatching {
             WaterQuality.valueOf(prefs.getString(KEY_WATER_QUALITY, WaterQuality.MEDIUM.name)!!)
         }.getOrDefault(WaterQuality.MEDIUM)
-        simTickHz = prefs.getFloat(KEY_SIM_TICK_HZ, 10f).coerceIn(5f, 15f)
+        simTickHz = prefs.getFloat(KEY_SIM_TICK_HZ, 8f).coerceIn(5f, 15f)
         shadowsEnabled = prefs.getBoolean(KEY_SHADOWS, true)
         audioMuted = prefs.getBoolean(KEY_AUDIO_MUTED, false)
     }

@@ -153,15 +153,16 @@ void Simulation::generateTerrainInternal() {
     genSeed ^= rngSnap * 0xBF58476D1CE4E5B9ULL;
 
     const int waterLevel = std::min(5, sy - 2);
-    const float worldScaleX = 2112.f / static_cast<float>(std::max(1, sx));
-    const float worldScaleZ = 2112.f / static_cast<float>(std::max(1, sz));
+    const float worldScale = 2112.f / static_cast<float>(std::max(1, std::max(sx, sz)));
+    const float worldScaleX = worldScale;
+    const float worldScaleZ = worldScale;
 
     const float fxMax = static_cast<float>(sx - 1) * worldScaleX;
     const float fzMax = static_cast<float>(sz - 1) * worldScaleZ;
     const int gw = static_cast<int>(std::floor(fxMax * kFieldInvStep)) + 2;
     const int gh = static_cast<int>(std::floor(fzMax * kFieldInvStep)) + 2;
 
-    CoarseField broadF, detailF, mtnMaskF, ridgeF, lakeMaskF, riverF, tempF, moistF;
+    CoarseField broadF, detailF, mtnMaskF, ridgeF, lakeMaskF, riverF, tempF, moistF, bumpF;
     broadF.init(gw, gh);
     detailF.init(gw, gh);
     mtnMaskF.init(gw, gh);
@@ -170,6 +171,7 @@ void Simulation::generateTerrainInternal() {
     riverF.init(gw, gh);
     tempF.init(gw, gh);
     moistF.init(gw, gh);
+    bumpF.init(gw, gh);
 
     // Phase 1 (lock-free): evaluate every noise field on the coarse grid.
     for (int iz = 0; iz < gh; ++iz) {
@@ -186,6 +188,7 @@ void Simulation::generateTerrainInternal() {
             riverF.v[i] = fbm2(fx / 185.f - 91.f, fz / 185.f + 43.f, genSeed ^ 0x3C5DULL, 2);
             tempF.v[i] = fbm2(fx / 520.f + 11.f, fz / 520.f - 7.f, genSeed ^ 0x1234ULL, 2);
             moistF.v[i] = fbm2(fx / 430.f - 19.f, fz / 430.f + 23.f, genSeed ^ 0x77AAULL, 2);
+            bumpF.v[i] = fbm2(fx / 24.f + 9.7f, fz / 24.f - 13.4f, genSeed ^ 0x4E21ULL, 2);
         }
         if ((iz & 7) == 0) {
             terrainGenProgress_.store(
@@ -216,9 +219,11 @@ void Simulation::generateTerrainInternal() {
 
             float broad = broadF.sample(ix, iz, tx, tz);
             float detail = detailF.sample(ix, iz, tx, tz);
-            float hf = broad * 0.72f + detail * 0.28f;
-            // Slightly wider hill ramp = gentler flanks.
-            float hill = smoothstep(clampf((hf - 0.51f) / 0.30f, 0.f, 1.f));
+            float bump = bumpF.sample(ix, iz, tx, tz);
+            float hf = broad * 0.68f + detail * 0.32f;
+            // Wider, lower-threshold hill ramp: more of the map rolls into
+            // larger hills while flanks stay gentle.
+            float hill = smoothstep(clampf((hf - 0.47f) / 0.34f, 0.f, 1.f));
             float mtnMask = mtnMaskF.sample(ix, iz, tx, tz);
             // Much wider mountain ramp than the old cliff-like threshold:
             // slopes ease in gradually instead of jumping up at a hard edge.
@@ -230,10 +235,13 @@ void Simulation::generateTerrainInternal() {
             float crest = 1.f - std::fabs(clampf(ridge, 0.f, 1.f) * 2.f - 1.f);
             float detCrest = 1.f - std::fabs(clampf(detail, 0.f, 1.f) * 2.f - 1.f);
             float peak = mtn * mtn * crest * (0.45f + 0.55f * detCrest);
-            // Lower, flatter lowlands keep lake/stream basins readable while
-            // hills and mountains rise gradually above them.
-            float hBase = 4.6f + broad * 1.6f + (detail - 0.5f) * 1.0f;
-            float hv = hBase + hill * 4.3f + mtn * (7.0f + ridge * 5.0f) + peak * 20.0f;
+            // Uneven rolling ground: stronger mid-frequency detail plus a
+            // small high-frequency bump layer keep even lowlands undulating,
+            // while larger hills roll higher overall.
+            float hBase = 4.9f + broad * 1.9f
+                + (detail - 0.5f) * 1.9f + (bump - 0.5f) * 2.9f;
+            float hv = hBase + hill * (7.2f + broad * 1.6f)
+                + mtn * (7.5f + ridge * 5.5f) + peak * 19.0f;
             int h = static_cast<int>(hv + 0.5f);
             if (h < waterLevel + 1) h = waterLevel + 1;
 
@@ -351,6 +359,14 @@ void Simulation::generateTerrainApply(
     cfCount_ = 0;
     spileCount_ = 0;
     barnCount_ = 0;
+    houseCount_ = 0;
+    deathSerial_ = 0;
+    deathCause_ = 0;
+    for (int i = 0; i < kMaxStockpiles; ++i) { spileRock_[i] = 0; spileOre_[i] = 0; }
+    for (int i = 0; i < kMaxBarns; ++i) { barnRock_[i] = 0; barnOre_[i] = 0; }
+    for (int i = 0; i < kMaxVillagers; ++i) {
+        viCarryRock_[i] = 0; viCarryOre_[i] = 0; viHouse_[i] = -1; viDeathCause_[i] = 0;
+    }
     barnSitePending_ = false;
     barnReservedWood_ = 0;
     barnSiteX_ = barnSiteZ_ = 0;
@@ -388,6 +404,7 @@ void Simulation::generateTerrainApply(
     nextResourceId_ = 100;
 
     spawnAmbience();
+    spawnGeneratedRocks();
     ambienceSpawned_ = true;
     captureSnapshot();
     terrainRevision_.fetch_add(1, std::memory_order_relaxed);
@@ -443,6 +460,14 @@ void Simulation::resetLocked(uint64_t seed, int sx, int sy, int sz, int waterLev
     ffCount_ = 0;
     spileCount_ = 0;
     barnCount_ = 0;
+    houseCount_ = 0;
+    deathSerial_ = 0;
+    deathCause_ = 0;
+    for (int i = 0; i < kMaxStockpiles; ++i) { spileRock_[i] = 0; spileOre_[i] = 0; }
+    for (int i = 0; i < kMaxBarns; ++i) { barnRock_[i] = 0; barnOre_[i] = 0; }
+    for (int i = 0; i < kMaxVillagers; ++i) {
+        viCarryRock_[i] = 0; viCarryOre_[i] = 0; viHouse_[i] = -1; viDeathCause_[i] = 0;
+    }
     barnSitePending_ = false;
     barnReservedWood_ = 0;
     barnSiteX_ = barnSiteZ_ = 0;

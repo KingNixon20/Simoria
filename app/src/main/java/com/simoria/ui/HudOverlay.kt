@@ -24,6 +24,7 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
@@ -54,6 +55,7 @@ import com.simoria.simulation.SimSpeed
 import com.simoria.simulation.WaterQuality
 import com.simoria.simulation.SimTypes.AnimalKind
 import com.simoria.simulation.TerrainTool
+import kotlinx.coroutines.delay
 
 // --- Retro 16-bit palette ------------------------------------------------
 private val RetroBlack = Color(0xFF05060A)
@@ -489,11 +491,61 @@ fun HudOverlay(
             )
         }
 
+        // --- Human death notification toast --------------------------------
+        DeathNotificationHost(
+            serial = hudState.deathSerial,
+            cause = hudState.deathCause
+        )
+
         // --- Terrain load curtain (covers HUD + settings) ------------------
         if (terrainLoading) {
             TerrainLoadingOverlay(progress = terrainLoadProgress)
         }
     }
+    }
+}
+
+@Composable
+private fun DeathNotificationHost(serial: Int, cause: Int) {
+    var notice by remember { mutableStateOf("") }
+    var lastSerial by remember { mutableStateOf(0) }
+    LaunchedEffect(serial) {
+        if (serial > 0 && serial != lastSerial) {
+            lastSerial = serial
+            notice = when (cause) {
+                1 -> "A VILLAGER STARVED"
+                2 -> "A VILLAGER DIED OF THIRST"
+                3 -> "A VILLAGER WAS KILLED BY A PREDATOR"
+                else -> "A VILLAGER HAS DIED"
+            }
+            delay(3200)
+            notice = ""
+        }
+    }
+    if (notice.isNotEmpty()) {
+        Box(
+            modifier = Modifier.fillMaxSize(),
+            contentAlignment = Alignment.TopCenter
+        ) {
+            Box(
+                modifier = Modifier
+                    .padding(top = 92.dp)
+                    .pixelPanel(
+                        bg = Color(0xF21A1E2A),
+                        hi = Color(0xFFE58F78),
+                        shadow = RetroShadow,
+                        borderWidth = 2.dp
+                    )
+                    .padding(horizontal = 14.dp, vertical = 6.dp)
+            ) {
+                PixelText(
+                    text = notice,
+                    color = Color(0xFFFFD7C4),
+                    fontSize = 8.5.sp,
+                    letterSpacing = 1.2.sp
+                )
+            }
+        }
     }
 }
 

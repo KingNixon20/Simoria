@@ -12,8 +12,9 @@ import kotlin.math.roundToInt
  * Everything on top of it (sand, dirt, water, saplings, animals, people) is
  * added by the player in create mode.
  *
- * The grid is 2112×96×2112 micro-voxels (4× the land area). Props and
- * entities are scaled by [OBJECT_SCALE] to keep their physical size readable.
+ * The grid is 2976×96×1536 micro-voxels (a long rectangular diorama table).
+ * Props and entities are scaled by [OBJECT_SCALE] to keep their physical size
+ * readable.
  */
 class VoxelTerrainGenerator(
     val seed: Long = System.nanoTime()
@@ -26,9 +27,9 @@ class VoxelTerrainGenerator(
     )
 
     fun generate(
-        sizeX: Int = DEFAULT_SIZE,
+        sizeX: Int = DEFAULT_SIZE_X,
         sizeY: Int = DEFAULT_HEIGHT,
-        sizeZ: Int = DEFAULT_SIZE
+        sizeZ: Int = DEFAULT_SIZE_Z
     ): GenerationResult {
         val world = TerrainWorld(sizeX, sizeY, sizeZ)
         world.waterLevel = 0
@@ -42,11 +43,14 @@ class VoxelTerrainGenerator(
         /** Fine-voxel multiplier per axis over the coarse grid. */
         const val RESOLUTION = 2
 
-        /** Coarse grid per axis — 1056 × 2 = 2112 micro-voxels (4× land). */
+        /** Coarse grid base — 1056 × 2 = 2112 micro-voxels (4× land). */
         const val COARSE_SIZE = 1056
         const val COARSE_HEIGHT = 48
 
-        const val DEFAULT_SIZE = COARSE_SIZE * RESOLUTION
+        /** Long rectangular map: 2976 × 1536 micro-voxels (≈2:1 ratio). */
+        const val DEFAULT_SIZE_X = 2976
+        const val DEFAULT_SIZE_Z = 1536
+        const val DEFAULT_SIZE = DEFAULT_SIZE_X
         const val DEFAULT_HEIGHT = COARSE_HEIGHT * RESOLUTION
 
         /** Props / entities are 3× larger in blocks to match the finer grid. */

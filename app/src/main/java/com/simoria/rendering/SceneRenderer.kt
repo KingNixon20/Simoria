@@ -1,7 +1,9 @@
 package com.simoria.rendering
 
 import android.opengl.GLES11Ext
+import android.graphics.BitmapFactory
 import android.opengl.GLES30
+import android.opengl.GLUtils
 import android.opengl.GLSurfaceView
 import android.opengl.Matrix
 import android.os.SystemClock
@@ -11,6 +13,7 @@ import com.google.ar.core.Frame
 import com.google.ar.core.TrackingState
 import com.simoria.ar.ARWorldController
 import com.simoria.audio.HarmonicSynth
+import com.simoria.R
 import com.simoria.simulation.CreateElement
 import com.simoria.simulation.EcosystemSimulation
 import com.simoria.simulation.SimTypes.AnimalKind
@@ -191,6 +194,9 @@ class SceneRenderer(
     private var reticleMesh: GLMesh? = null
     private var tableBodyMesh: GLMesh? = null
     private var tableLegsMesh: GLMesh? = null
+    private var tableHalfX = 0.9f
+    private var tableHalfZ = 0.9f
+    private var woodTexId = 0
 
     // Fine-detail terrain is streamed only in a small window around the camera;
     // the rest of the map is drawn with coarse LOD mega meshes so a fully
@@ -533,6 +539,8 @@ class SceneRenderer(
         deleteScaleTarget()
         ensureWaterFieldTexture()
         buildTableMeshes()
+        woodTexId = 0
+        ensureWoodTexture()
         profWindowStart = SystemClock.elapsedRealtimeNanos()
 
         if (freeMode) {
@@ -1203,6 +1211,8 @@ class SceneRenderer(
         prog.use()
         prog.setMat4("uInvViewProj", tmpB)
         prog.setVec3("uCamPos", tmpC[12], tmpC[13], tmpC[14])
+        prog.setFloat("uTableHalfX", tableHalfX)
+        prog.setFloat("uTableHalfZ", tableHalfZ)
         prog.setVec3("uSkyTint", day.skyTintR, day.skyTintG, day.skyTintB)
         prog.setVec3("uLightDir", day.lightDirX, day.lightDirY, day.lightDirZ)
         prog.setVec3("uLightColor", day.lightColorR, day.lightColorG, day.lightColorB)
@@ -1221,10 +1231,45 @@ class SceneRenderer(
     private fun buildTableMeshes() {
         val w = sim.world
         val table = AntiqueTableBuilder.build(w.sizeX, w.sizeZ)
+        tableHalfX = table.halfExtentX
+        tableHalfZ = table.halfExtentZ
         tableBodyMesh?.delete()
         tableLegsMesh?.delete()
         tableBodyMesh = GLMesh(table.body)
         tableLegsMesh = GLMesh(table.legs)
+    }
+
+    /**
+     * Load the HD antique-wood texture (CC0 ambientCG "Wood 066") used by the
+     * table pass via triplanar sampling in the scene shader.
+     */
+    private fun ensureWoodTexture() {
+        if (woodTexId != 0) return
+        val bmp = runCatching {
+            BitmapFactory.decodeResource(ar.appContext.resources, R.drawable.table_wood)
+        }.getOrNull()
+        if (bmp == null) {
+            Log.w(TAG, "ensureWoodTexture: table_wood resource missing")
+            return
+        }
+        val ids = IntArray(1)
+        GLES30.glGenTextures(1, ids, 0)
+        val id = ids[0]
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, id)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_REPEAT)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_REPEAT)
+        GLES30.glTexParameteri(
+            GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR_MIPMAP_LINEAR
+        )
+        GLES30.glTexParameteri(
+            GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR
+        )
+        GLUtils.texImage2D(GLES30.GL_TEXTURE_2D, 0, bmp, 0)
+        GLES30.glGenerateMipmap(GLES30.GL_TEXTURE_2D)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0)
+        Log.i(TAG, "ensureWoodTexture: loaded ${bmp.width}x${bmp.height}")
+        bmp.recycle()
+        woodTexId = id
     }
 
     private fun buildSkyQuad() {
@@ -1275,6 +1320,8 @@ class SceneRenderer(
         prog.setVec3("uEmissive", 0f, 0f, 0f)
         prog.setFloat("uEmissiveBoost", 0f)
         prog.setFloat("uVoxelTerrain", 1f)
+        prog.setFloat("uUseWoodTex", 0f)
+        prog.setInt("uWoodTex", 1)
 
         // Shadow lookup state shared by every lit pass below
         prog.setInt("uShadowMap", 0)
@@ -1298,13 +1345,23 @@ class SceneRenderer(
             "uWoodScale",
             1f / maxOf(sim.world.sizeX, sim.world.sizeZ).coerceAtLeast(1).toFloat()
         )
+        prog.setInt("uWoodTex", 1)
+        if (woodTexId != 0) {
+            GLES30.glActiveTexture(GLES30.GL_TEXTURE1)
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, woodTexId)
+            prog.setFloat("uUseWoodTex", 1f)
+        } else {
+            prog.setFloat("uUseWoodTex", 0f)
+        }
         val tb = tableBodyMesh
         if (tb != null && tb.draw()) drawCallsThisFrame++
         if (freeCam != null) {
             val tl = tableLegsMesh
             if (tl != null && tl.draw()) drawCallsThisFrame++
         }
+        prog.setFloat("uUseWoodTex", 0f)
         prog.setFloat("uWoodGrain", 0f)
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
 
         // 2) Entities with slight emissive lift at night (no terrain voxel grid)
         prog.setFloat("uVoxelTerrain", 0f)
@@ -1314,15 +1371,17 @@ class SceneRenderer(
         val em = entityMesh
         if (em != null && em.draw()) drawCallsThisFrame++
 
-        // 3) Soft clouds before water: depth-written, no shadow lookup
-        prog.setFloat("uAlpha", 1f)
+        // 3) Soft semi-transparent clouds before water, no shadow lookup.
+        //    Depth writes are off so overlapping puffs blend smoothly.
+        prog.setFloat("uAlpha", 0.96f)
         prog.setVec3("uEmissive", 0f, 0f, 0f)
         prog.setFloat("uEmissiveBoost", 0f)
         prog.setFloat("uHasShadow", 0f)
         prog.setFloat("uShadowStrength", 0f)
-        GLES30.glDepthMask(true)
+        GLES30.glDepthMask(false)
         val cm = cloudMesh
         if (cm != null && cm.draw()) drawCallsThisFrame++
+        GLES30.glDepthMask(true)
 
         // 4) Transparent water last via its own lightweight mobile shader.
         //    Water never casts shadows (excluded from the shadow pass), does
@@ -1481,6 +1540,10 @@ class SceneRenderer(
         if (shadowFbo != 0) {
             GLES30.glDeleteFramebuffers(1, intArrayOf(shadowFbo), 0)
             shadowFbo = 0
+        }
+        if (woodTexId != 0) {
+            GLES30.glDeleteTextures(1, intArrayOf(woodTexId), 0)
+            woodTexId = 0
         }
         if (shadowTex != 0) {
             GLES30.glDeleteTextures(1, intArrayOf(shadowTex), 0)
@@ -2846,6 +2909,10 @@ class SceneRenderer(
         if (shadowFbo != 0) {
             GLES30.glDeleteFramebuffers(1, intArrayOf(shadowFbo), 0)
             shadowFbo = 0
+        }
+        if (woodTexId != 0) {
+            GLES30.glDeleteTextures(1, intArrayOf(woodTexId), 0)
+            woodTexId = 0
         }
         if (shadowTex != 0) {
             GLES30.glDeleteTextures(1, intArrayOf(shadowTex), 0)

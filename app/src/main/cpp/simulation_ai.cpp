@@ -423,6 +423,28 @@ void Simulation::harvestResource(int resIdx, int kind, float fromX, float fromZ)
             }
         }
         if (reAmount_[resIdx] <= 0.f) reAlive_[resIdx] = 0;
+    } else if (kind == ROCK || kind == ORE) {
+        int sx = world_.sizeX(), sy = world_.sizeY(), sz = world_.sizeZ();
+        int cx = static_cast<int>(reX_[resIdx]);
+        int cz = static_cast<int>(reZ_[resIdx]);
+        int baseY = static_cast<int>(reY_[resIdx]);
+        uint8_t block = kind == ORE ? kOre : kRock;
+        int removed = 0;
+        int yHi = std::min(sy - 2, baseY + 3);
+        for (int y = yHi; y >= std::max(1, baseY); --y) {
+            for (int dz = -2; dz <= 2; ++dz) {
+                for (int dx = -2; dx <= 2; ++dx) {
+                    int x = cx + dx, z = cz + dz;
+                    if (world_.getBlockId(x, y, z) == block) {
+                        setBlockTracked(x, y, z, kAir);
+                        ++removed;
+                    }
+                }
+            }
+            if (removed > 0) break;
+        }
+        reAmount_[resIdx] -= 1.f;
+        if (reAmount_[resIdx] <= 0.f) reAlive_[resIdx] = 0;
     } else {
         reAmount_[resIdx] -= 1.f;
         if (reAmount_[resIdx] <= 0.f) reAlive_[resIdx] = 0;
@@ -443,6 +465,21 @@ int Simulation::totalStoredFood() const {
     int sum = 0;
     for (int i = 0; i < spileCount_; ++i) sum += spileFood_[i];
     for (int i = 0; i < barnCount_; ++i) sum += barnFood_[i];
+    for (int i = 0; i < houseCount_; ++i) sum += houseFood_[i];
+    return sum;
+}
+
+int Simulation::totalStoredRock() const {
+    int sum = 0;
+    for (int i = 0; i < spileCount_; ++i) sum += spileRock_[i];
+    for (int i = 0; i < barnCount_; ++i) sum += barnRock_[i];
+    return sum;
+}
+
+int Simulation::totalStoredOre() const {
+    int sum = 0;
+    for (int i = 0; i < spileCount_; ++i) sum += spileOre_[i];
+    for (int i = 0; i < barnCount_; ++i) sum += barnOre_[i];
     return sum;
 }
 
@@ -453,12 +490,20 @@ int Simulation::totalStorageCapacity() const {
 int Simulation::totalFreeStorage() const {
     int freeUnits = 0;
     for (int i = 0; i < spileCount_; ++i) {
-        int f = kStockpileCapacity - spileWood_[i] - spileFood_[i];
+        int f = kStockpileCapacity - spileWood_[i] - spileFood_[i]
+            - spileRock_[i] - spileOre_[i];
         if (f > 0) freeUnits += f;
     }
     for (int i = 0; i < barnCount_; ++i) {
-        int f = kBarnCapacity - barnWood_[i] - barnFood_[i];
+        int f = kBarnCapacity - barnWood_[i] - barnFood_[i]
+            - barnRock_[i] - barnOre_[i];
         if (f > 0) freeUnits += f;
+    }
+    for (int i = 0; i < houseCount_; ++i) {
+        if (housePhase_[i] >= 5) {
+            int f = kHouseFoodCapacity - houseFood_[i];
+            if (f > 0) freeUnits += f;
+        }
     }
     return freeUnits;
 }
@@ -472,21 +517,27 @@ bool Simulation::storageNearlyFull() const {
 bool Simulation::storageFree(bool isBarn, int idx) const {
     if (isBarn) {
         if (idx < 0 || idx >= barnCount_) return false;
-        return barnWood_[idx] + barnFood_[idx] < kBarnCapacity;
+        return barnWood_[idx] + barnFood_[idx] + barnRock_[idx] + barnOre_[idx]
+            < kBarnCapacity;
     }
     if (idx < 0 || idx >= spileCount_) return false;
-    return spileWood_[idx] + spileFood_[idx] < kStockpileCapacity;
+    return spileWood_[idx] + spileFood_[idx] + spileRock_[idx] + spileOre_[idx]
+        < kStockpileCapacity;
 }
 
-void Simulation::storageAdd(bool isBarn, int idx, int wood, int food) {
+void Simulation::storageAdd(bool isBarn, int idx, int wood, int food, int rock, int ore) {
     if (isBarn) {
         if (idx < 0 || idx >= barnCount_) return;
         barnWood_[idx] += wood;
         barnFood_[idx] += food;
+        barnRock_[idx] += rock;
+        barnOre_[idx] += ore;
     } else {
         if (idx < 0 || idx >= spileCount_) return;
         spileWood_[idx] += wood;
         spileFood_[idx] += food;
+        spileRock_[idx] += rock;
+        spileOre_[idx] += ore;
         refreshStockpileVisual(idx);
     }
 }
@@ -526,7 +577,8 @@ void Simulation::removeWoodFromStorage(int amount) {
 void Simulation::addWoodToStorage(int amount) {
     int rem = amount;
     for (int i = 0; i < spileCount_ && rem > 0; ++i) {
-        int freeNow = kStockpileCapacity - spileWood_[i] - spileFood_[i];
+        int freeNow = kStockpileCapacity - spileWood_[i] - spileFood_[i]
+            - spileRock_[i] - spileOre_[i];
         int take = std::min(rem, std::max(0, freeNow));
         if (take > 0) {
             spileWood_[i] += take;
@@ -535,7 +587,8 @@ void Simulation::addWoodToStorage(int amount) {
         }
     }
     for (int i = 0; i < barnCount_ && rem > 0; ++i) {
-        int freeNow = kBarnCapacity - barnWood_[i] - barnFood_[i];
+        int freeNow = kBarnCapacity - barnWood_[i] - barnFood_[i]
+            - barnRock_[i] - barnOre_[i];
         int take = std::min(rem, std::max(0, freeNow));
         if (take > 0) {
             barnWood_[i] += take;
@@ -649,6 +702,7 @@ int Simulation::createStockpile(int cx, int cz) {
     int s = spileCount_++;
     spileX_[s] = cx; spileZ_[s] = cz;
     spileWood_[s] = 0; spileFood_[s] = 0;
+    spileRock_[s] = 0; spileOre_[s] = 0;
     for (int dz = -1; dz <= 1; ++dz) {
         for (int dx = -1; dx <= 1; ++dx) {
             int x = cx + dx, z = cz + dz;
@@ -680,8 +734,10 @@ void Simulation::refreshStockpileVisual(int idx) {
     if (idx < 0 || idx >= spileCount_) return;
     int sx = world_.sizeX(), sy = world_.sizeY(), sz = world_.sizeZ();
     int cx = spileX_[idx], cz = spileZ_[idx];
-    int woodVis = std::min(4, (spileWood_[idx] + 1) / 2);
-    int foodVis = std::min(4, (spileFood_[idx] + 1) / 2);
+    int woodVis = std::min(2, (spileWood_[idx] + 2) / 3);
+    int foodVis = std::min(2, (spileFood_[idx] + 2) / 3);
+    int rockVis = std::min(2, (spileRock_[idx] + 2) / 3);
+    int oreVis = std::min(2, (spileOre_[idx] + 2) / 3);
     static constexpr int kOx[8] = {-1, 0, 1, 1, 1, 0, -1, -1};
     static constexpr int kOz[8] = {-1, -1, -1, 0, 1, 1, 1, 0};
     for (int k = 0; k < 8; ++k) {
@@ -697,13 +753,469 @@ void Simulation::refreshStockpileVisual(int idx) {
         if (y >= sy - 1) continue;
         uint8_t desired = kAir;
         if (k < woodVis) desired = kStockWood;
-        else if (k >= 4 && k < 4 + foodVis) desired = kStockFood;
+        else if (k >= 2 && k < 2 + foodVis) desired = kStockFood;
+        else if (k >= 4 && k < 4 + rockVis) desired = kRock;
+        else if (k >= 6 && k < 6 + oreVis) desired = kOre;
         uint8_t cur = world_.getBlockId(x, y, z);
         if (cur == desired) continue;
+        bool isItemBlock = cur == kStockWood || cur == kStockFood ||
+                           cur == kRock || cur == kOre;
         if (desired == kAir) {
-            if (cur == kStockWood || cur == kStockFood) world_.setBlockId(x, y, z, kAir);
-        } else if (cur == kAir || cur == kStockWood || cur == kStockFood) {
+            if (isItemBlock) world_.setBlockId(x, y, z, kAir);
+        } else if (cur == kAir || isItemBlock) {
             world_.setBlockId(x, y, z, desired);
+        }
+    }
+}
+
+void Simulation::removeMaterialFromStorage(bool isBarn, int idx, int kind, int amount) {
+    int rem = amount;
+    if (isBarn) {
+        if (idx < 0 || idx >= barnCount_) return;
+        if (kind == TREE) {
+            int take = std::min(rem, barnWood_[idx]);
+            barnWood_[idx] -= take;
+        } else if (kind == ROCK) {
+            int take = std::min(rem, barnRock_[idx]);
+            barnRock_[idx] -= take;
+        } else if (kind == ORE) {
+            int take = std::min(rem, barnOre_[idx]);
+            barnOre_[idx] -= take;
+        }
+    } else {
+        if (idx < 0 || idx >= spileCount_) return;
+        if (kind == TREE) {
+            int take = std::min(rem, spileWood_[idx]);
+            spileWood_[idx] -= take;
+        } else if (kind == ROCK) {
+            int take = std::min(rem, spileRock_[idx]);
+            spileRock_[idx] -= take;
+        } else if (kind == ORE) {
+            int take = std::min(rem, spileOre_[idx]);
+            spileOre_[idx] -= take;
+        } else if (kind == BERRY || kind == CROP) {
+            int take = std::min(rem, spileFood_[idx]);
+            spileFood_[idx] -= take;
+        }
+        refreshStockpileVisual(idx);
+    }
+}
+
+bool Simulation::findMaterialStorage(float x, float z, int kind, bool& isBarn, int& idx,
+                                     float& tx, float& tz) {
+    auto amountAt = [&](bool barn, int i) -> int {
+        if (barn) {
+            if (kind == TREE) return barnWood_[i];
+            if (kind == ROCK) return barnRock_[i];
+            if (kind == ORE) return barnOre_[i];
+            return barnFood_[i];
+        }
+        if (kind == TREE) return spileWood_[i];
+        if (kind == ROCK) return spileRock_[i];
+        if (kind == ORE) return spileOre_[i];
+        return spileFood_[i];
+    };
+    // Stockpile priority: always draw from ground stockpiles first.
+    int best = -1;
+    float bestD = 3.4e38f;
+    for (int i = 0; i < spileCount_; ++i) {
+        if (amountAt(false, i) <= 0) continue;
+        float d = dist2(x, z, spileX_[i] + 0.5f, spileZ_[i] + 0.5f);
+        if (d < bestD) { bestD = d; best = i; }
+    }
+    if (best >= 0) {
+        isBarn = false; idx = best;
+        tx = spileX_[best] + 0.5f; tz = spileZ_[best] + 0.5f;
+        return true;
+    }
+    best = -1;
+    bestD = 3.4e38f;
+    for (int i = 0; i < barnCount_; ++i) {
+        if (amountAt(true, i) <= 0) continue;
+        float d = dist2(x, z, barnX_[i] + 0.5f, barnZ_[i] + 0.5f);
+        if (d < bestD) { bestD = d; best = i; }
+    }
+    if (best >= 0) {
+        isBarn = true; idx = best;
+        tx = barnX_[best] + 0.5f; tz = barnZ_[best] + 0.5f;
+        return true;
+    }
+    return false;
+}
+
+bool Simulation::findHouseFood(float x, float z, int& idx, float& tx, float& tz) {
+    int best = -1;
+    float bestD = 3.4e38f;
+    for (int i = 0; i < houseCount_; ++i) {
+        if (housePhase_[i] < 5 || houseFood_[i] <= 0) continue;
+        float d = dist2(x, z, houseX_[i] + 0.5f, houseZ_[i] + 0.5f);
+        if (d < bestD) { bestD = d; best = i; }
+    }
+    if (best < 0) return false;
+    idx = best;
+    tx = houseX_[best] + 0.5f;
+    tz = houseZ_[best] + 0.5f;
+    return true;
+}
+
+int Simulation::findNearestRockNode(float x, float z, int kind) const {
+    int best = -1;
+    float bestD = 3.4e38f;
+    for (int i = 0; i < reCount_; ++i) {
+        if (!reAlive_[i]) continue;
+        if (kind == ROCK && reKind_[i] != ROCK) continue;
+        if (kind == ORE && reKind_[i] != ORE) continue;
+        float d = dist2(x, z, reX_[i], reZ_[i]);
+        if (d < bestD) { bestD = d; best = i; }
+    }
+    return best;
+}
+
+void Simulation::spawnGeneratedRocks() {
+    int sx = world_.sizeX(), sy = world_.sizeY(), sz = world_.sizeZ();
+    if (sx < 64 || sz < 64) return;
+    int want = std::min(kMaxRockNodes, std::max(12, (sx * sz) / 70000));
+    int placed = 0;
+    int attempts = 0;
+    int maxAttempts = want * 30;
+    while (placed < want && attempts < maxAttempts && reCount_ < kMaxResources) {
+        ++attempts;
+        int cx = 8 + static_cast<int>(rng_.nextFloat() * static_cast<float>(sx - 16));
+        int cz = 8 + static_cast<int>(rng_.nextFloat() * static_cast<float>(sz - 16));
+        int top = world_.surfaceY(cx, cz);
+        if (top < 6 || top >= sy - 10) continue;
+        uint8_t tb = world_.getBlockId(cx, top, cz);
+        if (tb == kWater || !isSolid(tb) || isFoliage(tb)) continue;
+        int minG = 999, maxG = -1;
+        bool ok = true;
+        for (int dz = -2; dz <= 2 && ok; ++dz) {
+            for (int dx = -2; dx <= 2; ++dx) {
+                int x = cx + dx, z = cz + dz;
+                int t = world_.surfaceY(x, z);
+                if (t < 1 || t >= sy - 8) { ok = false; break; }
+                uint8_t b = world_.getBlockId(x, t, z);
+                if (b == kWater || isLiquid(b) || isFoliage(b)) { ok = false; break; }
+                if (t < minG) minG = t;
+                if (t > maxG) maxG = t;
+                if (maxG - minG > 3) { ok = false; break; }
+            }
+        }
+        if (!ok) continue;
+        bool near = false;
+        for (int i = 0; i < reCount_ && !near; ++i) {
+            if (!reAlive_[i]) continue;
+            if (std::abs(static_cast<int>(reX_[i]) - cx) <= 8 &&
+                std::abs(static_cast<int>(reZ_[i]) - cz) <= 8) {
+                near = true;
+            }
+        }
+        if (near) continue;
+        bool oreNode = (placed % 4 == 3);
+        uint8_t kind = oreNode ? ORE : ROCK;
+        uint8_t block = oreNode ? kOre : kRock;
+        // Mound: 5x5 footprint, heights 1/2/3 (center highest).
+        for (int dz = -2; dz <= 2; ++dz) {
+            for (int dx = -2; dx <= 2; ++dx) {
+                int d = std::max(std::abs(dx), std::abs(dz));
+                int h = 3 - d;
+                int base = world_.surfaceY(cx + dx, cz + dz);
+                for (int k = 1; k <= h; ++k) {
+                    int y = base + k;
+                    if (y > 0 && y < sy - 1) world_.setBlockId(cx + dx, y, cz + dz, block);
+                }
+            }
+        }
+        int ri = reCount_++;
+        reId_[ri] = nextResourceId_++;
+        reKind_[ri] = kind;
+        reX_[ri] = static_cast<float>(cx);
+        reY_[ri] = static_cast<float>(top + 1);
+        reZ_[ri] = static_cast<float>(cz);
+        reAmount_[ri] = 3.f; // three mineable layers
+        reAlive_[ri] = 1;
+        ++placed;
+    }
+    // Scatter a handful of mature trees so generated worlds have wood to build with.
+    int treesWant = std::min(48, std::max(8, (sx * sz) / 90000));
+    int treesPlaced = 0;
+    attempts = 0;
+    while (treesPlaced < treesWant && attempts < treesWant * 20 &&
+           reCount_ < kMaxResources && spCount_ < kMaxSaplings) {
+        ++attempts;
+        int cx = 6 + static_cast<int>(rng_.nextFloat() * static_cast<float>(sx - 12));
+        int cz = 6 + static_cast<int>(rng_.nextFloat() * static_cast<float>(sz - 12));
+        int top = world_.surfaceY(cx, cz);
+        if (top < 6 || top >= sy - 22) continue;
+        uint8_t tb = world_.getBlockId(cx, top, cz);
+        if (!isSoil(tb)) continue;
+        bool occupied = false;
+        for (int i = 0; i < spCount_ && !occupied; ++i) {
+            if (std::abs(spX_[i] - cx) <= 5 && std::abs(spZ_[i] - cz) <= 5) occupied = true;
+        }
+        for (int i = 0; i < reCount_ && !occupied; ++i) {
+            if (!reAlive_[i] || reKind_[i] != ROCK) continue;
+            if (std::abs(static_cast<int>(reX_[i]) - cx) <= 5 &&
+                std::abs(static_cast<int>(reZ_[i]) - cz) <= 5) occupied = true;
+        }
+        if (occupied) continue;
+        int style = static_cast<int>(rng_.nextFloat() * 4.f) & 3;
+        placeSaplingStage(cx, cz, top + 1, style, 5);
+        int headroom = sy - 1 - (top + 1) - 14;
+        int trunkH = std::min(treeTrunkHeight(style, 5), std::max(3, headroom));
+        int ri = reCount_++;
+        reId_[ri] = nextResourceId_++;
+        reKind_[ri] = TREE;
+        reX_[ri] = static_cast<float>(cx);
+        reY_[ri] = static_cast<float>(top + 1);
+        reZ_[ri] = static_cast<float>(cz);
+        reAmount_[ri] = static_cast<float>(trunkH);
+        reAlive_[ri] = 1;
+        int si = spCount_++;
+        spX_[si] = cx; spZ_[si] = cz; spBaseY_[si] = top + 1;
+        spStyle_[si] = style; spStage_[si] = 5;
+        spAge_[si] = 0.f; spAcornTimer_[si] = 0.f;
+        spNode_[si] = ri;
+        ++treesPlaced;
+    }
+}
+
+bool Simulation::selectHouseSite(int& bx, int& bz) {
+    float vcx, vcz;
+    villageCenter(vcx, vcz);
+    int sx = world_.sizeX(), sy = world_.sizeY(), sz = world_.sizeZ();
+    static constexpr float kRadii[6] = {16.f, 24.f, 32.f, 42.f, 54.f, 68.f};
+    float a0 = rng_.nextFloat() * 6.2831855f;
+    for (int ri = 0; ri < 6; ++ri) {
+        float rad = kRadii[ri];
+        for (int k = 0; k < 16; ++k) {
+            float ang = a0 + static_cast<float>(k) * (6.2831855f / 16.f);
+            int cx = static_cast<int>(std::lround(vcx + std::cos(ang) * rad));
+            int cz = static_cast<int>(std::lround(vcz + std::sin(ang) * rad));
+            if (cx < 5 || cx >= sx - 5 || cz < 5 || cz >= sz - 5) continue;
+            int minH = 999, maxH = -1;
+            bool ok = true;
+            for (int dz = -2; dz <= 2 && ok; ++dz) {
+                for (int dx = -2; dx <= 2; ++dx) {
+                    int x = cx + dx, z = cz + dz;
+                    int top = world_.surfaceY(x, z);
+                    if (top < 1 || top >= sy - 10) { ok = false; break; }
+                    uint8_t b = world_.getBlockId(x, top, z);
+                    if (!isSolid(b) || isLiquid(b) || isFoliage(b)) { ok = false; break; }
+                    if (top < minH) minH = top;
+                    if (top > maxH) maxH = top;
+                    if (maxH - minH > 2) { ok = false; break; }
+                }
+            }
+            if (!ok) continue;
+            bool near = false;
+            for (int i = 0; i < spileCount_ && !near; ++i) {
+                if (std::abs(spileX_[i] - cx) <= 5 && std::abs(spileZ_[i] - cz) <= 5) near = true;
+            }
+            for (int i = 0; i < barnCount_ && !near; ++i) {
+                if (std::abs(barnX_[i] - cx) <= 6 && std::abs(barnZ_[i] - cz) <= 6) near = true;
+            }
+            for (int i = 0; i < houseCount_ && !near; ++i) {
+                if (std::abs(houseX_[i] - cx) <= 6 && std::abs(houseZ_[i] - cz) <= 6) near = true;
+            }
+            if (barnSitePending_ &&
+                std::abs(barnSiteX_ - cx) <= 6 && std::abs(barnSiteZ_ - cz) <= 6) continue;
+            if (near) continue;
+            bx = cx; bz = cz;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool Simulation::planNewHouse() {
+    if (houseCount_ >= kMaxHouses) return false;
+    int bx = 0, bz = 0;
+    if (!selectHouseSite(bx, bz)) return false;
+    int sy = world_.sizeY();
+    int maxG = -1;
+    for (int dz = -2; dz <= 2; ++dz) {
+        for (int dx = -2; dx <= 2; ++dx) {
+            int top = world_.surfaceY(bx + dx, bz + dz);
+            if (top > maxG) maxG = top;
+        }
+    }
+    int baseY = maxG + 1;
+    if (baseY + 6 >= sy) return false;
+    int hi = houseCount_++;
+    houseX_[hi] = bx; houseY_[hi] = baseY; houseZ_[hi] = bz;
+    housePhase_[hi] = 0;
+    houseWood_[hi] = 0; houseRock_[hi] = 0; houseOre_[hi] = 0;
+    houseFood_[hi] = 0; houseResidents_[hi] = 0;
+    return true;
+}
+
+void Simulation::buildHousePhase(int hIdx) {
+    if (hIdx < 0 || hIdx >= houseCount_) return;
+    int bx = houseX_[hIdx], bz = houseZ_[hIdx], baseY = houseY_[hIdx];
+    int sy = world_.sizeY();
+    int phase = housePhase_[hIdx];
+    auto put = [&](int x, int y, int z, uint8_t type) {
+        if (y > 0 && y < sy - 1) setBlockTracked(x, y, z, type);
+    };
+    if (phase == 0) {
+        // Phase 1: stone foundation pad.
+        for (int dz = -2; dz <= 2; ++dz) {
+            for (int dx = -2; dx <= 2; ++dx) {
+                int x = bx + dx, z = bz + dz;
+                int g = world_.surfaceY(x, z);
+                if (g < 0) g = baseY - 1;
+                for (int y = g + 1; y < baseY; ++y) put(x, y, z, kRock);
+                put(x, baseY, z, kKeepStone);
+            }
+        }
+    } else if (phase == 1) {
+        // Phase 2: timber frame posts and beams.
+        for (int dz = -2; dz <= 2; dz += 4) {
+            for (int dx = -2; dx <= 2; dx += 4) {
+                for (int dy = 1; dy <= 3; ++dy) put(bx + dx, baseY + dy, bz + dz, kWoodDark);
+            }
+        }
+        for (int d = -2; d <= 2; ++d) {
+            put(bx + d, baseY + 3, bz - 2, kWoodDark);
+            put(bx + d, baseY + 3, bz + 2, kWoodDark);
+            put(bx - 2, baseY + 3, bz + d, kWoodDark);
+            put(bx + 2, baseY + 3, bz + d, kWoodDark);
+        }
+    } else if (phase == 2) {
+        // Phase 3: walls with a doorway on the +Z side.
+        for (int dz = -2; dz <= 2; ++dz) {
+            for (int dx = -2; dx <= 2; ++dx) {
+                if (std::abs(dx) != 2 && std::abs(dz) != 2) continue;
+                bool doorway = (dz == 2 && dx == 0);
+                for (int dy = 1; dy <= 3; ++dy) {
+                    if (doorway && dy <= 2) continue;
+                    put(bx + dx, baseY + dy, bz + dz, kHutWall);
+                }
+            }
+        }
+    } else if (phase == 3) {
+        // Phase 4: stepped roof.
+        for (int dz = -2; dz <= 2; ++dz) {
+            for (int dx = -2; dx <= 2; ++dx) {
+                put(bx + dx, baseY + 4, bz + dz, kHutRoof);
+            }
+        }
+        for (int dz = -1; dz <= 1; ++dz) {
+            for (int dx = -1; dx <= 1; ++dx) {
+                put(bx + dx, baseY + 5, bz + dz, kHutRoof);
+            }
+        }
+    } else if (phase == 4) {
+        // Phase 5: door frame, hearth and ore corner inlays.
+        put(bx - 1, baseY + 1, bz + 2, kWoodDark);
+        put(bx + 1, baseY + 1, bz + 2, kWoodDark);
+        put(bx, baseY + 3, bz + 2, kWoodDark);
+        for (int dz = -2; dz <= 2; dz += 4) {
+            for (int dx = -2; dx <= 2; dx += 4) {
+                put(bx + dx, baseY + 1, bz + dz, kOre);
+            }
+        }
+        put(bx, baseY + 1, bz, kKeepStone);
+        put(bx, baseY + 2, bz, kOre);
+    }
+    awardXp(25);
+}
+
+void Simulation::completeHouse(int hIdx) {
+    housePhase_[hIdx] = 5;
+    awardXp(80);
+    int hx = houseX_[hIdx], hz = houseZ_[hIdx];
+    for (int k = 0; k < 4; ++k) {
+        int best = -1;
+        float bestD = 3.4e38f;
+        for (int i = 0; i < viCount_; ++i) {
+            if (viHealth_[i] <= 0.f || viHouse_[i] >= 0) continue;
+            float d = dist2(viX_[i], viZ_[i], hx + 0.5f, hz + 0.5f);
+            if (d < bestD) { bestD = d; best = i; }
+        }
+        if (best < 0) break;
+        viHouse_[best] = hIdx;
+        viHomeX_[best] = hx + 0.5f;
+        viHomeZ_[best] = hz + 0.5f;
+        ++houseResidents_[hIdx];
+    }
+}
+
+void Simulation::advanceHousePhases(int hIdx) {
+    static const int kReqWood[5] = {0, 6, 14, 20, 20};
+    static const int kReqRock[5] = {4, 4, 4, 4, 6};
+    static const int kReqOre[5]  = {0, 0, 0, 0, 2};
+    while (hIdx >= 0 && hIdx < houseCount_ && housePhase_[hIdx] < 5) {
+        int p = housePhase_[hIdx];
+        if (houseWood_[hIdx] < kReqWood[p] ||
+            houseRock_[hIdx] < kReqRock[p] ||
+            houseOre_[hIdx] < kReqOre[p]) break;
+        buildHousePhase(hIdx);
+        housePhase_[hIdx] = p + 1;
+        if (housePhase_[hIdx] >= 5) completeHouse(hIdx);
+    }
+}
+
+void Simulation::recordHumanDeath(int cause, float x, float z) {
+    ++deathSerial_;
+    deathCause_ = cause;
+    deathX_ = x;
+    deathZ_ = z;
+}
+
+void Simulation::handleHumanDeath(int idx) {
+    if (idx < 0 || idx >= viCount_) return;
+    float x = viX_[idx], z = viZ_[idx];
+    int cause = viDeathCause_[idx];
+    recordHumanDeath(cause, x, z);
+    int sx = world_.sizeX(), sy = world_.sizeY(), sz = world_.sizeZ();
+    int ix = std::max(2, std::min(sx - 3, static_cast<int>(std::floor(x))));
+    int iz = std::max(2, std::min(sz - 3, static_cast<int>(std::floor(z))));
+    int top = world_.surfaceY(ix, iz);
+    if (top > 0 && top < sy - 3 && !isLiquid(world_.getBlockId(ix, top, iz))) {
+        setBlockTracked(ix, top + 1, iz, kGrave);
+        if (top + 2 < sy - 1) setBlockTracked(ix, top + 2, iz, kGrave);
+    }
+    int wood = viCarryWood_[idx];
+    int food = viCarryApple_[idx] + viCarryMeat_[idx];
+    int rock = viCarryRock_[idx];
+    int ore = viCarryOre_[idx];
+    viCarryWood_[idx] = viCarryApple_[idx] = viCarryMeat_[idx] = 0;
+    viCarryRock_[idx] = viCarryOre_[idx] = 0;
+    if (wood + food + rock + ore > 0) {
+        int sp = createStockpile(ix + 2, iz);
+        if (sp < 0) sp = createStockpile(ix - 2, iz);
+        if (sp < 0) sp = createStockpile(ix, iz + 2);
+        if (sp < 0) {
+            int best = -1;
+            float bestD = 3.4e38f;
+            for (int i = 0; i < spileCount_; ++i) {
+                if (!storageFree(false, i)) continue;
+                float d = dist2(x, z, spileX_[i] + 0.5f, spileZ_[i] + 0.5f);
+                if (d < bestD) { bestD = d; best = i; }
+            }
+            sp = best;
+        }
+        if (sp >= 0) {
+            storageAdd(false, sp, wood, food, rock, ore);
+        } else {
+            // Last resort: drop item blocks around the grave.
+            int px = ix + 1, pz = iz;
+            auto dropBlock = [&](uint8_t type) {
+                for (int r = 0; r < 4; ++r) {
+                    int x2 = px + (r % 2) * 2, z2 = pz + (r / 2) * 2;
+                    if (x2 < 1 || x2 >= sx - 1 || z2 < 1 || z2 >= sz - 1) continue;
+                    int t = world_.surfaceY(x2, z2);
+                    if (t > 0 && t < sy - 2 && world_.isAir(x2, t + 1, z2)) {
+                        setBlockTracked(x2, t + 1, z2, type);
+                        return;
+                    }
+                }
+            };
+            for (int i = 0; i < wood; ++i) dropBlock(kStockWood);
+            for (int i = 0; i < food; ++i) dropBlock(kStockFood);
+            for (int i = 0; i < rock; ++i) dropBlock(kRock);
+            for (int i = 0; i < ore; ++i) dropBlock(kOre);
         }
     }
 }
@@ -955,12 +1467,16 @@ void Simulation::spawnAmbience() {
     clCount_ = 0;
     ffCount_ = 0;
     int sx = world_.sizeX(), sy = world_.sizeY(), sz = world_.sizeZ();
+    const float maxSpan = static_cast<float>(std::max(sx, sz));
     for (int i = 0; i < 12 && clCount_ < kMaxClouds; ++i) {
         int ci = clCount_++;
         clX_[ci] = rng_.nextFloat() * sx;
         clZ_[ci] = rng_.nextFloat() * sz;
-        clY_[ci] = sy * 0.80f + rng_.nextFloat() * 5.f;
-        clScale_[ci] = sx * (0.016f + rng_.nextFloat() * 0.012f);
+        // Varied altitudes, floating well above the terrain (scale-invariant
+        // relative to the map span so they read high above any map shape).
+        clY_[ci] = maxSpan * (0.040f + rng_.nextFloat() * 0.032f);
+        // Slightly bigger puffs (~+25%) relative to the map footprint.
+        clScale_[ci] = maxSpan * (0.020f + rng_.nextFloat() * 0.014f);
         clSpeed_[ci] = 4.f + rng_.nextFloat() * 5.f;
         clSeed_[ci] = rng_.nextFloat() * 100.f;
     }
@@ -1061,6 +1577,10 @@ int Simulation::addVillager(int id, float x, float z, float y) {
     viCarryWood_[i] = 0;
     viCarryApple_[i] = 0;
     viCarryMeat_[i] = 0;
+    viCarryRock_[i] = 0;
+    viCarryOre_[i] = 0;
+    viHouse_[i] = -1;
+    viDeathCause_[i] = 0;
     viMateCd_[i] = 0;
     viRng_[i] = r.exportState();
     return i;
@@ -1096,6 +1616,8 @@ void Simulation::removeVillagerAt(int idx) {
     if (barnBuilderId_ == removedId) barnBuilderId_ = -1;
     if (idx == last) return;
     viId_[idx] = viId_[last]; viState_[idx] = viState_[last];
+    viCarryRock_[idx] = viCarryRock_[last]; viCarryOre_[idx] = viCarryOre_[last];
+    viHouse_[idx] = viHouse_[last]; viDeathCause_[idx] = viDeathCause_[last];
     viSex_[idx] = viSex_[last];
     viX_[idx] = viX_[last]; viY_[idx] = viY_[last]; viZ_[idx] = viZ_[last];
     viHunger_[idx] = viHunger_[last]; viThirst_[idx] = viThirst_[last];
@@ -1413,6 +1935,9 @@ void Simulation::updateVillager(int i, float dt, float centerX, float centerZ,
     int carryWood = viCarryWood_[i];
     int carryApple = viCarryApple_[i];
     int carryMeat = viCarryMeat_[i];
+    int carryRock = viCarryRock_[i];
+    int carryOre = viCarryOre_[i];
+    int deathCause = viDeathCause_[i];
     int state = viState_[i];
     bool moving = viMoving_[i] != 0;
     int myId = viId_[i];
@@ -1420,13 +1945,32 @@ void Simulation::updateVillager(int i, float dt, float centerX, float centerZ,
     hunger = std::max(0.f, hunger - dt * kHumanHungerDecayPerSec);
     thirst = std::max(0.f, thirst - dt * kHumanThirstDecayPerSec);
     energy = std::max(0.f, energy - dt * 0.008f);
-    if (hunger <= 0.f) health = std::max(0.f, health - dt * 0.03f);
-    if (thirst <= 0.f) health = std::max(0.f, health - dt * 0.04f);
+    if (hunger <= 0.f) {
+        health = std::max(0.f, health - dt * 0.03f);
+        if (health <= 0.f) deathCause = 1;
+    }
+    if (thirst <= 0.f) {
+        health = std::max(0.f, health - dt * 0.04f);
+        if (health <= 0.f && deathCause == 0) deathCause = 2;
+    }
+    // Predators that catch a fleeing human wound them.
+    {
+        int pred = predatorGrid_.nearest(x, z, 26.f);
+        if (pred >= 0) {
+            float pd = std::sqrt(predatorGrid_.bestDist2());
+            if (pd < 22.f) {
+                health = std::max(0.f, health - dt * 0.22f);
+                if (health <= 0.f) deathCause = 3;
+            }
+        }
+    }
     stateTimer -= dt;
     if (gatherTimer > 0.f) gatherTimer -= dt;
 
     bool predatorsNearby = predatorGrid_.anyWithin(x, z, 20.f * kObjectRangeScale);
-    auto carryTotal = [&]() { return carryWood + carryApple + carryMeat; };
+    auto carryTotal = [&]() {
+        return carryWood + carryApple + carryMeat + carryRock + carryOre;
+    };
 
     // --- Emergency flee overrides the survival priority chain ------------
     bool handled = false;
@@ -1506,6 +2050,22 @@ void Simulation::updateVillager(int i, float dt, float centerX, float centerZ,
                 targetId = sb ? (kMaxStockpiles + si) : si;
                 if (reached(x, z, targetX, targetZ, 4.5f)) {
                     if (storageTakeFood(sb, si)) {
+                        hunger = std::min(100.f, hunger + kHumanEatAppleRestore);
+                    }
+                }
+            }
+            if (!eh) {
+                int hi = -1;
+                float htx = 0.f, htz = 0.f;
+                if (findHouseFood(x, z, hi, htx, htz)) {
+                    state = H_EAT;
+                    handled = true;
+                    eh = true;
+                    targetX = htx;
+                    targetZ = htz;
+                    targetId = 3000 + hi;
+                    if (reached(x, z, targetX, targetZ, 4.5f) && houseFood_[hi] > 0) {
+                        --houseFood_[hi];
                         hunger = std::min(100.f, hunger + kHumanEatAppleRestore);
                     }
                 }
@@ -1600,10 +2160,41 @@ void Simulation::updateVillager(int i, float dt, float centerX, float centerZ,
         bool wantDeposit = carryFull || carrySurplus ||
                            (state == H_DEPOSIT && carryTotal() > 0);
         if (wantDeposit && carryTotal() > 0) {
+            // Pure food loads go into a completed house's pantry first.
+            bool onlyFood = carryWood == 0 && carryRock == 0 && carryOre == 0 &&
+                            (carryApple + carryMeat) > 0;
+            if (onlyFood) {
+                int bestH = -1;
+                float bestHD = 3.4e38f;
+                for (int hi = 0; hi < houseCount_; ++hi) {
+                    if (housePhase_[hi] < 5) continue;
+                    if (houseFood_[hi] >= kHouseFoodCapacity) continue;
+                    float d = dist2(x, z, houseX_[hi] + 0.5f, houseZ_[hi] + 0.5f);
+                    if (d < bestHD) { bestHD = d; bestH = hi; }
+                }
+                if (bestH >= 0) {
+                    state = H_DEPOSIT;
+                    handled = true;
+                    targetX = houseX_[bestH] + 0.5f;
+                    targetZ = houseZ_[bestH] + 0.5f;
+                    targetId = 3000 + bestH;
+                    if (reached(x, z, targetX, targetZ, 4.5f)) {
+                        int room = std::max(0, kHouseFoodCapacity - houseFood_[bestH]);
+                        int take = std::min(room, carryApple + carryMeat);
+                        if (take > 0) {
+                            int ta = std::min(carryApple, take);
+                            carryApple -= ta;
+                            carryMeat -= (take - ta);
+                            houseFood_[bestH] += take;
+                        }
+                        if (carryTotal() == 0) state = H_ROAM;
+                    }
+                }
+            }
             bool sb = false;
             int si = -1;
             float stx = 0.f, stz = 0.f;
-            if (findFreeStorage(x, z, sb, si, stx, stz)) {
+            if (!handled && findFreeStorage(x, z, sb, si, stx, stz)) {
                 state = H_DEPOSIT;
                 handled = true;
                 targetX = stx;
@@ -1611,8 +2202,8 @@ void Simulation::updateVillager(int i, float dt, float centerX, float centerZ,
                 targetId = sb ? (kMaxStockpiles + si) : si;
                 if (reached(x, z, targetX, targetZ, 4.5f)) {
                     int cap = sb ? kBarnCapacity : kStockpileCapacity;
-                    int used = sb ? (barnWood_[si] + barnFood_[si])
-                                  : (spileWood_[si] + spileFood_[si]);
+                    int used = sb ? (barnWood_[si] + barnFood_[si] + barnRock_[si] + barnOre_[si])
+                                  : (spileWood_[si] + spileFood_[si] + spileRock_[si] + spileOre_[si]);
                     int room = std::max(0, cap - used);
                     if (room > 0) {
                         int takeW = std::min(carryWood, room);
@@ -1681,6 +2272,117 @@ void Simulation::updateVillager(int i, float dt, float centerX, float centerZ,
         }
     }
 
+    // 4b) BUILD_HOUSE: 5-phase house built as materials are hauled to the
+    //     site. Materials come from storage first (stockpile priority) or are
+    //     gathered from the world (trees for wood, rock/ore outcrops for stone).
+    if (!handled) {
+        static const int kReqWood[5] = {0, 6, 14, 20, 20};
+        static const int kReqRock[5] = {4, 4, 4, 4, 6};
+        static const int kReqOre[5]  = {0, 0, 0, 0, 2};
+        int buildHouse = -1;
+        for (int hi = 0; hi < houseCount_; ++hi) {
+            if (housePhase_[hi] < 5) { buildHouse = hi; break; }
+        }
+        if (buildHouse < 0 && houseCount_ < kMaxHouses &&
+            houseCount_ * 4 < std::max(1, viCount_)) {
+            if (planNewHouse()) buildHouse = houseCount_ - 1;
+        }
+        if (buildHouse >= 0 && buildHouse < houseCount_ &&
+            housePhase_[buildHouse] < 5) {
+            int p = housePhase_[buildHouse];
+            int needKind = 0; // 1 wood, 2 rock, 3 ore
+            if (houseOre_[buildHouse] < kReqOre[p]) needKind = 3;
+            else if (houseRock_[buildHouse] < kReqRock[p]) needKind = 2;
+            else if (houseWood_[buildHouse] < kReqWood[p]) needKind = 1;
+            if (needKind != 0) {
+                float htx = houseX_[buildHouse] + 0.5f;
+                float htz = houseZ_[buildHouse] + 0.5f;
+                int have = needKind == 1 ? carryWood
+                         : needKind == 2 ? carryRock : carryOre;
+                if (have > 0) {
+                    state = H_BUILD_HOUSE;
+                    handled = true;
+                    targetX = htx;
+                    targetZ = htz;
+                    targetId = 2000 + buildHouse;
+                    if (reached(x, z, targetX, targetZ, 6.0f)) {
+                        int missing = needKind == 1 ? (kReqWood[p] - houseWood_[buildHouse])
+                                    : needKind == 2 ? (kReqRock[p] - houseRock_[buildHouse])
+                                                    : (kReqOre[p] - houseOre_[buildHouse]);
+                        int give = std::min(std::max(0, missing), have);
+                        if (give > 0) {
+                            if (needKind == 1) {
+                                carryWood -= give;
+                                houseWood_[buildHouse] += give;
+                            } else if (needKind == 2) {
+                                carryRock -= give;
+                                houseRock_[buildHouse] += give;
+                            } else {
+                                carryOre -= give;
+                                houseOre_[buildHouse] += give;
+                            }
+                            advanceHousePhases(buildHouse);
+                        }
+                    }
+                } else {
+                    int storeKind = needKind == 1 ? TREE
+                                  : needKind == 2 ? ROCK : ORE;
+                    bool sb = false;
+                    int si = -1;
+                    float stx = 0.f, stz = 0.f;
+                    if (findMaterialStorage(x, z, storeKind, sb, si, stx, stz)) {
+                        state = H_BUILD_HOUSE;
+                        handled = true;
+                        targetX = stx;
+                        targetZ = stz;
+                        targetId = sb ? (kMaxStockpiles + si) : si;
+                        if (reached(x, z, targetX, targetZ, 4.5f) &&
+                            carryTotal() < kCarryCapacity) {
+                            removeMaterialFromStorage(sb, si, storeKind, 1);
+                            if (needKind == 1) ++carryWood;
+                            else if (needKind == 2) ++carryRock;
+                            else ++carryOre;
+                        }
+                    } else if (needKind == 1 && treeGrid_.count() > 0) {
+                        int ri = treeGrid_.nearest(x, z, 3.4e38f);
+                        if (ri >= 0 && ri < reCount_ && reAlive_[ri]) {
+                            state = H_BUILD_HOUSE;
+                            handled = true;
+                            targetX = reX_[ri];
+                            targetZ = reZ_[ri];
+                            targetId = ri;
+                            if (reached(x, z, targetX, targetZ, 14.4f) &&
+                                gatherTimer <= 0.f && carryTotal() < kCarryCapacity) {
+                                harvestResource(ri, TREE, x, z);
+                                if (carryTotal() < kCarryCapacity) ++carryWood;
+                                gatherTimer = 1.05f;
+                            }
+                        }
+                    } else if (needKind >= 2) {
+                        int nodeKind = needKind == 2 ? ROCK : ORE;
+                        int ri = findNearestRockNode(x, z, nodeKind);
+                        if (ri >= 0) {
+                            state = needKind == 2 ? H_GATHER_ROCK : H_GATHER_ORE;
+                            handled = true;
+                            targetX = reX_[ri];
+                            targetZ = reZ_[ri];
+                            targetId = ri;
+                            if (reached(x, z, targetX, targetZ, 16.f) &&
+                                gatherTimer <= 0.f && carryTotal() < kCarryCapacity) {
+                                harvestResource(ri, nodeKind, x, z);
+                                if (carryTotal() < kCarryCapacity) {
+                                    if (needKind == 2) ++carryRock;
+                                    else ++carryOre;
+                                }
+                                gatherTimer = 1.25f;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // 5) GATHER_WOOD: chop nearest tree -> carry wood -> deposit.
     if (!handled) {
         bool needWood = carryTotal() < kCarryCapacity &&
@@ -1719,13 +2421,26 @@ void Simulation::updateVillager(int i, float dt, float centerX, float centerZ,
 
     // 6) MATE: weekly 50% pairing roll resets both parents' cooldowns.
     if (!handled) {
+        // Mating couples head to their house when one is available.
+        int mateHouse = -1;
+        if (viHouse_[i] >= 0 && viHouse_[i] < houseCount_ &&
+            housePhase_[viHouse_[i]] >= 5) {
+            mateHouse = viHouse_[i];
+        } else {
+            for (int hi = 0; hi < houseCount_; ++hi) {
+                if (housePhase_[hi] >= 5) { mateHouse = hi; break; }
+            }
+        }
         if (state == H_MATE && stateTimer > 0.f) {
             handled = true;
             int pi = -1;
             for (int j = 0; j < viCount_; ++j) {
                 if (viId_[j] == targetId && viHealth_[j] > 0.f) { pi = j; break; }
             }
-            if (pi >= 0) {
+            if (mateHouse >= 0) {
+                targetX = houseX_[mateHouse] + 0.5f;
+                targetZ = houseZ_[mateHouse] + 0.5f;
+            } else if (pi >= 0) {
                 targetX = viX_[pi];
                 targetZ = viZ_[pi];
             } else {
@@ -1742,8 +2457,13 @@ void Simulation::updateVillager(int i, float dt, float centerX, float centerZ,
                     state = H_MATE;
                     stateTimer = 2.5f;
                     targetId = viId_[partner];
-                    targetX = viX_[partner];
-                    targetZ = viZ_[partner];
+                    if (mateHouse >= 0) {
+                        targetX = houseX_[mateHouse] + 0.5f;
+                        targetZ = houseZ_[mateHouse] + 0.5f;
+                    } else {
+                        targetX = viX_[partner];
+                        targetZ = viZ_[partner];
+                    }
                 } else {
                     state = H_ROAM;
                 }
@@ -1751,21 +2471,35 @@ void Simulation::updateVillager(int i, float dt, float centerX, float centerZ,
         }
     }
 
-    // 7) ROAM: fallback wander around the settlement.
+    // 7) ROAM: fallback wander around the settlement / rest at home.
     if (!handled) {
         state = H_ROAM;
-        if (!moving || reached(x, z, targetX, targetZ, 0.7f) || stateTimer <= 0.f) {
-            pickWander(rng, homeX, homeZ, 55.f, 0.12f, 0.85f, targetX, targetZ);
+        bool housed = viHouse_[i] >= 0 && viHouse_[i] < houseCount_ &&
+                      housePhase_[viHouse_[i]] >= 5;
+        bool restAtHome = housed &&
+            (nightFactor(timeOfDay_) > 0.45f || energy < 0.25f);
+        if (restAtHome) {
+            targetX = homeX;
+            targetZ = homeZ;
+        } else if (!moving || reached(x, z, targetX, targetZ, 0.7f) || stateTimer <= 0.f) {
+            if (housed) {
+                pickWander(rng, homeX, homeZ, 30.f, 0.10f, 0.80f, targetX, targetZ);
+            } else {
+                pickWander(rng, homeX, homeZ, 55.f, 0.12f, 0.85f, targetX, targetZ);
+            }
             stateTimer = 2.5f + rng.nextFloat() * 4.f;
         }
     }
 
+    // Human walking speeds reduced (~30% slower across all tasks).
     float speed;
-    if (state == H_FLEE) speed = 40.8f;
+    if (state == H_FLEE) speed = 28.0f;
     else if (state == H_DRINK || state == H_EAT || state == H_DEPOSIT ||
-             state == H_BUILD_BARN || state == H_GATHER_WOOD) speed = 25.2f;
-    else if (state == H_MATE) speed = 14.0f;
-    else speed = 18.6f;
+             state == H_BUILD_BARN || state == H_BUILD_HOUSE ||
+             state == H_GATHER_WOOD || state == H_GATHER_ROCK ||
+             state == H_GATHER_ORE) speed = 17.5f;
+    else if (state == H_MATE) speed = 10.0f;
+    else speed = 12.8f;
     float dx = targetX - x, dz = targetZ - z;
     float dist = std::sqrt(dx * dx + dz * dz);
     float stopDist = (state == H_DRINK) ? 0.75f : 2.16f;
@@ -1799,6 +2533,9 @@ void Simulation::updateVillager(int i, float dt, float centerX, float centerZ,
     viCarryWood_[i] = static_cast<uint8_t>(std::max(0, std::min(255, carryWood)));
     viCarryApple_[i] = static_cast<uint8_t>(std::max(0, std::min(255, carryApple)));
     viCarryMeat_[i] = static_cast<uint8_t>(std::max(0, std::min(255, carryMeat)));
+    viCarryRock_[i] = static_cast<uint8_t>(std::max(0, std::min(255, carryRock)));
+    viCarryOre_[i] = static_cast<uint8_t>(std::max(0, std::min(255, carryOre)));
+    viDeathCause_[i] = static_cast<uint8_t>(deathCause);
     viState_[i] = state; viMoving_[i] = moving ? 1 : 0;
     viRng_[i] = rng.exportState();
 }
@@ -1863,7 +2600,14 @@ void Simulation::processDeadEntities() {
         if (anHealth_[i] <= 0.f) removeAnimalAt(i);
     }
     for (int i = viCount_ - 1; i >= 0; --i) {
-        if (viHealth_[i] <= 0.f) removeVillagerAt(i);
+        if (viHealth_[i] <= 0.f) {
+            int hid = viHouse_[i];
+            if (hid >= 0 && hid < houseCount_ && houseResidents_[hid] > 0) {
+                --houseResidents_[hid];
+            }
+            handleHumanDeath(i);
+            removeVillagerAt(i);
+        }
     }
 }
 

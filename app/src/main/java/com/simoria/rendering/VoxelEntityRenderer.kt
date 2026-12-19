@@ -52,6 +52,16 @@ class VoxelEntityRenderer {
     private val beakColor = floatArrayOf(0.95f, 0.66f, 0.22f)
     private val combColor = floatArrayOf(0.82f, 0.22f, 0.18f)
     private val greyColor = floatArrayOf(0.55f, 0.55f, 0.57f)
+    // Carried physical item palettes (wood logs, food basket, rock, ore).
+    private val logColor = floatArrayOf(0.58f, 0.38f, 0.21f)
+    private val logEndColor = floatArrayOf(0.74f, 0.56f, 0.34f)
+    private val strapColor = floatArrayOf(0.30f, 0.20f, 0.13f)
+    private val basketColor = floatArrayOf(0.62f, 0.46f, 0.26f)
+    private val appleColor = floatArrayOf(0.82f, 0.24f, 0.20f)
+    private val stoneItemColor = floatArrayOf(0.55f, 0.58f, 0.62f)
+    private val stoneItemLight = floatArrayOf(0.72f, 0.75f, 0.78f)
+    private val oreItemColor = floatArrayOf(0.36f, 0.47f, 0.58f)
+    private val oreItemSpark = floatArrayOf(0.80f, 0.66f, 0.34f)
 
     // Precomputed animal palettes + proportions per AnimalKind ordinal:
     // DEER, SHEEP, WOLF, FOX, RABBIT, CAMEL, CHICKEN, COW, PIG.
@@ -230,6 +240,38 @@ class VoxelEntityRenderer {
             )
         }
 
+        fun drawCarriedItems() {
+            // Wood logs strapped to the back, food basket on the back/belt.
+            val logs = minOf(3, v.carryWood)
+            if (logs > 0) {
+                for (i in 0 until logs) {
+                    val ox = -0.30f + i * 0.30f
+                    put(ox, 4.15f, -0.86f, 0.52f, 1.15f, 0.50f, logColor)
+                    put(ox, 4.78f, -0.86f, 0.42f, 0.22f, 0.42f, logEndColor)
+                }
+                put(0f, 4.10f, -0.74f, 1.42f, 0.26f, 0.66f, strapColor)
+            }
+            if (v.carryFood > 0) {
+                put(0f, 3.58f, -0.88f, 0.80f, 0.52f, 0.50f, basketColor)
+                put(0f, 3.86f, -0.90f, 0.58f, 0.22f, 0.40f, appleColor)
+                if (v.carryFood > 1) put(0.30f, 3.78f, -0.86f, 0.28f, 0.26f, 0.34f, appleColor)
+            }
+            // Rock hauls are cradled in front of the body.
+            if (v.carryRock > 0) {
+                put(0f, 3.42f, 0.84f, 1.24f, 0.86f, 0.76f, stoneItemColor)
+                put(-0.16f, 3.82f, 0.84f, 0.72f, 0.28f, 0.68f, stoneItemLight)
+                if (v.carryRock > 2) put(0.76f, 3.16f, 0.70f, 0.52f, 0.48f, 0.52f, stoneItemColor)
+            }
+            // Ore hauls: blue-grey nuggets with metallic flecks.
+            if (v.carryOre > 0) {
+                val oz = if (v.carryRock > 0) 0.56f else 0.84f
+                val oy = if (v.carryRock > 0) 3.98f else 3.42f
+                put(0f, oy, oz, 1.08f, 0.76f, 0.68f, oreItemColor)
+                put(-0.14f, oy + 0.24f, oz, 0.44f, 0.22f, 0.42f, oreItemSpark)
+                put(0.24f, oy - 0.08f, oz + 0.04f, 0.28f, 0.22f, 0.30f, oreItemSpark)
+            }
+        }
+
         if (coarse) {
             // Simplified pawn: legs, tunic, arms, head, hair.
             put(-0.42f, 0.95f, swing, 0.66f, 1.9f, 0.72f, legColor)
@@ -239,6 +281,7 @@ class VoxelEntityRenderer {
             put(1.06f, 3.45f, swing * 0.6f, 0.55f, 1.7f, 0.62f, clothDark)
             put(0f, 5.35f, 0.02f, 1.35f, 1.35f, 1.35f, skinColor)
             put(0f, 6.25f, -0.02f, 1.45f, 0.55f, 1.5f, hairColor)
+            drawCarriedItems()
             return
         }
 
@@ -287,6 +330,8 @@ class VoxelEntityRenderer {
         put(-0.72f, 5.82f, -0.05f, 0.16f, 0.62f, 1.18f, hairColor) // side hair L
         put(0.72f, 5.82f, -0.05f, 0.16f, 0.62f, 1.18f, hairColor)  // side hair R
         put(0f, 5.62f, -0.68f, 1.30f, 1.05f, 0.16f, hairColor)    // back hair
+
+        drawCarriedItems()
     }
 
     /**
@@ -665,7 +710,7 @@ class VoxelEntityRenderer {
                     )
                     if (!inBase && !inTop && !inTop2 && !inRight && !inLeft) continue
                     val wz = cz + (iz - (nz - 1f) * 0.5f) * vox
-                    batch.addBox(wx, wy, wz, vox, vox, vox, cr, cg, cb, 1f, 1f)
+                    batch.addBox(wx, wy, wz, vox, vox, vox, cr, cg, cb, 0.80f, 1f)
                 }
             }
         }

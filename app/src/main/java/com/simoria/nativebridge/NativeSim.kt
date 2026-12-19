@@ -101,6 +101,12 @@ object NativeSim {
     const val H_CHICKEN_FEMALES = 19
     const val H_COW_FEMALES = 20
 
+    // Extended frame section: packed villager carry nibbles + death event.
+    const val EXTRA_OFFSET = 64768
+    const val EXTRA_CARRY_OFFSET = 64768
+    const val EXTRA_DEATH_SERIAL_OFFSET = 65280
+    const val EXTRA_DEATH_CAUSE_OFFSET = 65284
+
     @JvmStatic external fun nativeCreate(
         seed: Long, sizeX: Int, sizeY: Int, sizeZ: Int, startWorker: Boolean
     ): Long

@@ -66,6 +66,8 @@ constexpr uint8_t kBarnWall = 40;
 constexpr uint8_t kBarnRoof = 41;
 constexpr uint8_t kStockWood = 42;
 constexpr uint8_t kStockFood = 43;
+constexpr uint8_t kOre = 44;
+constexpr uint8_t kGrave = 45;
 
 inline bool isLiquid(uint8_t id) { return id == kWater; }
 inline bool isAir(uint8_t id) { return id == kAir; }
@@ -147,9 +149,12 @@ enum HumanState : int {
     H_GATHER_WOOD = 4,
     H_MATE = 5,
     H_ROAM = 6,
-    H_FLEE = 7
+    H_FLEE = 7,
+    H_GATHER_ROCK = 8,
+    H_GATHER_ORE = 9,
+    H_BUILD_HOUSE = 10
 };
-enum ResourceKind : int { BERRY = 0, CROP = 1, TREE = 2, WOOD = 3, ROCK = 4 };
+enum ResourceKind : int { BERRY = 0, CROP = 1, TREE = 2, WOOD = 3, ROCK = 4, ORE = 5 };
 enum CreateElement : int { SAND = 0, DIRT = 1, WATER_ELEM = 2, SAPLING = 3, ANIMAL_ELEM = 4, HUMAN = 5, GRASS_ELEM = 6 };
 enum TerrainTool : int { TOOL_SMOOTH = 0, TOOL_RAISE = 1, TOOL_LOWER = 2, TOOL_REMOVE = 3 };
 
@@ -301,8 +306,13 @@ enum TelemetrySlot : int {
     TEL_COW_FEMALES = 20,    // adult cows
     TEL_SLOT_COUNT = 24
 };
-constexpr int kFrameBytes =
-    ((kFrameTelemetryOffset + TEL_SLOT_COUNT * 4 + 255) / 256) * 256;
+// Extended per-frame section (after telemetry): packed villager carry info
+// (128 ints) and the latest human death event. Fills the 64 KiB frame packet.
+constexpr int kFrameExtrasOffset = 64768;
+constexpr int kFrameCarryOffset = kFrameExtrasOffset;
+constexpr int kFrameDeathSerialOffset = kFrameExtrasOffset + 512;
+constexpr int kFrameDeathCauseOffset = kFrameDeathSerialOffset + 4;
+constexpr int kFrameBytes = kFrameExtrasOffset + 768; // 65536
 
 // Dirty chunk handoff entry: int32 chunkIndex, uint32 flags, 8192 bytes data.
 constexpr int kDirtyEntryBytes = 8 + kChunkVolume;
