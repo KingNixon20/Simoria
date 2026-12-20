@@ -195,6 +195,7 @@ class EcosystemSimulation(
     private val renderSnapshot = SimSnapshot(dayTint = cachedDayTint)
     private var campfireList: List<Vec3> = emptyList()
     private val cloudCache = Array(16) { Cloud(0f, 0f, 0f, 0f, 0f, 0f) }
+    private val birdCache = Array(48) { Bird(0f, 0f, 0f, 0f, 0f, 0, 0) }
     private var lastTerrainRevision = 0
 
     // Incremental, in-place terrain mirror resync (no second world allocation).
@@ -852,6 +853,33 @@ class EcosystemSimulation(
         c.speed = frameBuffer.getFloat(off + 16)
         c.seed = frameBuffer.getFloat(off + 20)
         return c
+    }
+
+    /** One bird in a flock: position, facing, wing flap, AI state, flock id. */
+    class Bird(
+        var x: Float,
+        var y: Float,
+        var z: Float,
+        var yaw: Float,
+        var flap: Float,
+        var state: Int,
+        var flock: Int
+    )
+
+    val birdCount: Int
+        get() = frameBuffer.getInt(NativeSim.H_BIRDS).coerceIn(0, birdCache.size)
+
+    fun birdAt(i: Int): Bird {
+        val b = birdCache[i.coerceIn(0, birdCache.size - 1)]
+        val off = NativeSim.BIRDS_OFFSET + i * NativeSim.BIRD_STRIDE_FLOATS * 4
+        b.x = frameBuffer.getFloat(off)
+        b.y = frameBuffer.getFloat(off + 4)
+        b.z = frameBuffer.getFloat(off + 8)
+        b.yaw = frameBuffer.getFloat(off + 12)
+        b.flap = frameBuffer.getFloat(off + 16)
+        b.state = frameBuffer.getFloat(off + 20).toInt()
+        b.flock = frameBuffer.getFloat(off + 24).toInt()
+        return b
     }
 
     // ------------------------------------------------------------------

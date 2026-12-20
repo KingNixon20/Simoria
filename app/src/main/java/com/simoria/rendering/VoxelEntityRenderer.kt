@@ -172,6 +172,7 @@ class VoxelEntityRenderer {
         fallingTrees: List<FallingTreeSnapshot>,
         particles: List<ParticleSnapshot>,
         campfires: List<Vec3>,
+        birds: List<EcosystemSimulation.Bird>,
         camX: Float,
         camY: Float,
         camZ: Float,
@@ -211,6 +212,14 @@ class VoxelEntityRenderer {
             val dz = c.z - camZ
             if (dx * dx + dz * dz > maxDist2) continue
             addCampfireGlow(batch, c.x, c.y, c.z)
+        }
+        for (i in 0 until birds.size) {
+            val b = birds[i]
+            val dx = b.x - camX
+            val dy = b.y - camY
+            val dz = b.z - camZ
+            if (dx * dx + dy * dy + dz * dz > maxDist2) continue
+            addBird(batch, b, coarse)
         }
         val particleScale = if (coarse) 1.15f else 1f
         for (i in 0 until particles.size) {
@@ -811,16 +820,22 @@ class VoxelEntityRenderer {
 
     /**
      * White 3D micro-voxel cloud: a lattice of small voxel cubes arranged in
-     * overlapping puffs (flat-ish base, domed top, side lobes).
+     * overlapping puffs — a rounded base with fat top domes and side/front
+     * lobes so the silhouette reads as stacked cauliflower rather than a
+     * flat slab. [scale] is the sim's cloud size (already map-relative);
+     * [CLOUD_RENDER_BOOST] nudges every puff slightly larger on top of that
+     * so older saves pick up the chunkier look without a regen.
      */
     private fun addCloud(
         batch: VoxelMeshBuilder.BoxBatch,
         cx: Float, cy: Float, cz: Float,
         scale: Float, seed: Float
     ) {
-        val vox = scale * 0.20f
+        val s = scale * CLOUD_RENDER_BOOST
+        // Chunkier voxels fill the lobes more solidly (puffier, less lace).
+        val vox = s * 0.22f
         val nx = 11
-        val ny = 5
+        val ny = 6
         val nz = 5
         val offTopX = 0.16f * sin(seed * 1.7f)
         val offTopZ = 0.14f * cos(seed * 2.3f)
@@ -838,28 +853,37 @@ class VoxelEntityRenderer {
                 val wx = cx + (ix - (nx - 1f) * 0.5f) * vox
                 for (iz in 0 until nz) {
                     val z = iz / (nz - 1f) * 2f - 1f
-                    val inBase = ellipsoid(x, y, z, 0f, -0.35f, 0f, 0.95f, 0.80f, 0.95f)
+                    // Rounded base (taller than before — not a flat pancake).
+                    val inBase = ellipsoid(x, y, z, 0f, -0.26f, 0f, 0.98f, 0.90f, 0.98f)
+                    // Fat primary top dome + secondary bump for a cauliflower crown.
                     val inTop = ellipsoid(
                         x, y, z,
-                        offTopX - 0.15f, 0.40f, offTopZ,
-                        0.55f, 0.75f, 0.55f
+                        offTopX - 0.12f, 0.36f, offTopZ,
+                        0.64f, 0.84f, 0.64f
                     )
                     val inTop2 = ellipsoid(
                         x, y, z,
-                        offTopX + 0.28f, 0.25f, -0.10f,
-                        0.45f, 0.62f, 0.50f
+                        offTopX + 0.30f, 0.26f, -0.08f,
+                        0.54f, 0.72f, 0.58f
                     )
+                    // Bulbous side lobes.
                     val inRight = ellipsoid(
                         x, y, z,
-                        0.68f + offSide, -0.12f, 0.12f,
-                        0.42f, 0.55f, 0.48f
+                        0.64f + offSide, -0.10f, 0.10f,
+                        0.52f, 0.64f, 0.56f
                     )
                     val inLeft = ellipsoid(
                         x, y, z,
-                        -0.68f - offSide, -0.16f, -0.08f,
-                        0.45f, 0.52f, 0.50f
+                        -0.64f - offSide, -0.14f, -0.06f,
+                        0.54f, 0.62f, 0.58f
                     )
-                    if (!inBase && !inTop && !inTop2 && !inRight && !inLeft) continue
+                    // Front lobe breaks the side-to-side symmetry.
+                    val inFront = ellipsoid(
+                        x, y, z,
+                        0.04f + offSide * 0.5f, -0.08f, 0.52f,
+                        0.50f, 0.58f, 0.50f
+                    )
+                    if (!inBase && !inTop && !inTop2 && !inRight && !inLeft && !inFront) continue
                     val wz = cz + (iz - (nz - 1f) * 0.5f) * vox
                     batch.addBox(wx, wy, wz, vox, vox, vox, cr, cg, cb, 0.80f, 1f)
                 }
@@ -887,9 +911,69 @@ class VoxelEntityRenderer {
         batch.addBox(p.x, p.y, p.z, s, s, s, p.r, p.g, p.b, p.a)
     }
 
+    /**
+     * Small voxel bird: body + head + flapping wings + tail. Local offsets
+     * are yaw-rotated about Y so flocks read as directional without a
+     * non-axis-aligned box primitive. Landed birds fold their wings.
+     */
+    private fun addBird(
+        batch: VoxelMeshBuilder.BoxBatch,
+        b: EcosystemSimulation.Bird,
+        coarse: Boolean
+    ) {
+        val body = if (coarse) floatArrayOf(0.55f, 0.58f, 0.62f)
+                   else floatArrayOf(0.48f, 0.50f, 0.55f)
+        val bodyDark = scaleColor(body, 0.78f)
+        val wing = floatArrayOf(0.92f, 0.93f, 0.96f)
+        val beak = floatArrayOf(0.95f, 0.72f, 0.28f)
+        val landed = b.state == 2 // BIRD_SIT
+        val yaw = b.yaw
+        val cy = cos(yaw)
+        val sy = sin(yaw)
+        val s = if (coarse) 1.15f else 1f
+
+        fun put(ox: Float, oy: Float, oz: Float, sx: Float, sy_: Float, sz: Float, c: FloatArray) {
+            // Local +Z is forward; rotate into world XZ.
+            val rx = ox * cy + oz * sy
+            val rz = -ox * sy + oz * cy
+            batch.addBox(b.x + rx * s, b.y + oy * s, b.z + rz * s,
+                sx * s, sy_ * s, sz * s, c[0], c[1], c[2], 1f, 1f)
+        }
+
+        // Body (long axis along forward Z).
+        put(0f, 0.05f, 0f, 0.28f, 0.22f, 0.55f, body)
+        // Head + beak.
+        put(0f, 0.14f, 0.32f, 0.20f, 0.18f, 0.18f, bodyDark)
+        put(0f, 0.12f, 0.46f, 0.08f, 0.07f, 0.12f, beak)
+        // Tail.
+        put(0f, 0.08f, -0.34f, 0.18f, 0.08f, 0.20f, bodyDark)
+
+        if (landed) {
+            // Folded wings hugging the body.
+            put(0.18f, 0.06f, -0.02f, 0.10f, 0.10f, 0.36f, wing)
+            put(-0.18f, 0.06f, -0.02f, 0.10f, 0.10f, 0.36f, wing)
+        } else {
+            // Flap: wings rise/fall with sin(flapping phase).
+            val flap = sin(b.flap) * 0.28f
+            val up = 0.10f + flap
+            put(0.30f, up, -0.02f, 0.36f, 0.08f, 0.28f, wing)
+            put(-0.30f, up, -0.02f, 0.36f, 0.08f, 0.28f, wing)
+            // Wing tips droop slightly when the stroke is down.
+            val tipY = up - 0.06f
+            put(0.52f, tipY, -0.02f, 0.16f, 0.07f, 0.20f, wing)
+            put(-0.52f, tipY, -0.02f, 0.16f, 0.07f, 0.20f, wing)
+        }
+    }
+
     companion object {
         /** Fine entity voxel unit in world units. */
         private const val FINE_UNIT = 0.82f
+
+        /**
+         * Extra size on every cloud puff at draw time (~+12%) so slightly
+         * bigger clouds show up without waiting for a terrain regen.
+         */
+        private const val CLOUD_RENDER_BOOST = 1.12f
 
         private fun scaleColor(c: FloatArray, f: Float): FloatArray =
             floatArrayOf(c[0] * f, c[1] * f, c[2] * f)

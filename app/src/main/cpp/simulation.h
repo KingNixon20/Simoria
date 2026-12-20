@@ -26,6 +26,19 @@ constexpr int kMaxSaplings = 256;
 constexpr int kMaxCampfires = 64;
 constexpr int kMaxClouds = 16;
 constexpr int kMaxFireflies = 64;
+constexpr int kMaxBirds = 48;
+constexpr int kBirdFlockCount = 4;
+// Must match SceneRenderer.ATMOS_HEIGHT_FRAC — birds may only fly inside
+// the top-half atmosphere dome (ellipsoid centred on the tray floor).
+constexpr float kAtmosHeightFrac = 0.26f;
+
+// Bird AI states (frame "state" float).
+enum BirdState : uint8_t {
+    BIRD_FLY = 0,
+    BIRD_LAND = 1,
+    BIRD_SIT = 2,
+    BIRD_TAKEOFF = 3,
+};
 
 constexpr float kElementGravity = 110.f;
 constexpr float kAcornGravity = 78.f;
@@ -309,6 +322,12 @@ private:
     void dropLogsFromFallingTree(int idx);
     void placeCampfireCluster(int fx, int baseY, int fz);
     void spawnAmbience();
+    void spawnBirds();
+    void updateBirds(float dt);
+    // True when (x,y,z) sits inside the top-half atmosphere dome the
+    // renderer draws (SceneRenderer ATMOS_HEIGHT_FRAC / border footprint).
+    bool inAtmosphere(float x, float y, float z) const;
+    float atmosphereCeilingY(float x, float z) const;
     void spawnGeneratedRocks();
     void decorateGeneratedBiomes();
     int findNearestRockNode(float x, float z, int kind) const;
@@ -619,6 +638,20 @@ private:
     int ffCount_ = 0;
     float ffX_[kMaxFireflies], ffY_[kMaxFireflies], ffZ_[kMaxFireflies];
     float ffPhase_[kMaxFireflies], ffSpeed_[kMaxFireflies];
+
+    // Flocking birds (fly only inside the atmosphere dome; occasional land).
+    int brCount_ = 0;
+    float brX_[kMaxBirds], brY_[kMaxBirds], brZ_[kMaxBirds];
+    float brVx_[kMaxBirds], brVy_[kMaxBirds], brVz_[kMaxBirds];
+    float brYaw_[kMaxBirds], brFlap_[kMaxBirds], brTimer_[kMaxBirds];
+    uint8_t brState_[kMaxBirds];
+    int8_t brFlock_[kMaxBirds];
+    // Bird-only RNG: never advances rng_, so chicken/egg/etc. streams stay
+    // identical to pre-bird builds when spawnAmbience runs.
+    Rng brRng_{1};
+    // Slowly drifting anchor each flock orbits / steers toward.
+    float flockAnchorX_[kBirdFlockCount], flockAnchorZ_[kBirdFlockCount];
+    float flockAnchorY_[kBirdFlockCount];
 
     // Spatial grids
     SpatialGrid predatorGrid_;

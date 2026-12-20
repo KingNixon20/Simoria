@@ -292,29 +292,38 @@ constexpr int kFrameVersion = 1;
 constexpr int kFrameHeaderBytes = 192;
 constexpr int kFrameVillagerCap = 128;
 constexpr int kFrameAnimalCap = 256;
-constexpr int kFrameParticleCap = 1400;
+// Particles trimmed 1400→1300 to make room for the bird section without
+// shifting the fixed extras/falling tail at 64768+.
+constexpr int kFrameParticleCap = 1300;
 constexpr int kFrameCloudCap = 16;
 constexpr int kFrameCampfireCap = 64;
+constexpr int kFrameBirdCap = 48;
 
 constexpr int kVillagerStride = 12; // floats
 constexpr int kAnimalStride = 12;   // floats
 constexpr int kParticleStride = 8;  // floats
 constexpr int kCloudStride = 6;     // floats
 constexpr int kCampfireStride = 3;  // floats
+// x,y,z,yaw,flapPhase,state,flockId
+constexpr int kBirdStride = 7; // floats
 
 constexpr int kFrameVillagersOffset = kFrameHeaderBytes;
 constexpr int kFrameAnimalsOffset =
     kFrameVillagersOffset + kFrameVillagerCap * kVillagerStride * 4;
 constexpr int kFrameParticlesOffset =
     kFrameAnimalsOffset + kFrameAnimalCap * kAnimalStride * 4;
-constexpr int kFrameCloudsOffset =
+constexpr int kFrameBirdsOffset =
     kFrameParticlesOffset + kFrameParticleCap * kParticleStride * 4;
+constexpr int kFrameCloudsOffset =
+    kFrameBirdsOffset + kFrameBirdCap * kBirdStride * 4;
 constexpr int kFrameCampfiresOffset =
     kFrameCloudsOffset + kFrameCloudCap * kCloudStride * 4;
 // Telemetry block appended after the campfire records (still inside the
 // existing 64 KiB frame packet, no layout shifts for existing fields).
 constexpr int kFrameTelemetryOffset =
     kFrameCampfiresOffset + kFrameCampfireCap * kCampfireStride * 4;
+// Free header slot for the live bird count (184 is falling-tree count).
+constexpr int kFrameBirdCountOffset = 188;
 enum TelemetrySlot : int {
     TEL_CHICKENS = 0,        // adult + juvenile chickens
     TEL_CHICKS = 1,          // juvenile chickens

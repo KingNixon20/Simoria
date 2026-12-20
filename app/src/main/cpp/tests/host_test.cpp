@@ -111,6 +111,60 @@ int main() {
     std::printf("trees: planted=%d after175s=%d\n", planted, tf.get<int32_t>(88));
     check(tf.get<int32_t>(88) > planted, "acorns germinate new trees");
 
+    // 3b) Birds spawn in flocks and stay inside the atmosphere dome.
+    {
+        Simulation birdSim(909ULL, 512, 96, 512, false);
+        birdSim.drainCommands();
+        FrameView bf;
+        bf.reload(birdSim);
+        int birds = bf.get<int32_t>(kFrameBirdCountOffset);
+        std::printf("birds: initial=%d\n", birds);
+        check(birds >= 3, "birds spawn in groups");
+        for (int i = 0; i < 400; ++i) birdSim.advance(0.05f); // 20s of flight
+        bf.reload(birdSim);
+        birds = bf.get<int32_t>(kFrameBirdCountOffset);
+        check(birds >= 3, "birds persist after flight");
+        const float span = 512.f;
+        const float rx = (512.f - 1.f) * 0.5f;
+        const float ry = span * kAtmosHeightFrac;
+        const float rz = rx;
+        const float cx = (512.f - 1.f) * 0.5f;
+        const float cz = cx;
+        int outside = 0;
+        int flockMask = 0;
+        int landed = 0;
+        for (int i = 0; i < birds; ++i) {
+            int o = kFrameBirdsOffset + i * kBirdStride * 4;
+            float x = bf.get<float>(o + 0);
+            float y = bf.get<float>(o + 4);
+            float z = bf.get<float>(o + 8);
+            float state = bf.get<float>(o + 20);
+            float flock = bf.get<float>(o + 24);
+            const float nx = (x - cx) / rx;
+            const float ny = y / ry;
+            const float nz = (z - cz) / rz;
+            // Small epsilon for float edge cases at the dome wall.
+            if (nx * nx + ny * ny + nz * nz > 1.02f) ++outside;
+            if (state == 2.f) ++landed; // BIRD_SIT
+            int fi = static_cast<int>(flock);
+            if (fi >= 0 && fi < 4) flockMask |= 1 << fi;
+        }
+        int flockGroups = 0;
+        for (int b = 0; b < 4; ++b) if (flockMask & (1 << b)) ++flockGroups;
+        std::printf("birds: after20s=%d outside=%d flocks=%d landed=%d\n",
+                    birds, outside, flockGroups, landed);
+        check(outside == 0, "birds stay inside the atmosphere");
+        check(flockGroups >= 2, "birds fly in multiple flocks");
+        // Save round-trip keeps the flock.
+        std::vector<uint8_t> bblob = birdSim.exportState();
+        Simulation birdSim2(1ULL, 512, 96, 512, false);
+        birdSim2.importState(bblob.data(), bblob.size());
+        FrameView bf2;
+        bf2.reload(birdSim2);
+        check(bf2.get<int32_t>(kFrameBirdCountOffset) == birds,
+              "birds round trip");
+    }
+
     // 4) Async worker thread runs without deadlocks.
     {
         Simulation asyncSim(42ULL, 512, 96, 512, true);

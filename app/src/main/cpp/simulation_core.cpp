@@ -508,6 +508,9 @@ void Simulation::generateTerrainApply(
     spCount_ = 0;
     fallingCount_ = 0;
     cfCount_ = 0;
+    clCount_ = 0;
+    ffCount_ = 0;
+    brCount_ = 0;
     spileCount_ = 0;
     barnCount_ = 0;
     houseCount_ = 0;
@@ -612,6 +615,7 @@ void Simulation::resetLocked(uint64_t seed, int sx, int sy, int sz, int waterLev
     cfCount_ = 0;
     clCount_ = 0;
     ffCount_ = 0;
+    brCount_ = 0;
     spileCount_ = 0;
     barnCount_ = 0;
     houseCount_ = 0;

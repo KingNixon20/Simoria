@@ -15,11 +15,13 @@ import kotlin.math.sqrt
  * (analytic AABBs in free-render world space) and the voxel map (a DDA
  * walk through the block grid).
  *
- * Clouds, the atmosphere dome and entity meshes are deliberately NOT
- * blockers, so the camera sails through them cleanly. Water and ground
- * cover (grass, flowers, bushes) are not blockers either: the pivot sits
- * on the terrain surface, where those blocks start, so counting them would
- * collapse the arm to nothing at low pitch.
+ * Deliberately NOT blockers, so the camera sails through them cleanly:
+ * clouds and the atmosphere dome (entity/shader meshes, never raycast
+ * here), water, ground cover, and whole trees (canopy leaves + trunk
+ * wood + felled logs). Buildings, rocks and open terrain still stop the
+ * arm. The pivot hovers just above the terrain surface (see
+ * SceneRenderer.PIVOT_HOVER_VOXELS) so low props near the look-at cannot
+ * collapse the arm while orbiting.
  */
 class CameraCollision {
 
@@ -244,22 +246,14 @@ class CameraCollision {
         return blocksCamera(world.getBlock(x, y, z))
     }
 
-    private fun blocksCamera(b: BlockType): Boolean {
-        if (!b.isSolid) return false // air + water: the camera sails through
-        if (b.isFoliage && b !in TREE_LEAVES) return false // ground cover
-        return true
-    }
-
-    companion object {
-        /** Canopies block; grass, flowers, berries, bushes and reeds do not. */
-        private val TREE_LEAVES = setOf(
-            BlockType.LEAVES_PINE,
-            BlockType.LEAVES_OLIVE,
-            BlockType.LEAVES_AMBER,
-            BlockType.LEAVES_OAK,
-            BlockType.LEAVES_OAK_LIGHT,
-            BlockType.LEAVES_OLIVE_LIGHT,
-            BlockType.LEAVES_AMBER_LIGHT
-        )
+    private fun blocksCamera(b: BlockType): Boolean = when {
+        // Air and water: the camera sails through.
+        !b.isSolid -> false
+        // Ground cover and tree canopies (all isFoliage leaves/bushes).
+        b.isFoliage -> false
+        // Trunks and felled logs — whole trees are pass-through, not colliders.
+        b == BlockType.WOOD || b == BlockType.WOOD_DARK || b == BlockType.LOG -> false
+        // Terrain, rocks, buildings (hut/barn/keep walls, roofs, …).
+        else -> true
     }
 }

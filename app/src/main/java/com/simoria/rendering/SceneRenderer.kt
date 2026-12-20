@@ -74,6 +74,16 @@ class SceneRenderer(
         /** Island span in free-camera world units (NON-AR mode). */
         const val FREE_ISLAND_SIZE = 1.7f
 
+        /**
+         * Orbit pivot hover above the terrain surface, in voxels. Low props
+         * (rock mounds are 1–3 tall, plus stockpiles/campfires) sit right on
+         * the ground; starting the spring arm at the surface made every one
+         * of them near the look-at snap the arm in and out while orbiting.
+         * Hovering clears those without swallowing trunks or walls, which
+         * still rise well past this height and keep blocking.
+         */
+        private const val PIVOT_HOVER_VOXELS = 16f
+
         /** Camera background is the live feed only — never a skybox/mesh. */
         private const val DRAW_WORLD_ONLY_WHEN_PLACED = true
 
@@ -643,7 +653,8 @@ class SceneRenderer(
         ensureWaterFieldTexture()
         buildTableMeshes()
         // Free camera spring arm: pull the eye in before it would enter the
-        // table or the map. Clouds, atmosphere and entities are not blockers.
+        // table or solid map geometry. Clouds, atmosphere and whole trees
+        // (canopy + trunk) are pass-through, never blockers.
         freeCam?.springArm = { px, py, pz, ex, ey, ez, desired ->
             camCollision.firstHit(sim.world, px, py, pz, ex, ey, ez, desired)
         }
@@ -1271,9 +1282,12 @@ class SceneRenderer(
     }
 
     /**
-     * Keep the free camera's orbit target at the terrain surface under its
-     * XZ position, so zooming in focuses on the landscape instead of air.
-     * Props (trees, huts, entities) are skipped to avoid vertical pops.
+     * Keep the free camera's orbit target hovered [PIVOT_HOVER_VOXELS] above
+     * the terrain surface under its XZ position, so zooming in focuses on the
+     * landscape instead of air — and so the spring-arm origin clears low
+     * props near the look-at (they no longer snap the arm while orbiting).
+     * Tall geometry (trees, huts) is still found by the arm past the hover.
+     * Props are skipped when sampling the surface to avoid vertical pops.
      */
     private fun followFreeCameraTarget(cam: FreeCameraController) {
         val w = sim.world
@@ -1290,7 +1304,7 @@ class SceneRenderer(
             }
             y--
         }
-        cam.followSurfaceHeight(surfaceY)
+        cam.followSurfaceHeight(surfaceY + PIVOT_HOVER_VOXELS * s)
     }
 
     /**
@@ -2948,12 +2962,15 @@ class SceneRenderer(
                 camBaseline * preset.entityCullDistanceRatio,
                 islandSpan * 1.6f
             )
+            val birds = ArrayList<EcosystemSimulation.Bird>(sim.birdCount)
+            for (i in 0 until sim.birdCount) birds.add(sim.birdAt(i))
             val mesh = entityRenderer.buildEntityMesh(
                 villagers = snap.villagers,
                 animals = snap.animals,
                 fallingTrees = snap.fallingTrees,
                 particles = snap.particles,
                 campfires = snap.campfires,
+                birds = birds,
                 camX = camLocalX,
                 camY = camLocalY,
                 camZ = camLocalZ,

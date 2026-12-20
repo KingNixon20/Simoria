@@ -366,6 +366,21 @@ void Simulation::publishFrame() {
     }
     putI32(buf, 80, cWritten);
 
+    // --- Birds -----------------------------------------------------------
+    int bWritten = 0;
+    for (int i = 0; i < brCount_ && bWritten < kFrameBirdCap; ++i) {
+        int o = kFrameBirdsOffset + bWritten * kBirdStride * 4;
+        putF32(buf, o + 0, brX_[i]);
+        putF32(buf, o + 4, brY_[i]);
+        putF32(buf, o + 8, brZ_[i]);
+        putF32(buf, o + 12, brYaw_[i]);
+        putF32(buf, o + 16, brFlap_[i]);
+        putF32(buf, o + 20, static_cast<float>(brState_[i]));
+        putF32(buf, o + 24, static_cast<float>(brFlock_[i]));
+        ++bWritten;
+    }
+    putI32(buf, kFrameBirdCountOffset, bWritten);
+
     // --- Campfires -------------------------------------------------------
     int cfWritten = 0;
     for (int i = 0; i < cfCount_ && cfWritten < kFrameCampfireCap; ++i) {
@@ -730,6 +745,24 @@ std::vector<uint8_t> Simulation::exportState() {
     for (int i = 0; i < barnCount_; ++i) {
         writeVal(out, barnRock_[i]); writeVal(out, barnOre_[i]);
     }
+    // --- trailing: birds (absent on older v4 blobs → import leaves 0) ---
+    n = brCount_;
+    writeVal(out, n);
+    for (int i = 0; i < brCount_; ++i) {
+        writeVal(out, brX_[i]); writeVal(out, brY_[i]); writeVal(out, brZ_[i]);
+        writeVal(out, brVx_[i]); writeVal(out, brVy_[i]); writeVal(out, brVz_[i]);
+        writeVal(out, brYaw_[i]); writeVal(out, brFlap_[i]); writeVal(out, brTimer_[i]);
+        uint8_t st = brState_[i];
+        writeVal(out, st);
+        int8_t fl = brFlock_[i];
+        writeVal(out, fl);
+    }
+    for (int f = 0; f < kBirdFlockCount; ++f) {
+        writeVal(out, flockAnchorX_[f]);
+        writeVal(out, flockAnchorY_[f]);
+        writeVal(out, flockAnchorZ_[f]);
+    }
+    writeVal(out, brRng_.exportState());
     return out;
 }
 
@@ -839,6 +872,7 @@ void Simulation::importState(const uint8_t* data, size_t len) {
     cfCount_ = 0;
     clCount_ = 0;
     ffCount_ = 0;
+    brCount_ = 0;
     spileCount_ = 0;
     barnCount_ = 0;
     houseCount_ = 0;
@@ -1144,6 +1178,32 @@ void Simulation::importState(const uint8_t* data, size_t len) {
                 readVal(p, end, barnRock_[i]); readVal(p, end, barnOre_[i]);
             }
         }
+    }
+
+    // Trailing birds: optional on older saves (read fails → count stays 0).
+    brCount_ = 0;
+    if (readVal(p, end, n)) {
+        if (n < 0) n = 0;
+        if (n > kMaxBirds) n = kMaxBirds;
+        for (int i = 0; i < n; ++i) {
+            readVal(p, end, brX_[i]); readVal(p, end, brY_[i]); readVal(p, end, brZ_[i]);
+            readVal(p, end, brVx_[i]); readVal(p, end, brVy_[i]); readVal(p, end, brVz_[i]);
+            readVal(p, end, brYaw_[i]); readVal(p, end, brFlap_[i]); readVal(p, end, brTimer_[i]);
+            uint8_t st = 0;
+            readVal(p, end, st);
+            brState_[i] = st;
+            int8_t fl = 0;
+            readVal(p, end, fl);
+            brFlock_[i] = fl;
+            brCount_ = i + 1;
+        }
+        for (int f = 0; f < kBirdFlockCount; ++f) {
+            if (!readVal(p, end, flockAnchorX_[f])) break;
+            readVal(p, end, flockAnchorY_[f]);
+            readVal(p, end, flockAnchorZ_[f]);
+        }
+        uint64_t brng = 0;
+        if (readVal(p, end, brng)) brRng_.importState(brng);
     }
 
     world_.rebuildMapsFromChunks();

@@ -7,8 +7,10 @@ import org.junit.Assert.assertEquals
 import org.junit.Test
 
 /**
- * Spring-arm ray casts: the arm must stop at the table and the map, and
- * must sail through water / ground cover / empty sky.
+ * Spring-arm ray casts: the arm must stop at the table, terrain and
+ * buildings, and must sail through water, ground cover, whole trees
+ * (canopy + trunk), and empty sky. Clouds and the atmosphere dome are
+ * never raycast — they are entity/shader meshes outside this class.
  */
 class CameraCollisionTest {
 
@@ -57,16 +59,36 @@ class CameraCollisionTest {
     }
 
     @Test
-    fun groundCoverIsPassableButTreeCanopyIsNot() {
+    fun groundCoverAndWholeTreesArePassThrough() {
         val grass = ground()
         grass.setBlock(10, 4, 10, BlockType.TALL_GRASS)
         val hitGrass = collision().firstHit(grass, 10f, 10f, 10f, 10f, 0f, 10f, 10f)
         assertEquals(6f, hitGrass, 1e-4f) // sails over the grass, stops on stone
 
+        // Canopy leaf and trunk wood must not stop the arm either — the
+        // camera clips through whole trees (clouds/atmo are never raycast).
         val leaves = ground()
         leaves.setBlock(10, 4, 10, BlockType.LEAVES_OAK)
         val hitLeaves = collision().firstHit(leaves, 10f, 10f, 10f, 10f, 0f, 10f, 10f)
-        assertEquals(5f, hitLeaves, 1e-4f) // canopy cell at y = 4 blocks first
+        assertEquals(6f, hitLeaves, 1e-4f)
+
+        val trunk = ground()
+        trunk.setBlock(10, 4, 10, BlockType.WOOD)
+        trunk.setBlock(10, 5, 10, BlockType.WOOD_DARK)
+        val hitTrunk = collision().firstHit(trunk, 10f, 10f, 10f, 10f, 0f, 10f, 10f)
+        assertEquals(6f, hitTrunk, 1e-4f)
+    }
+
+    @Test
+    fun buildingWallsStillStopTheArm() {
+        val w = ground()
+        // HUT_WALL in the air cells above the stone (y = 0..3). A downward
+        // ray from y = 20 first enters the upper wall cell (y = 5) at the
+        // plane y = 6 → arm length 14.
+        w.setBlock(10, 4, 10, BlockType.HUT_WALL)
+        w.setBlock(10, 5, 10, BlockType.HUT_WALL)
+        val hit = collision().firstHit(w, 10f, 20f, 10f, 10f, 0f, 10f, 20f)
+        assertEquals(14f, hit, 1e-4f)
     }
 
     @Test

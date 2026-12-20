@@ -1850,6 +1850,10 @@ void Simulation::placeCampfireCluster(int fx, int baseY, int fz) {
 void Simulation::spawnAmbience() {
     clCount_ = 0;
     ffCount_ = 0;
+    brCount_ = 0;
+    // Seed the bird RNG from the main stream WITHOUT advancing it, so the
+    // rest of the sim's RNG sequence matches pre-bird builds (host tests).
+    brRng_.importState(rng_.exportState() ^ 0x00C0FFEE5EEDULL);
     int sx = world_.sizeX(), sy = world_.sizeY(), sz = world_.sizeZ();
     const float maxSpan = static_cast<float>(std::max(sx, sz));
     for (int i = 0; i < 12 && clCount_ < kMaxClouds; ++i) {
@@ -1859,8 +1863,9 @@ void Simulation::spawnAmbience() {
         // Varied altitudes, floating well above the tallest peaks (scale-invariant
         // relative to the map span so they read high above any map shape).
         clY_[ci] = maxSpan * (0.075f + rng_.nextFloat() * 0.060f);
-        // Larger puffs (~+60%) relative to the map footprint.
-        clScale_[ci] = maxSpan * (0.032f + rng_.nextFloat() * 0.022f);
+        // Slightly larger puffs (~+18% over the previous 0.032..0.054 band)
+        // relative to the map footprint; the mesh also rounds the lobes more.
+        clScale_[ci] = maxSpan * (0.038f + rng_.nextFloat() * 0.026f);
         clSpeed_[ci] = 4.f + rng_.nextFloat() * 5.f;
         clSeed_[ci] = rng_.nextFloat() * 100.f;
     }
@@ -1876,6 +1881,277 @@ void Simulation::spawnAmbience() {
         ffZ_[fi] = fz;
         ffPhase_[fi] = rng_.nextFloat() * 6.28f;
         ffSpeed_[fi] = 0.4f + rng_.nextFloat() * 0.8f;
+    }
+    spawnBirds();
+}
+
+// ---------------------------------------------------------------------------
+// Birds — flock inside the atmosphere dome, occasional landing
+// ---------------------------------------------------------------------------
+
+float Simulation::atmosphereCeilingY(float x, float z) const {
+    const float sx = static_cast<float>(world_.sizeX());
+    const float sz = static_cast<float>(world_.sizeZ());
+    const float span = std::max(sx, sz);
+    const float rx = (sx - 1.f) * 0.5f;
+    const float ry = span * kAtmosHeightFrac;
+    const float rz = (sz - 1.f) * 0.5f;
+    const float cx = world_.centerX();
+    const float cz = world_.centerZ();
+    const float nx = (x - cx) / std::max(1.f, rx);
+    const float nz = (z - cz) / std::max(1.f, rz);
+    const float horiz = nx * nx + nz * nz;
+    if (horiz >= 1.f) return 0.f;
+    return ry * std::sqrt(1.f - horiz);
+}
+
+bool Simulation::inAtmosphere(float x, float y, float z) const {
+    if (y < 1.f) return false;
+    const float ceiling = atmosphereCeilingY(x, z);
+    return ceiling > 1.f && y <= ceiling;
+}
+
+void Simulation::spawnBirds() {
+    brCount_ = 0;
+    int sx = world_.sizeX(), sz = world_.sizeZ();
+    const float cx = world_.centerX();
+    const float cz = world_.centerZ();
+    // Three to four flocks of 3–5 birds, usually grouped.
+    const int flocks = 3 + brRng_.nextInt(2);
+    for (int f = 0; f < kBirdFlockCount; ++f) {
+        float ang = brRng_.nextFloat() * 6.2831855f;
+        float rad = std::min(sx, sz) * (0.12f + brRng_.nextFloat() * 0.28f);
+        flockAnchorX_[f] = cx + std::cos(ang) * rad;
+        flockAnchorZ_[f] = cz + std::sin(ang) * rad;
+        float ceil = atmosphereCeilingY(flockAnchorX_[f], flockAnchorZ_[f]);
+        int ix = std::max(0, std::min(sx - 1, static_cast<int>(flockAnchorX_[f])));
+        int iz = std::max(0, std::min(sz - 1, static_cast<int>(flockAnchorZ_[f])));
+        float ground = world_.walkSurfaceY(ix, iz);
+        float mid = ground + (ceil - ground) * (0.35f + brRng_.nextFloat() * 0.25f);
+        flockAnchorY_[f] = std::max(ground + 8.f, std::min(ceil - 6.f, mid));
+    }
+    for (int f = 0; f < flocks && brCount_ < kMaxBirds; ++f) {
+        int group = 3 + brRng_.nextInt(3); // 3–5 birds per flock
+        for (int g = 0; g < group && brCount_ < kMaxBirds; ++g) {
+            int i = brCount_++;
+            float spread = 4.f + g * 2.5f + brRng_.nextFloat() * 3.f;
+            float a = brRng_.nextFloat() * 6.2831855f;
+            brX_[i] = flockAnchorX_[f] + std::cos(a) * spread;
+            brZ_[i] = flockAnchorZ_[f] + std::sin(a) * spread;
+            brY_[i] = flockAnchorY_[f] + (brRng_.nextFloat() - 0.5f) * 6.f;
+            float speed = 10.f + brRng_.nextFloat() * 6.f;
+            brVx_[i] = std::cos(a + 1.57f) * speed;
+            brVz_[i] = std::sin(a + 1.57f) * speed;
+            brVy_[i] = 0.f;
+            brYaw_[i] = a;
+            brFlap_[i] = brRng_.nextFloat() * 6.28f;
+            brTimer_[i] = 8.f + brRng_.nextFloat() * 25.f; // time until first landing try
+            brState_[i] = BIRD_FLY;
+            brFlock_[i] = static_cast<int8_t>(f);
+            // Keep the spawn inside the dome.
+            if (!inAtmosphere(brX_[i], brY_[i], brZ_[i])) {
+                brX_[i] = flockAnchorX_[f];
+                brZ_[i] = flockAnchorZ_[f];
+                brY_[i] = flockAnchorY_[f];
+            }
+        }
+    }
+}
+
+void Simulation::updateBirds(float dt) {
+    if (brCount_ <= 0) return;
+    int sx = world_.sizeX(), sz = world_.sizeZ();
+    const float cx = world_.centerX();
+    const float cz = world_.centerZ();
+
+    // Drift flock anchors slowly so groups roam the map without leaving the dome.
+    for (int f = 0; f < kBirdFlockCount; ++f) {
+        float t = static_cast<float>(tick_) * 0.002f + f * 1.7f;
+        float rad = std::min(sx, sz) * (0.18f + 0.12f * std::sin(t * 0.37f + f));
+        float ang = t * (0.15f + f * 0.03f);
+        float ax = cx + std::cos(ang) * rad;
+        float az = cz + std::sin(ang * 0.9f) * rad;
+        float ceil = atmosphereCeilingY(ax, az);
+        int ix = std::max(0, std::min(sx - 1, static_cast<int>(ax)));
+        int iz = std::max(0, std::min(sz - 1, static_cast<int>(az)));
+        float ground = world_.walkSurfaceY(ix, iz);
+        float ay = ground + (std::max(ground + 10.f, ceil - 8.f) - ground) * 0.45f;
+        flockAnchorX_[f] += (ax - flockAnchorX_[f]) * std::min(1.f, dt * 0.4f);
+        flockAnchorZ_[f] += (az - flockAnchorZ_[f]) * std::min(1.f, dt * 0.4f);
+        flockAnchorY_[f] += (ay - flockAnchorY_[f]) * std::min(1.f, dt * 0.3f);
+    }
+
+    // Per-flock centroid / heading of birds currently airborne.
+    float cenX[kBirdFlockCount], cenY[kBirdFlockCount], cenZ[kBirdFlockCount];
+    float avgVx[kBirdFlockCount], avgVy[kBirdFlockCount], avgVz[kBirdFlockCount];
+    int cenN[kBirdFlockCount];
+    for (int f = 0; f < kBirdFlockCount; ++f) {
+        cenX[f] = cenY[f] = cenZ[f] = 0.f;
+        avgVx[f] = avgVy[f] = avgVz[f] = 0.f;
+        cenN[f] = 0;
+    }
+    for (int i = 0; i < brCount_; ++i) {
+        if (brState_[i] != BIRD_FLY) continue;
+        int f = brFlock_[i];
+        if (f < 0 || f >= kBirdFlockCount) continue;
+        cenX[f] += brX_[i]; cenY[f] += brY_[i]; cenZ[f] += brZ_[i];
+        avgVx[f] += brVx_[i]; avgVy[f] += brVy_[i]; avgVz[f] += brVz_[i];
+        ++cenN[f];
+    }
+    for (int f = 0; f < kBirdFlockCount; ++f) {
+        if (cenN[f] > 0) {
+            float inv = 1.f / static_cast<float>(cenN[f]);
+            cenX[f] *= inv; cenY[f] *= inv; cenZ[f] *= inv;
+            avgVx[f] *= inv; avgVy[f] *= inv; avgVz[f] *= inv;
+        } else {
+            cenX[f] = flockAnchorX_[f];
+            cenY[f] = flockAnchorY_[f];
+            cenZ[f] = flockAnchorZ_[f];
+            avgVx[f] = avgVy[f] = avgVz[f] = 0.f;
+        }
+    }
+
+    for (int i = 0; i < brCount_; ++i) {
+        int f = brFlock_[i];
+        if (f < 0 || f >= kBirdFlockCount) f = 0;
+        int ix = std::max(0, std::min(sx - 1, static_cast<int>(brX_[i])));
+        int iz = std::max(0, std::min(sz - 1, static_cast<int>(brZ_[i])));
+        float ground = world_.walkSurfaceY(ix, iz);
+        float ceil = atmosphereCeilingY(brX_[i], brZ_[i]);
+        float minY = ground + 2.f;
+        float maxY = ceil > minY + 4.f ? ceil - 3.f : minY + 4.f;
+
+        brFlap_[i] += dt * (brState_[i] == BIRD_FLY ? 9.f : 3.f);
+        brTimer_[i] -= dt;
+
+        if (brState_[i] == BIRD_FLY) {
+            // Steer: wander anchor + cohesion + mild alignment + separation.
+            float tx = flockAnchorX_[f] + std::sin(brFlap_[i] * 0.15f + i) * 10.f;
+            float ty = flockAnchorY_[f] + std::sin(brFlap_[i] * 0.2f + i * 0.7f) * 4.f;
+            float tz = flockAnchorZ_[f] + std::cos(brFlap_[i] * 0.13f + i) * 10.f;
+            float dx = (tx - brX_[i]) + (cenX[f] - brX_[i]) * 0.55f;
+            float dy = (ty - brY_[i]) * 0.7f + (cenY[f] - brY_[i]) * 0.35f;
+            float dz = (tz - brZ_[i]) + (cenZ[f] - brZ_[i]) * 0.55f;
+            // Alignment with flock heading.
+            dx += (avgVx[f] - brVx_[i]) * 0.25f;
+            dy += (avgVy[f] - brVy_[i]) * 0.2f;
+            dz += (avgVz[f] - brVz_[i]) * 0.25f;
+            // Separation from flock-mates.
+            for (int j = 0; j < brCount_; ++j) {
+                if (j == i || brFlock_[j] != brFlock_[i]) continue;
+                float sxo = brX_[i] - brX_[j];
+                float syo = brY_[i] - brY_[j];
+                float szo = brZ_[i] - brZ_[j];
+                float d2 = sxo * sxo + syo * syo + szo * szo;
+                if (d2 < 36.f && d2 > 0.01f) {
+                    float inv = 1.f / std::sqrt(d2);
+                    dx += sxo * inv * 8.f;
+                    dy += syo * inv * 5.f;
+                    dz += szo * inv * 8.f;
+                }
+            }
+            // Containment: pull back inside the atmosphere dome + altitude band.
+            float ceilHere = atmosphereCeilingY(brX_[i], brZ_[i]);
+            if (ceilHere < 8.f || brY_[i] > ceilHere - 2.f || brY_[i] < minY) {
+                dx += (cx - brX_[i]) * 0.15f;
+                dz += (cz - brZ_[i]) * 0.15f;
+                dy += ((minY + maxY) * 0.5f - brY_[i]) * 0.4f;
+            }
+            // Hard clamp if somehow outside.
+            if (!inAtmosphere(brX_[i], brY_[i], brZ_[i])) {
+                brX_[i] = cx + (brX_[i] - cx) * 0.92f;
+                brZ_[i] = cz + (brZ_[i] - cz) * 0.92f;
+                if (brY_[i] > maxY) brY_[i] = maxY;
+                if (brY_[i] < minY) brY_[i] = minY;
+            }
+
+            float dl = std::sqrt(dx * dx + dy * dy + dz * dz);
+            if (dl > 1e-3f) {
+                float speed = 12.f + (i % 5) * 1.2f;
+                float desVx = dx / dl * speed;
+                float desVy = dy / dl * speed * 0.55f;
+                float desVz = dz / dl * speed;
+                float k = std::min(1.f, dt * 1.8f);
+                brVx_[i] += (desVx - brVx_[i]) * k;
+                brVy_[i] += (desVy - brVy_[i]) * k;
+                brVz_[i] += (desVz - brVz_[i]) * k;
+            }
+            brX_[i] += brVx_[i] * dt;
+            brY_[i] += brVy_[i] * dt;
+            brZ_[i] += brVz_[i] * dt;
+            // Final atmosphere + ground guards every step.
+            if (brY_[i] < minY) { brY_[i] = minY; brVy_[i] = std::fabs(brVy_[i]) * 0.5f; }
+            if (brY_[i] > maxY) { brY_[i] = maxY; brVy_[i] = -std::fabs(brVy_[i]) * 0.5f; }
+            if (!inAtmosphere(brX_[i], brY_[i], brZ_[i])) {
+                brX_[i] += (cx - brX_[i]) * 0.08f;
+                brZ_[i] += (cz - brZ_[i]) * 0.08f;
+                float c2 = atmosphereCeilingY(brX_[i], brZ_[i]);
+                if (brY_[i] > c2 - 2.f) brY_[i] = std::max(minY, c2 - 2.f);
+            }
+
+            float sp = std::sqrt(brVx_[i] * brVx_[i] + brVz_[i] * brVz_[i]);
+            if (sp > 0.5f) brYaw_[i] = std::atan2(brVx_[i], brVz_[i]);
+
+            // Occasional landing attempt (usually only a few at a time).
+            if (brTimer_[i] <= 0.f) {
+                brTimer_[i] = 18.f + brRng_.nextFloat() * 30.f;
+                // ~35% of expiries actually land so most birds stay airborne.
+                if (brRng_.nextFloat() < 0.35f && brY_[i] > ground + 6.f) {
+                    brState_[i] = BIRD_LAND;
+                    brVx_[i] *= 0.3f;
+                    brVz_[i] *= 0.3f;
+                }
+            }
+        } else if (brState_[i] == BIRD_LAND) {
+            float targetY = ground + 1.f;
+            brX_[i] += brVx_[i] * dt * 0.5f;
+            brZ_[i] += brVz_[i] * dt * 0.5f;
+            brY_[i] += (targetY - brY_[i]) * std::min(1.f, dt * 2.5f);
+            brVy_[i] = 0.f;
+            if (brY_[i] <= targetY + 0.35f) {
+                brY_[i] = targetY;
+                brVx_[i] = brVy_[i] = brVz_[i] = 0.f;
+                brState_[i] = BIRD_SIT;
+                brTimer_[i] = 4.f + brRng_.nextFloat() * 8.f;
+            }
+            if (!inAtmosphere(brX_[i], std::max(brY_[i], 1.f), brZ_[i]) &&
+                ceil < 4.f) {
+                // Landed outside the dome footprint — take off again.
+                brState_[i] = BIRD_TAKEOFF;
+                brTimer_[i] = 2.f;
+            }
+        } else if (brState_[i] == BIRD_SIT) {
+            brY_[i] = ground + 1.f;
+            brVx_[i] = brVy_[i] = brVz_[i] = 0.f;
+            if (brTimer_[i] <= 0.f) {
+                brState_[i] = BIRD_TAKEOFF;
+                brTimer_[i] = 2.5f;
+                brVy_[i] = 6.f;
+            }
+        } else { // BIRD_TAKEOFF
+            float climb = std::min(maxY, flockAnchorY_[f]);
+            brY_[i] += (climb - brY_[i]) * std::min(1.f, dt * 1.6f) + 4.f * dt;
+            // Drift back toward the flock.
+            brX_[i] += (flockAnchorX_[f] - brX_[i]) * dt * 0.8f;
+            brZ_[i] += (flockAnchorZ_[f] - brZ_[i]) * dt * 0.8f;
+            brVx_[i] = (flockAnchorX_[f] - brX_[i]) * 0.4f;
+            brVz_[i] = (flockAnchorZ_[f] - brZ_[i]) * 0.4f;
+            brVy_[i] = 4.f;
+            if (brY_[i] >= climb - 2.f || brTimer_[i] <= 0.f) {
+                brState_[i] = BIRD_FLY;
+                brTimer_[i] = 15.f + brRng_.nextFloat() * 35.f;
+                float a = brRng_.nextFloat() * 6.28f;
+                brVx_[i] = std::cos(a) * 12.f;
+                brVz_[i] = std::sin(a) * 12.f;
+                brVy_[i] = 1.f;
+            }
+            if (!inAtmosphere(brX_[i], brY_[i], brZ_[i])) {
+                brX_[i] += (cx - brX_[i]) * 0.1f;
+                brZ_[i] += (cz - brZ_[i]) * 0.1f;
+                float c2 = atmosphereCeilingY(brX_[i], brZ_[i]);
+                if (c2 > minY + 2.f) brY_[i] = std::min(brY_[i], c2 - 2.f);
+            }
+        }
     }
 }
 
@@ -3962,7 +4238,7 @@ void Simulation::tickOnce(float dt) {
     // bordering exposed dirt column (staggered budget per AI tick).
     processGrassSpread(192);
 
-    // Clouds + fireflies ambience.
+    // Clouds + fireflies + birds ambience.
     int sx = world_.sizeX(), sz = world_.sizeZ();
     for (int i = 0; i < clCount_; ++i) {
         clX_[i] += clSpeed_[i] * dt;
@@ -3981,6 +4257,7 @@ void Simulation::tickOnce(float dt) {
             ffY_[i] = ground + (0.8f + rng_.nextFloat() * 1.2f) * kObjectRangeScale;
         }
     }
+    updateBirds(dt);
 
     captureSnapshot();
     auto total = std::chrono::steady_clock::now();

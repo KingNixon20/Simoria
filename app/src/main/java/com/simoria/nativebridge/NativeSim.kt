@@ -22,9 +22,12 @@ object NativeSim {
     const val ANIMAL_STRIDE_FLOATS = 12
     const val PARTICLES_OFFSET = 18624
     const val PARTICLE_STRIDE_FLOATS = 8
-    const val CLOUDS_OFFSET = 63424
+    // Must match sim_types.h: particles trimmed to 1300, then birds, clouds…
+    const val BIRDS_OFFSET = 60224
+    const val BIRD_STRIDE_FLOATS = 7
+    const val CLOUDS_OFFSET = 61568
     const val CLOUD_STRIDE_FLOATS = 6
-    const val CAMPFIRES_OFFSET = 63808
+    const val CAMPFIRES_OFFSET = 61952
     const val CAMPFIRE_STRIDE_FLOATS = 3
 
     const val DIRTY_ENTRY_BYTES = 8 + 8192
@@ -78,8 +81,9 @@ object NativeSim {
     const val H_MATE_CHECKS = 176
     const val H_STOCKPILES = 180
     const val H_FALLING = 184
+    const val H_BIRDS = 188
     // Ecology telemetry block appended after campfires (int32 slots).
-    const val TELEMETRY_OFFSET = 64576
+    const val TELEMETRY_OFFSET = 62720
     const val H_CHICKENS = 0
     const val H_CHICKS = 1
     const val H_EGGS = 2

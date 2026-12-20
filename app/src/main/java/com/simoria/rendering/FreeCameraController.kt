@@ -101,7 +101,11 @@ class FreeCameraController {
             .coerceIn(-MAX_PAN, MAX_PAN)
     }
 
-    /** Keep the orbit target glued to the terrain surface under it. */
+    /**
+     * Keep the orbit target glued to [worldY] (the renderer passes the
+     * terrain surface plus a hover clearance so low props near the look-at
+     * never collapse the spring arm).
+     */
     fun followSurfaceHeight(worldY: Float) {
         if (!targetHeightInit) {
             targetY = worldY
