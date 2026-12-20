@@ -469,6 +469,14 @@ class VoxelEntityRenderer {
             addChicken(ctx, body, bodyDark, leg, head, a)
             return
         }
+        if (a.kind == AnimalKind.COW) {
+            addCow(ctx, body, bodyDark, leg, head, a)
+            return
+        }
+        if (a.kind == AnimalKind.PIG) {
+            addPig(ctx, body, bodyDark, leg, head, a)
+            return
+        }
 
         val len = anBodyLen[k]
         val bh = anBodyH[k]
@@ -508,13 +516,6 @@ class VoxelEntityRenderer {
             put(0f, bodyBase + bh * 0.82f, 0f, bw * 1.12f, bh * 0.42f, len * 1.04f, whiteColor)
             put(0f, bodyBase + bh * 0.35f, 0.02f, bw * 1.06f, bh * 0.30f, len * 0.96f, body)
         }
-        if (k == AnimalKind.COW.ordinal) {
-            // Dark spots on flanks/back.
-            put(bw * 0.48f, bodyMidY + 0.2f, 0.55f, 0.22f, bh * 0.55f, 1.25f, darkColor)
-            put(-bw * 0.48f, bodyMidY - 0.1f, -0.75f, 0.22f, bh * 0.60f, 1.45f, darkColor)
-            put(0.35f, bodyTopY - 0.1f, -0.55f, 1.0f, 0.24f, 1.2f, darkColor)
-            put(0f, bodyBase - 0.25f, -len * 0.22f, 0.62f, 0.52f, 0.86f, pinkColor) // udder
-        }
         if (k == AnimalKind.WOLF.ordinal) {
             put(0f, bodyTopY - 0.05f, -0.2f, bw * 0.62f, 0.26f, len * 0.78f, greyColor)
         }
@@ -550,20 +551,16 @@ class VoxelEntityRenderer {
         } else if (neckLen > 0.15f) {
             put(0f, bodyTopY + neckLen * 0.42f, neckZ, bw * 0.56f, neckLen * 0.95f, 0.78f, body)
         }
-        val headW = if (k == AnimalKind.COW.ordinal) 1.35f else 1.18f
-        val headH = if (k == AnimalKind.COW.ordinal) 1.25f else 1.12f
-        val headL = if (k == AnimalKind.COW.ordinal) 1.55f else 1.32f
+        val headW = 1.18f
+        val headH = 1.12f
+        val headL = 1.32f
         put(0f, headY, headZ, headW, headH, headL, head)
         // Snout/muzzle forward
         val muzzleW = when (k) {
-            AnimalKind.PIG.ordinal -> 0.92f
-            AnimalKind.COW.ordinal -> 1.08f
             AnimalKind.RABBIT.ordinal -> 0.62f
             else -> 0.78f
         }
         val muzzleColor = when (k) {
-            AnimalKind.PIG.ordinal -> pinkColor
-            AnimalKind.COW.ordinal -> pinkColor
             AnimalKind.FOX.ordinal -> whiteColor
             AnimalKind.WOLF.ordinal -> greyColor
             else -> bodyDark
@@ -581,22 +578,6 @@ class VoxelEntityRenderer {
                 put(-headW * 0.62f, headY + 0.22f, headZ - 0.1f, 0.52f, 0.26f, 0.42f, head)
                 put(headW * 0.62f, headY + 0.22f, headZ - 0.1f, 0.52f, 0.26f, 0.42f, head)
                 put(0f, bodyTopY + 0.08f, backZ - 0.25f, 0.72f, 0.72f, 0.72f, whiteColor)
-            }
-            AnimalKind.COW -> {
-                put(-headW * 0.42f, headY + headH * 0.62f, headZ - 0.05f, 0.26f, 0.62f, 0.26f, hornColor)
-                put(headW * 0.42f, headY + headH * 0.62f, headZ - 0.05f, 0.26f, 0.62f, 0.26f, hornColor)
-                put(-headW * 0.72f, headY + 0.1f, headZ - 0.1f, 0.46f, 0.24f, 0.48f, head)
-                put(headW * 0.72f, headY + 0.1f, headZ - 0.1f, 0.46f, 0.24f, 0.48f, head)
-                put(0f, bodyMidY + 0.25f, backZ - 0.55f, 0.28f, 0.30f, 1.15f, leg)
-                put(0f, bodyMidY - 0.25f, backZ - 1.25f, 0.42f, 0.52f, 0.42f, darkColor) // tuft
-            }
-            AnimalKind.PIG -> {
-                // Snout disc + ears + curly tail.
-                put(0f, headY - headH * 0.10f, headZ + headL * 0.55f + 0.36f, 0.72f, 0.54f, 0.22f, bodyDark)
-                put(-headW * 0.5f, headY + headH * 0.55f, headZ, 0.44f, 0.38f, 0.24f, head)
-                put(headW * 0.5f, headY + headH * 0.55f, headZ, 0.44f, 0.38f, 0.24f, head)
-                put(0f, bodyMidY + 0.2f, backZ - 0.35f, 0.28f, 0.28f, 0.62f, leg)
-                put(0.18f, bodyMidY + 0.42f, backZ - 0.7f, 0.24f, 0.24f, 0.34f, leg)
             }
             AnimalKind.DEER -> {
                 // Antlers branching upward.
@@ -851,6 +832,185 @@ class VoxelEntityRenderer {
         // Eyes.
         put(-0.34f, 2.56f, 0.98f, 0.14f, 0.16f, 0.10f, eyeColor)
         put(0.34f, 2.56f, 0.98f, 0.14f, 0.16f, 0.10f, eyeColor)
+    }
+
+    /**
+     * Cow: heavy barrel body with Holstein patches, broad muzzle, side horns,
+     * dewlap, Switch tail and dark hooves. Legs animate on a diagonal stride.
+     */
+    private fun addCow(
+        ctx: AnimalPartCtx,
+        body: FloatArray,
+        bodyDark: FloatArray,
+        leg: FloatArray,
+        head: FloatArray,
+        a: AnimalSnapshot
+    ) {
+        fun put(
+            ox: Float, oy: Float, oz: Float,
+            sx: Float, sy: Float, sz: Float,
+            color: FloatArray
+        ) = ctx.put(ox, oy, oz, sx, sy, sz, color)
+
+        val len = 5.0f
+        val bh = 2.3f
+        val bw = 1.9f
+        val legH = 1.95f
+        val bodyBase = legH
+        val bodyMidY = bodyBase + bh * 0.5f
+        val bodyTopY = bodyBase + bh
+        val frontZ = len * 0.5f
+        val backZ = -len * 0.5f
+        val legX = (bw * 0.5f) - 0.34f
+        val legZ = frontZ - 0.70f
+        val stride = if (a.moving) sin(a.hopPhase) * 0.46f else 0f
+
+        // --- Legs: upper, shin, dark hoof --------------------------------
+        for (li in 0..3) {
+            val sxi = if (li and 1 == 0) -1f else 1f
+            val szi = if (li < 2) -1f else 1f
+            val phase = ((li and 1) xor (li ushr 1)) * 2 - 1
+            val zOff = stride * phase * 0.5f
+            val lx = sxi * legX
+            val lz = szi * legZ + zOff * 0.5f
+            put(lx, bodyBase - legH * 0.22f, lz, 0.72f, legH * 0.55f, 0.78f, leg)
+            put(lx, bodyBase - legH * 0.72f, lz + zOff * 0.35f, 0.58f, legH * 0.48f, 0.64f, leg)
+            put(lx, 0.16f, lz + zOff * 0.55f + 0.06f, 0.62f, 0.32f, 0.74f, darkColor)
+        }
+
+        // --- Body: deep barrel + shoulder mass + belly -------------------
+        put(0f, bodyMidY, 0.05f, bw, bh, len, body)
+        put(0f, bodyBase - 0.10f, 0.10f, bw * 0.90f, 0.40f, len * 0.94f, bodyDark)
+        // Slight withers / shoulder hump.
+        put(0f, bodyTopY + 0.18f, frontZ - 0.95f, bw * 0.78f, 0.42f, 1.35f, body)
+
+        // --- Holstein patches (asymmetric dark blocks) -------------------
+        put(bw * 0.46f, bodyMidY + 0.35f, 0.70f, 0.24f, bh * 0.62f, 1.55f, darkColor)
+        put(-bw * 0.46f, bodyMidY - 0.15f, -0.90f, 0.24f, bh * 0.68f, 1.70f, darkColor)
+        put(0.42f, bodyTopY - 0.15f, -0.45f, 1.15f, 0.28f, 1.45f, darkColor)
+        put(-0.55f, bodyMidY + 0.55f, 1.45f, 0.85f, 0.42f, 0.95f, darkColor)
+        put(0.20f, bodyBase + 0.35f, -len * 0.30f, 0.72f, 0.55f, 0.95f, darkColor)
+        // Pale muzzle-adjacent face patch.
+        put(0f, bodyTopY + 0.85f, frontZ + 0.55f, bw * 0.55f, 0.70f, 0.70f, whiteColor)
+
+        // --- Neck + broad head -------------------------------------------
+        val neckZ = frontZ - 0.15f
+        put(0f, bodyTopY + 0.42f, neckZ, bw * 0.62f, 1.05f, 0.95f, body)
+        val headY = bodyTopY + 1.15f
+        val headZ = frontZ + 0.85f
+        put(0f, headY, headZ, 1.55f, 1.35f, 1.70f, head)
+        // Wide pink muzzle + nostrils.
+        put(0f, headY - 0.28f, headZ + 1.05f, 1.25f, 0.72f, 0.70f, pinkColor)
+        put(-0.28f, headY - 0.22f, headZ + 1.38f, 0.18f, 0.20f, 0.12f, darkColor)
+        put(0.28f, headY - 0.22f, headZ + 1.38f, 0.18f, 0.20f, 0.12f, darkColor)
+        // Eyes set wide.
+        put(-0.68f, headY + 0.28f, headZ + 0.55f, 0.20f, 0.22f, 0.16f, eyeColor)
+        put(0.68f, headY + 0.28f, headZ + 0.55f, 0.20f, 0.22f, 0.16f, eyeColor)
+        // Soft ears out to the sides.
+        put(-1.05f, headY + 0.15f, headZ - 0.15f, 0.55f, 0.28f, 0.55f, bodyDark)
+        put(1.05f, headY + 0.15f, headZ - 0.15f, 0.55f, 0.28f, 0.55f, bodyDark)
+
+        // --- Horns: short curved stubs -----------------------------------
+        put(-0.55f, headY + 0.78f, headZ - 0.20f, 0.28f, 0.55f, 0.28f, hornColor)
+        put(0.55f, headY + 0.78f, headZ - 0.20f, 0.28f, 0.55f, 0.28f, hornColor)
+        put(-0.72f, headY + 1.05f, headZ - 0.05f, 0.32f, 0.22f, 0.36f, hornColor)
+        put(0.72f, headY + 1.05f, headZ - 0.05f, 0.32f, 0.22f, 0.36f, hornColor)
+
+        // --- Dewlap under the chin ---------------------------------------
+        put(0f, bodyTopY + 0.55f, frontZ + 0.35f, 0.55f, 0.65f, 0.45f, bodyDark)
+
+        // --- Tail with switch tuft ---------------------------------------
+        put(0f, bodyMidY + 0.55f, backZ - 0.35f, 0.26f, 0.32f, 1.05f, bodyDark)
+        put(0f, bodyMidY - 0.05f, backZ - 1.15f, 0.40f, 0.52f, 0.42f, darkColor)
+
+        // --- Udder (stylized, both sexes) --------------------------------
+        put(0f, bodyBase - 0.28f, -len * 0.18f, 0.72f, 0.48f, 0.95f, pinkColor)
+    }
+
+    /**
+     * Pig: round stocky body, floppy ears, disc snout with nostrils, curly
+     * tail and trotters. Shorter legs and a lower center of mass than the cow.
+     */
+    private fun addPig(
+        ctx: AnimalPartCtx,
+        body: FloatArray,
+        bodyDark: FloatArray,
+        leg: FloatArray,
+        head: FloatArray,
+        a: AnimalSnapshot
+    ) {
+        fun put(
+            ox: Float, oy: Float, oz: Float,
+            sx: Float, sy: Float, sz: Float,
+            color: FloatArray
+        ) = ctx.put(ox, oy, oz, sx, sy, sz, color)
+
+        val len = 3.6f
+        val bh = 1.95f
+        val bw = 1.85f
+        val legH = 1.05f
+        val bodyBase = legH
+        val bodyMidY = bodyBase + bh * 0.5f
+        val bodyTopY = bodyBase + bh
+        val frontZ = len * 0.5f
+        val backZ = -len * 0.5f
+        val legX = (bw * 0.5f) - 0.30f
+        val legZ = frontZ - 0.55f
+        val stride = if (a.moving) sin(a.hopPhase) * 0.36f else 0f
+
+        // --- Short stocky legs + dark trotters ---------------------------
+        for (li in 0..3) {
+            val sxi = if (li and 1 == 0) -1f else 1f
+            val szi = if (li < 2) -1f else 1f
+            val phase = ((li and 1) xor (li ushr 1)) * 2 - 1
+            val zOff = stride * phase * 0.5f
+            val lx = sxi * legX
+            val lz = szi * legZ + zOff * 0.5f
+            put(lx, bodyBase - legH * 0.25f, lz, 0.62f, legH * 0.55f, 0.66f, leg)
+            put(lx, bodyBase - legH * 0.75f, lz + zOff * 0.4f, 0.52f, legH * 0.50f, 0.58f, leg)
+            put(lx, 0.12f, lz + zOff * 0.55f + 0.05f, 0.54f, 0.24f, 0.62f, darkColor)
+        }
+
+        // --- Round barrel body + rump + shoulder -------------------------
+        put(0f, bodyMidY, 0f, bw, bh, len, body)
+        put(0f, bodyBase - 0.08f, 0.05f, bw * 0.92f, 0.36f, len * 0.94f, bodyDark)
+        // Fat rump.
+        put(0f, bodyMidY + 0.25f, backZ + 0.35f, bw * 1.04f, bh * 0.72f, 1.25f, body)
+        // Shoulder ridge.
+        put(0f, bodyTopY + 0.10f, frontZ - 0.75f, bw * 0.82f, 0.36f, 1.10f, body)
+
+        // --- Subtle darker patches ---------------------------------------
+        put(bw * 0.44f, bodyMidY + 0.20f, 0.35f, 0.20f, bh * 0.45f, 1.10f, bodyDark)
+        put(-bw * 0.44f, bodyMidY - 0.10f, -0.55f, 0.20f, bh * 0.50f, 1.20f, bodyDark)
+
+        // --- Neck + big head ---------------------------------------------
+        put(0f, bodyTopY + 0.15f, frontZ + 0.15f, bw * 0.68f, 0.85f, 0.75f, body)
+        val headY = bodyTopY + 0.55f
+        val headZ = frontZ + 0.85f
+        put(0f, headY, headZ, 1.65f, 1.45f, 1.45f, head)
+
+        // --- Disc snout + nostrils ---------------------------------------
+        put(0f, headY - 0.25f, headZ + 0.95f, 1.05f, 0.78f, 0.45f, pinkColor)
+        put(-0.24f, headY - 0.22f, headZ + 1.22f, 0.18f, 0.24f, 0.14f, darkColor)
+        put(0.24f, headY - 0.22f, headZ + 1.22f, 0.18f, 0.24f, 0.14f, darkColor)
+        // Snout rim highlight.
+        put(0f, headY - 0.55f, headZ + 0.95f, 0.85f, 0.16f, 0.40f, bodyDark)
+
+        // --- Eyes (small, set high) --------------------------------------
+        put(-0.52f, headY + 0.32f, headZ + 0.55f, 0.18f, 0.18f, 0.14f, eyeColor)
+        put(0.52f, headY + 0.32f, headZ + 0.55f, 0.18f, 0.18f, 0.14f, eyeColor)
+
+        // --- Floppy ears that hang forward -------------------------------
+        put(-0.95f, headY + 0.55f, headZ + 0.15f, 0.58f, 0.55f, 0.42f, bodyDark)
+        put(-1.05f, headY + 0.20f, headZ + 0.35f, 0.52f, 0.42f, 0.38f, bodyDark)
+        put(0.95f, headY + 0.55f, headZ + 0.15f, 0.58f, 0.55f, 0.42f, bodyDark)
+        put(1.05f, headY + 0.20f, headZ + 0.35f, 0.52f, 0.42f, 0.38f, bodyDark)
+
+        // --- Curly tail (stepped spiral) ---------------------------------
+        put(0f, bodyMidY + 0.55f, backZ - 0.30f, 0.24f, 0.26f, 0.55f, leg)
+        put(0.20f, bodyMidY + 0.78f, backZ - 0.55f, 0.28f, 0.24f, 0.34f, leg)
+        put(0.05f, bodyMidY + 0.95f, backZ - 0.72f, 0.30f, 0.22f, 0.28f, leg)
+        put(-0.15f, bodyMidY + 0.88f, backZ - 0.88f, 0.26f, 0.22f, 0.26f, leg)
     }
 
     /** Small flame body sitting on top of a campfire block. */

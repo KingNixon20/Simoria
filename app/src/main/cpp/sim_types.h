@@ -80,6 +80,13 @@ constexpr uint8_t kReed = 53;
 constexpr uint8_t kStockBorder = 54; // bright yellow storage-area outline
 constexpr uint8_t kLog = 55;         // dropped log item from a felled tree
 constexpr uint8_t kFence = 56;       // stockyard fence post / rail around a pad
+// Ground flora with dedicated multi-box 3D models in the mesh builder.
+constexpr uint8_t kFern = 57;
+constexpr uint8_t kMushroom = 58;
+constexpr uint8_t kLavender = 59;
+constexpr uint8_t kClover = 60;
+constexpr uint8_t kCattail = 61;
+constexpr uint8_t kSunflower = 62;
 
 inline bool isLiquid(uint8_t id) { return id == kWater; }
 inline bool isAir(uint8_t id) { return id == kAir; }
@@ -100,6 +107,33 @@ inline bool isFoliage(uint8_t id) {
         case kLeavesOliveLight:
         case kLeavesAmberLight:
         case kReed:
+        case kFern:
+        case kMushroom:
+        case kLavender:
+        case kClover:
+        case kCattail:
+        case kSunflower:
+            return true;
+        default:
+            return false;
+    }
+}
+
+/** Ground-flora cells meshed as multi-box models, not cube faces. */
+inline bool isPlant(uint8_t id) {
+    switch (id) {
+        case kTallGrass:
+        case kFlower:
+        case kFlowerYellow:
+        case kFlowerBlue:
+        case kLeavesBush:
+        case kReed:
+        case kFern:
+        case kMushroom:
+        case kLavender:
+        case kClover:
+        case kCattail:
+        case kSunflower:
             return true;
         default:
             return false;
@@ -213,7 +247,9 @@ inline const AnimalKindInfo& animalKindInfo(int k) {
         // Cows take 3 in-game days to mature; mating cool-down is wall-clock
         // 30 min handled by the dedicated cow AI.
         {true,  true,  360.f, 5400.f, 22.f, 1800.f, 150.f}, // COW
-        {true,  true,  22.f, 110.f, 9.f,  18.f, 100.f}, // PIG
+        // Pigs: fast breeders (gestation handled by the dedicated pig AI on
+        // a 15 min wall-clock cool-down) but still live a full life span.
+        {true,  true,  48.f,  2400.f, 18.f, 600.f, 110.f}, // PIG
         {false, true,  0.f,  0.f,  0.f,  0.f,  0.f},    // EMBER_LIZARD
         {false, true,  0.f,  0.f,  0.f,  0.f,  0.f},    // SNOW_HARE
         {false, true,  0.f,  0.f,  0.f,  0.f,  0.f},    // MARSH_FROG

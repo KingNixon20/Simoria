@@ -383,6 +383,35 @@ int main() {
         check(regrown >= 1, "grazed dirt regrew into grass");
     }
 
+    // 10b) Pig AI: rooting grass->dirt, herd movement, mating -> piglet.
+    {
+        auto pigs = std::make_unique<Simulation>(55ULL, 256, 64, 256, false);
+        for (int z = 40; z <= 220; ++z)
+            for (int x = 40; x <= 220; ++x) pigs->setBlockImmediate(x, 1, z, kGrass);
+        // Also seed some bare dirt so rooting has a truffle chance.
+        for (int z = 100; z <= 140; ++z)
+            for (int x = 100; x <= 140; ++x) pigs->setBlockImmediate(x, 1, z, kDirt);
+        pigs->enqueuePlaceObject(ANIMAL_ELEM, 120.f, 120.f, 2.f, PIG);
+        pigs->enqueuePlaceObject(ANIMAL_ELEM, 125.f, 120.f, 2.f, PIG);
+        pigs->drainCommands();
+        auto pf = std::make_unique<FrameView>();
+        // Sample mid-run: originals are still alive and a piglet should exist.
+        for (int i = 0; i < 900; ++i) pigs->advance(0.05f);
+        pf->reload(*pigs);
+        int animalsMid = pf->get<int32_t>(72);
+        int g2d = pf->get<int32_t>(kFrameTelemetryOffset + TEL_GRASS_TO_DIRT * 4);
+        int regrown = pf->get<int32_t>(kFrameTelemetryOffset + TEL_GRASS_REGROWN * 4);
+        for (int i = 0; i < 1600; ++i) pigs->advance(0.05f);
+        pf->reload(*pigs);
+        int animalsEnd = pf->get<int32_t>(72);
+        std::printf("pigs: mid=%d end=%d g2d=%d regrown=%d\n",
+                    animalsMid, animalsEnd, g2d, regrown);
+        check(animalsMid >= 3, "pig gestation produced a piglet");
+        check(animalsEnd >= 2, "pigs survive past early lifespan");
+        check(g2d >= 1, "pig rooting converted grass to dirt");
+        check(regrown >= 1, "rooted dirt regrew into grass");
+    }
+
     // 11) Predator flee reaction + god-hand weather/cull hooks.
     {
         auto god = std::make_unique<Simulation>(7ULL, 256, 64, 256, false);
@@ -588,6 +617,49 @@ int main() {
         check(border > 0, "storage area outlined with yellow border");
         check(fence > 0, "storage area ringed with a wooden fence");
         check(fence < 200, "fence is a ring, not a wall");
+    }
+
+    // 13b) Generated worlds are dusted with ground flora (flowers, bushes,
+    // ferns, mushrooms, lavender, clover, cattails, sunflowers).
+    {
+        auto flora = std::make_unique<Simulation>(77ULL, 512, 96, 512, false);
+        flora->enqueueGenerateTerrain();
+        flora->drainCommands();
+        for (int i = 0; i < 2; ++i) flora->advance(0.05f);
+        std::vector<uint8_t> rec(8 + kChunkVolume);
+        long tallGrass = 0, flower = 0, flowerY = 0, flowerB = 0;
+        long bush = 0, fern = 0, mushroom = 0, lavender = 0;
+        long clover = 0, cattail = 0, sunflower = 0, reed = 0;
+        int totalChunks = flora->terrainChunkCount();
+        for (int ord = 0; ord < totalChunks; ++ord) {
+            if (flora->downloadTerrainChunks(rec.data(), ord, 1) != 1) break;
+            for (int i = 8; i < 8 + kChunkVolume; ++i) {
+                switch (rec[i]) {
+                    case kTallGrass: ++tallGrass; break;
+                    case kFlower: ++flower; break;
+                    case kFlowerYellow: ++flowerY; break;
+                    case kFlowerBlue: ++flowerB; break;
+                    case kLeavesBush: ++bush; break;
+                    case kFern: ++fern; break;
+                    case kMushroom: ++mushroom; break;
+                    case kLavender: ++lavender; break;
+                    case kClover: ++clover; break;
+                    case kCattail: ++cattail; break;
+                    case kSunflower: ++sunflower; break;
+                    case kReed: ++reed; break;
+                    default: break;
+                }
+            }
+        }
+        std::printf("flora: grass=%ld flower=%ld/%ld/%ld bush=%ld fern=%ld "
+                    "mush=%ld lav=%ld clover=%ld cat=%ld sun=%ld reed=%ld\n",
+                    tallGrass, flower, flowerY, flowerB, bush, fern,
+                    mushroom, lavender, clover, cattail, sunflower, reed);
+        long total = tallGrass + flower + flowerY + flowerB + bush + fern +
+                     mushroom + lavender + clover + cattail + sunflower + reed;
+        check(total >= 50, "generated world has ground flora");
+        check(tallGrass + flower + clover + fern >= 20, "meadow plants present");
+        check(bush + sunflower + mushroom + lavender >= 5, "feature plants present");
     }
 
     // 14) Chopping a tree makes it fall over and drop many logs at once.

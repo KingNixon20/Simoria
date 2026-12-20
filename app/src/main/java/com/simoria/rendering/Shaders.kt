@@ -90,22 +90,29 @@ void main() {
     // ~1 pixel so distant views stay stable and shimmer-free.
     vec3 albedo = vColor.rgb;
     if (uVoxelTerrain > 0.5) {
-        vec3 ln = normalize(vLocalNormal);
-        vec3 cell = floor(vLocalPos - ln * 0.02);
-        float vh = voxHash(cell + 17.0);
-        vec3 f = fract(vLocalPos);
-        vec3 e = min(f, 1.0 - f);
-        vec3 an = abs(ln);
-        float edgeDist = min(
-            an.x > 0.5 ? 1.0 : e.x,
-            min(an.y > 0.5 ? 1.0 : e.y, an.z > 0.5 ? 1.0 : e.z)
-        );
-        float aa = max(fwidth(vLocalPos.x), max(fwidth(vLocalPos.y), fwidth(vLocalPos.z)));
+        // One vec3 derivative group instead of three scalar fwidth calls.
+        vec3 fw = fwidth(vLocalPos);
+        float aa = max(fw.x, max(fw.y, fw.z));
         float detail = clamp(1.15 - aa * 1.2, 0.0, 1.0);
-        float seamLine = 1.0 - smoothstep(0.0, 0.10, edgeDist);
-        float vary = mix(1.0, 0.93 + 0.14 * vh, detail);
-        float seam = mix(1.0, 0.82, seamLine * detail);
-        albedo *= vary * seam;
+        // Distant / sub-pixel voxels: vary and seam both collapse to 1, so
+        // skip the hash, fract and edge work entirely (the common case for
+        // anything past the near field).
+        if (detail > 0.01) {
+            vec3 ln = normalize(vLocalNormal);
+            vec3 cell = floor(vLocalPos - ln * 0.02);
+            float vh = voxHash(cell + 17.0);
+            vec3 f = fract(vLocalPos);
+            vec3 e = min(f, 1.0 - f);
+            vec3 an = abs(ln);
+            float edgeDist = min(
+                an.x > 0.5 ? 1.0 : e.x,
+                min(an.y > 0.5 ? 1.0 : e.y, an.z > 0.5 ? 1.0 : e.z)
+            );
+            float seamLine = 1.0 - smoothstep(0.0, 0.10, edgeDist);
+            float vary = mix(1.0, 0.93 + 0.14 * vh, detail);
+            float seam = mix(1.0, 0.82, seamLine * detail);
+            albedo *= vary * seam;
+        }
     }
 
     // --- Antique wood grain (table pass only) ----------------------------
@@ -152,64 +159,81 @@ void main() {
 
     vec3 l = normalize(uLightDir);
     float ndl = max(dot(n, l), 0.0);
-    // Soft wrap lighting — bright, sunlit, never a harsh lambert cut
-    float wrap = ndl * 0.68 + 0.32;
+    // Tighter wrap than the old 0.68/0.32: backfaces keep only a sliver of
+    // sun so shade reads as shade instead of a uniform wash.
+    float wrap = ndl * 0.84 + 0.16;
 
     // --- Crisp directional shadow map (preset-sized PCF, slope-scaled bias) --
     // uShadowTaps comes from PerfPreset: 1 tap on LOW (one lookup), 4 taps
-    // on BAL (2x2 PCF), 9 taps on HIGH (3x3 PCF). All three kernels cover
-    // the same ±0.85 texel footprint, so shadow edges stay aligned across
-    // presets — only the softness/filtering cost changes.
+    // on BAL (2x2 PCF), 9 taps on HIGH (3x3 PCF). Kernels share a wider
+    // ±1.7 texel footprint so shadows feel larger and softer; the preset only
+    // changes how many taps fill that footprint.
+    //
+    // Every kernel is fully unrolled: dynamic-bound loops around texture
+    // fetches stall mobile fragment schedulers (and prevent the compiler
+    // from interleaving the taps).
     float shadow = 1.0;
     if (uHasShadow > 0.5) {
         vec4 sc = uLightVP * vec4(vWorldPos, 1.0);
         vec3 proj = sc.xyz / sc.w * 0.5 + 0.5;
         if (proj.x > 0.002 && proj.x < 0.998 && proj.y > 0.002 && proj.y < 0.998 &&
             proj.z < 0.999) {
-            float bias = 0.0008 + 0.0022 * (1.0 - ndl);
-            float sum = 0.0;
-            float taps = 9.0;
+            float bias = 0.0009 + 0.0028 * (1.0 - ndl);
+            float sum;
+            float taps;
             if (uShadowTaps < 1.5) {
                 sum = shadowTap(proj, bias);
                 taps = 1.0;
             } else if (uShadowTaps < 6.0) {
-                for (int iy = 0; iy < 2; iy++) {
-                    for (int ix = 0; ix < 2; ix++) {
-                        vec2 o = (vec2(float(ix), float(iy)) * 2.0 - 1.0) *
-                                 uShadowTexel * 0.85;
-                        sum += shadowTap(proj + vec3(o, 0.0), bias);
-                    }
-                }
+                // Unrolled 2×2 PCF on a ±1.7 texel footprint.
+                vec2 o = vec2(uShadowTexel * 1.7);
+                sum = shadowTap(proj + vec3(-o.x, -o.y, 0.0), bias)
+                    + shadowTap(proj + vec3( o.x, -o.y, 0.0), bias)
+                    + shadowTap(proj + vec3(-o.x,  o.y, 0.0), bias)
+                    + shadowTap(proj + vec3( o.x,  o.y, 0.0), bias);
                 taps = 4.0;
             } else {
-                for (int iy = -1; iy <= 1; iy++) {
-                    for (int ix = -1; ix <= 1; ix++) {
-                        vec3 o = vec3(float(ix), float(iy), 0.0) * uShadowTexel * 0.85;
-                        sum += shadowTap(proj + o, bias);
-                    }
-                }
+                // Unrolled 3×3 PCF, same wider footprint — corners reach
+                // ±1.7 texels so the penumbra reads as a real shadow edge.
+                vec2 o = vec2(uShadowTexel * 1.7);
+                sum = shadowTap(proj, bias)
+                    + shadowTap(proj + vec3(-o.x, -o.y, 0.0), bias)
+                    + shadowTap(proj + vec3( o.x, -o.y, 0.0), bias)
+                    + shadowTap(proj + vec3(-o.x,  o.y, 0.0), bias)
+                    + shadowTap(proj + vec3( o.x,  o.y, 0.0), bias)
+                    + shadowTap(proj + vec3(-o.x, 0.0, 0.0), bias)
+                    + shadowTap(proj + vec3( o.x, 0.0, 0.0), bias)
+                    + shadowTap(proj + vec3(0.0, -o.y, 0.0), bias)
+                    + shadowTap(proj + vec3(0.0,  o.y, 0.0), bias);
+                taps = 9.0;
             }
             shadow = mix(1.0, sum / taps, uShadowStrength);
         }
     }
 
-    // --- Sunlit lighting: hemispheric sky fill + warm sun ----------------
-    // Sky light falls from above, a warm ground bounce fills undersides, and
-    // a soft Blinn sheen + cool sky rim keep forms reading as 3D.
+    // --- Sunlit lighting: directional key + cool sky fill + warm bounce ----
+    // Ambient is deliberately lean (and further attenuated inside shadow) so
+    // the sun carries the image: lit faces pop, shaded faces fall into a cool
+    // blue-grey instead of staying bleached at mid-grey.
     vec3 vDir = normalize(uCamPos - vWorldPos);
     float hemi = n.y * 0.5 + 0.5;
-    vec3 skyFill = uSkyTint * 0.56 + vec3(0.12, 0.13, 0.15);
-    vec3 ambientLight = skyFill * uAmbient * (0.70 + 0.50 * hemi);
-    ambientLight += vec3(0.10, 0.075, 0.055) * uAmbient * (1.0 - hemi) * 0.6;
-    vec3 sunLight = uLightColor * (0.32 + 0.68 * wrap) * shadow;
+    vec3 skyFill = uSkyTint * 0.34 + vec3(0.05, 0.06, 0.09);
+    vec3 ambientLight = skyFill * uAmbient * (0.40 + 0.80 * hemi);
+    ambientLight += vec3(0.05, 0.038, 0.028) * uAmbient * (1.0 - hemi) * 0.45;
+    // Skylight is occluded too — shade gets roughly half the fill of lit air.
+    ambientLight *= mix(0.42, 1.0, shadow);
+    // Stronger key: low floor, steep ramp with N·L.
+    vec3 sunLight = uLightColor * (0.10 + 1.05 * wrap) * shadow;
+    // Cool the sun very slightly in shadow so the terminator reads warm/cool.
+    sunLight = mix(uLightColor * 0.04 * uAmbient, sunLight, shadow);
     vec3 lit = albedo * (ambientLight + sunLight);
 
     vec3 hv = normalize(l + vDir);
     float spec = pow(max(dot(n, hv), 0.0), 56.0);
-    float specAmt = uVoxelTerrain > 0.5 ? 0.10 : 0.20;
+    float specAmt = uVoxelTerrain > 0.5 ? 0.12 : 0.24;
     lit += uLightColor * spec * specAmt * shadow * step(0.02, ndl);
     float rim = pow(1.0 - max(dot(n, vDir), 0.0), 3.5);
-    lit += (uSkyTint * 0.45 + vec3(0.18, 0.22, 0.30)) * rim * 0.10 * uAmbient;
+    lit += (uSkyTint * 0.40 + vec3(0.14, 0.18, 0.28)) * rim * 0.14 * uAmbient * (0.35 + 0.65 * shadow);
 
     // Breathing emissive (campfires)
     float breathe = 0.82 + 0.18 * sin(uTime * 2.1);
@@ -217,10 +241,14 @@ void main() {
 
     vec3 color = lit + emissive;
 
+    // Gentle filmic knee: compresses the sun's hottest hits so albedo stops
+    // clipping to white (the "bleached" look) while leaving midtones alone.
+    color = color / (1.0 + max(color - vec3(0.85), vec3(0.0)) * 0.55);
+
     // --- Distance fog: aerial perspective toward the horizon haze --------
     float fogDist = length(vWorldPos - uCamPos);
     float fog = 1.0 - exp(-fogDist * fogDist * uFogDensity * uFogDensity);
-    color = mix(color, uFogColor, clamp(fog, 0.0, 0.85));
+    color = mix(color, uFogColor, clamp(fog, 0.0, 0.70));
 
     float alpha = clamp(vColor.a * uAlpha, 0.0, 1.0);
     fragColor = vec4(color, alpha);
@@ -291,7 +319,8 @@ void main() {
     vec3 n = normalize(vNormal);
     vec3 l = normalize(uLightDir);
     float ndl = max(dot(n, l), 0.0);
-    float wrap = ndl * 0.68 + 0.32;
+    // Match the terrain pass: tighter wrap so shaded water stays saturated.
+    float wrap = ndl * 0.84 + 0.16;
 
     // Precomputed downscaled field: R = basin depth, G = shore proximity.
     vec3 field = texture(uWaterField, vFieldUv).rgb * uFieldOn;
@@ -304,31 +333,35 @@ void main() {
     vec3 albedo = mix(deepColor, shallowColor, shore * 0.62);
     albedo *= mix(1.0, 0.86, depth);
 
-    // Hemispheric sky fill matches the terrain pass.
+    // Lean hemispheric fill — same coefficients as the scene shader so water
+    // never reads as a brighter, flatter plate next to the terrain.
     vec3 vDir = normalize(uCamPos - vWorldPos);
     float hemi = n.y * 0.5 + 0.5;
-    vec3 skyFill = uSkyTint * 0.56 + vec3(0.12, 0.13, 0.15);
-    vec3 ambientLight = skyFill * uAmbient * (0.70 + 0.50 * hemi);
-    vec3 sunLight = uLightColor * (0.32 + 0.68 * wrap);
+    vec3 skyFill = uSkyTint * 0.34 + vec3(0.05, 0.06, 0.09);
+    vec3 ambientLight = skyFill * uAmbient * (0.40 + 0.80 * hemi);
+    vec3 sunLight = uLightColor * (0.10 + 1.05 * wrap);
     vec3 lit = albedo * (ambientLight + sunLight);
 
     // Shader-driven flow ripple (visual interpolation between slow sim ticks)
     float w1 = sin(vWorldPos.x * 21.0 + vWorldPos.z * 17.0 + uTime * 2.1);
     float w2 = cos(vWorldPos.z * 24.0 - vWorldPos.x * 19.0 - uTime * 1.7);
     float shimmer = (w1 + w2) * 0.5;
-    lit += vec3(0.05, 0.13, 0.18) * shimmer;
-    lit += uLightColor * (pow(max(shimmer, 0.0), 8.0) * 0.28);
-    lit += vec3(0.02, 0.08, 0.10) * 0.25;
+    lit += vec3(0.04, 0.10, 0.15) * shimmer;
+    lit += uLightColor * (pow(max(shimmer, 0.0), 8.0) * 0.22);
+    lit += vec3(0.015, 0.06, 0.08) * 0.25;
 
     // Sun glint: tight Blinn sparkle off the ripple-perturbed surface.
     vec3 hv = normalize(l + vDir);
     float glint = pow(max(dot(n, hv), 0.0), 72.0);
-    lit += uLightColor * glint * 0.35;
+    lit += uLightColor * glint * 0.30;
+
+    // Same filmic knee as terrain — keeps glints from clipping to paper white.
+    lit = lit / (1.0 + max(lit - vec3(0.85), vec3(0.0)) * 0.55);
 
     // Distance fog (matches the terrain pass).
     float fogDist = length(vWorldPos - uCamPos);
     float fog = 1.0 - exp(-fogDist * fogDist * uFogDensity * uFogDensity);
-    lit = mix(lit, uFogColor, clamp(fog, 0.0, 0.85));
+    lit = mix(lit, uFogColor, clamp(fog, 0.0, 0.70));
 
     fragColor = vec4(lit, clamp(vColor.a * uAlpha, 0.0, 1.0));
 }

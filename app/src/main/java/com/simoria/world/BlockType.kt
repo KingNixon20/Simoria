@@ -16,6 +16,7 @@ enum class BlockType(
     val isFoliage: Boolean = false,
     val isResource: Boolean = false,
     val isTerrain: Boolean = false,
+    val isPlant: Boolean = false,
     val emitsLight: Float = 0f
 ) {
     AIR(0, 0x00000000.toInt(), isSolid = false, isTransparent = true),
@@ -46,22 +47,22 @@ enum class BlockType(
     EMBER(20, 0xFFFFB050.toInt(), emitsLight = 1.6f),
     HUT_WALL(21, 0xFFD2A46E.toInt()),
     HUT_ROOF(22, 0xFFB05A38.toInt()),
-    TALL_GRASS(23, 0xFF7FBD57.toInt(), isFoliage = true),
-    FLOWER(24, 0xFFE8798F.toInt(), isFoliage = true),
+    TALL_GRASS(23, 0xFF7FBD57.toInt(), isFoliage = true, isPlant = true),
+    FLOWER(24, 0xFFE8798F.toInt(), isFoliage = true, isPlant = true),
 
     // Biome / flora palette
     GRASS_FOREST(25, 0xFF4C983F.toInt(), isTerrain = true),
     SANDSTONE(26, 0xFFE6C98C.toInt(), isTerrain = true),
     CACTUS(27, 0xFF4E9A62.toInt()),
-    FLOWER_YELLOW(28, 0xFFF2D25E.toInt(), isFoliage = true),
-    FLOWER_BLUE(29, 0xFF6F9BE8.toInt(), isFoliage = true),
+    FLOWER_YELLOW(28, 0xFFF2D25E.toInt(), isFoliage = true, isPlant = true),
+    FLOWER_BLUE(29, 0xFF6F9BE8.toInt(), isFoliage = true, isPlant = true),
 
     // Settlement materials + compact bushes
     PATH(30, 0xFFDCC18E.toInt(), isTerrain = true),
     PLAZA(31, 0xFFC4B393.toInt(), isTerrain = true),
     KEEP_STONE(32, 0xFF5A616C.toInt()),
     KEEP_ROOF(33, 0xFF3F4C68.toInt()),
-    LEAVES_BUSH(34, 0xFF57A046.toInt(), isFoliage = true),
+    LEAVES_BUSH(34, 0xFF57A046.toInt(), isFoliage = true, isPlant = true),
 
     // Tree species leaf variants (used for richer two-tone canopies)
     LEAVES_OAK(35, 0xFF3F8A3C.toInt(), isFoliage = true),
@@ -86,12 +87,20 @@ enum class BlockType(
     FROST(50, 0xFFD8ECF7.toInt(), isTerrain = true),
     MUD(51, 0xFF5E4A38.toInt(), isTerrain = true),
     MOSS(52, 0xFF3F7A45.toInt(), isTerrain = true),
-    REED(53, 0xFF7FA65A.toInt(), isFoliage = true),
+    REED(53, 0xFF7FA65A.toInt(), isFoliage = true, isPlant = true),
     // Bright yellow outline marking a chosen storage area.
     STOCK_BORDER(54, 0xFFF7D53C.toInt(), isTerrain = true, emitsLight = 0.35f),
     LOG(55, 0xFF9A6A3E.toInt()),
     // Stockyard fence: posts + rails ringing a chosen storage pad.
-    FENCE(56, 0xFFB07A45.toInt());
+    FENCE(56, 0xFFB07A45.toInt()),
+
+    // Ground flora with dedicated multi-box 3D models (see VoxelMeshBuilder).
+    FERN(57, 0xFF3F9142.toInt(), isFoliage = true, isPlant = true),
+    MUSHROOM(58, 0xFFE85D4C.toInt(), isFoliage = true, isPlant = true),
+    LAVENDER(59, 0xFF9B6BC9.toInt(), isFoliage = true, isPlant = true),
+    CLOVER(60, 0xFF5CB85C.toInt(), isFoliage = true, isPlant = true),
+    CATTAIL(61, 0xFF8B6914.toInt(), isFoliage = true, isPlant = true),
+    SUNFLOWER(62, 0xFFF4C430.toInt(), isFoliage = true, isPlant = true);
 
     companion object {
         private val byId: Array<BlockType?> = arrayOfNulls<BlockType>(64).also { arr ->

@@ -561,6 +561,7 @@ void Simulation::generateTerrainApply(
     spawnAmbience();
     spawnGeneratedRocks();
     decorateGeneratedBiomes();
+    scatterGroundFlora();
     ambienceSpawned_ = true;
     captureSnapshot();
     terrainRevision_.fetch_add(1, std::memory_order_relaxed);
@@ -677,9 +678,11 @@ void Simulation::resetLocked(uint64_t seed, int sx, int sy, int sz, int waterLev
     storageFoodGrid_.configure(sx, sz);
     if (!chickenGrid_) chickenGrid_.reset(new SpatialGrid(48.f));
     if (!cowGrid_) cowGrid_.reset(new SpatialGrid(64.f));
+    if (!pigGrid_) pigGrid_.reset(new SpatialGrid(56.f));
     if (!eggGrid_) eggGrid_.reset(new SpatialGrid(48.f));
     chickenGrid_->configure(sx, sz, 48.f);
     cowGrid_->configure(sx, sz, 64.f);
+    pigGrid_->configure(sx, sz, 56.f);
     eggGrid_->configure(sx, sz, 48.f);
     for (int k = 0; k < ANIMAL_KIND_COUNT; ++k) {
         herdCX_[k] = 0.f;
@@ -1360,8 +1363,91 @@ void Simulation::scatterMeadowTufts(int cx, int cz, int baseY, float radius) {
         int y = std::max(1, world_.surfaceY(x, z) + 1);
         if (y >= world_.sizeY() - 1 || !world_.isAir(x, y, z)) continue;
         if (world_.getBlockId(x, y - 1, z) != kGrass) continue;
-        uint8_t type = rng_.nextFloat() < 0.3f ? kFlower : kTallGrass;
+        // Weighted meadow mix: grass, flowers, clover, the odd fern.
+        float r = rng_.nextFloat();
+        uint8_t type;
+        if (r < 0.28f) type = kTallGrass;
+        else if (r < 0.42f) type = kFlower;
+        else if (r < 0.50f) type = kFlowerYellow;
+        else if (r < 0.56f) type = kFlowerBlue;
+        else if (r < 0.66f) type = kClover;
+        else if (r < 0.72f) type = kFern;
+        else if (r < 0.78f) type = kLavender;
+        else if (r < 0.84f) type = kMushroom;
+        else if (r < 0.90f) type = kSunflower;
+        else type = kTallGrass;
         world_.setBlockId(x, y, z, type);
+    }
+}
+
+/**
+ * One-shot world-gen pass that dusts classic-biome soil with the full
+ * ground-flora set (flowers, bushes, ferns, mushrooms, lavender, clover,
+ * sunflowers; cattails hug the shoreline). Density scales with map area
+ * so large islands stay lush without drowning the mesh budget.
+ */
+void Simulation::scatterGroundFlora() {
+    int sx = world_.sizeX(), sy = world_.sizeY(), sz = world_.sizeZ();
+    if (sx < 64 || sz < 64) return;
+    // ~1 plant per 550 columns, capped for mesh cost on huge maps.
+    int want = std::min(14000, std::max(400, (sx * sz) / 550));
+    int placed = 0;
+    int attempts = 0;
+    int maxAttempts = want * 6;
+    while (placed < want && attempts < maxAttempts) {
+        ++attempts;
+        int x = 6 + static_cast<int>(rng_.nextFloat() * static_cast<float>(sx - 12));
+        int z = 6 + static_cast<int>(rng_.nextFloat() * static_cast<float>(sz - 12));
+        int top = world_.surfaceY(x, z);
+        if (top < 3 || top >= sy - 8) continue;
+        uint8_t ground = world_.getBlockId(x, top, z);
+        // Only classic grassy soil — biome props handle ash/frost/mire.
+        if (!isGrass(ground) && ground != kDirt && ground != kMoss) continue;
+        int y = top + 1;
+        if (y >= sy - 1 || !world_.isAir(x, y, z)) continue;
+
+        // Shoreline probe for cattails / reeds.
+        bool nearWater = false;
+        for (int d = 1; d <= 3 && !nearWater; ++d) {
+            if (world_.getBlockId(x + d, top, z) == kWater ||
+                world_.getBlockId(x - d, top, z) == kWater ||
+                world_.getBlockId(x, top, z + d) == kWater ||
+                world_.getBlockId(x, top, z - d) == kWater) {
+                nearWater = true;
+            }
+        }
+
+        float r = rng_.nextFloat();
+        uint8_t type;
+        if (nearWater && r < 0.55f) {
+            type = (r < 0.35f) ? kCattail : kReed;
+        } else if (r < 0.14f) {
+            type = kTallGrass;
+        } else if (r < 0.24f) {
+            type = kFlower;
+        } else if (r < 0.31f) {
+            type = kFlowerYellow;
+        } else if (r < 0.37f) {
+            type = kFlowerBlue;
+        } else if (r < 0.46f) {
+            type = kClover;
+        } else if (r < 0.56f) {
+            type = kFern;
+        } else if (r < 0.64f) {
+            type = kLavender;
+        } else if (r < 0.72f) {
+            type = kMushroom;
+        } else if (r < 0.80f) {
+            type = kLeavesBush;
+        } else if (r < 0.88f) {
+            type = kSunflower;
+        } else if (r < 0.94f) {
+            type = kFern;
+        } else {
+            type = kClover;
+        }
+        world_.setBlockId(x, y, z, type);
+        ++placed;
     }
 }
 

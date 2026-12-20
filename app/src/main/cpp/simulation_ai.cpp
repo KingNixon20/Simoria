@@ -2545,6 +2545,7 @@ void Simulation::rebuildSpatialGrids() {
     storageFoodGrid_.clear();
     chickenGrid_->clear();
     cowGrid_->clear();
+    pigGrid_->clear();
     eggGrid_->clear();
     for (int k = 0; k < ANIMAL_KIND_COUNT; ++k) {
         herdCX_[k] = 0.f; herdCZ_[k] = 0.f; herdCount_[k] = 0;
@@ -2575,6 +2576,7 @@ void Simulation::rebuildSpatialGrids() {
         else predatorGrid_.add(anX_[i], anZ_[i], i);
         if (kind == CHICKEN) chickenGrid_->add(anX_[i], anZ_[i], i);
         else if (kind == COW) cowGrid_->add(anX_[i], anZ_[i], i);
+        else if (kind == PIG) pigGrid_->add(anX_[i], anZ_[i], i);
         herdCX_[kind] += anX_[i];
         herdCZ_[kind] += anZ_[i];
         herdCount_[kind]++;
@@ -3472,8 +3474,9 @@ void Simulation::farmMatchmaking() {
         if (anCount_ >= kMaxAnimals) break;
         if (anHealth_[i] <= 0.f) continue;
         int kind = anKind_[i];
-        // Chicken egg-laying and cow mating run in their dedicated AIs.
-        if (kind == CHICKEN || kind == COW) continue;
+        // Chicken egg-laying, cow mating and pig mating run in their
+        // dedicated AIs.
+        if (kind == CHICKEN || kind == COW || kind == PIG) continue;
         const AnimalKindInfo& info = animalKindInfo(kind);
         if (!info.isFarm) continue;
         float growth = info.maturitySeconds <= 0.f ? 1.f :
@@ -3816,6 +3819,52 @@ int Simulation::findCowMatePartner(int selfIdx, float x, float z, float& px, flo
     cowGrid_->forEachWithin(x, z, 30.f, [&](float nx, float nz, int idx) {
         if (idx == selfIdx || idx < 0 || idx >= anCount_) return;
         if (anKind_[idx] != COW || anHealth_[idx] <= 0.f) return;
+        if (anSex_[idx] != ANIMAL_SEX_MALE || anStage_[idx] != STAGE_ADULT) return;
+        if (wallClockSeconds_ < anNextMateTime_[idx]) return;
+        if (anGestation_[idx] > 0.f) return;
+        float d = dist2(x, z, nx, nz);
+        if (d < bestD) { bestD = d; best = idx; px = nx; pz = nz; }
+    });
+    return best;
+}
+
+int Simulation::findPigHerdTarget(int selfIdx, float x, float z, float homeX, float homeZ,
+                                  float homeRange, float& tx, float& tz, Rng& rng) const {
+    float sumX = x, sumZ = z;
+    int count = 1;
+    pigGrid_->forEachWithin(x, z, 34.f, [&](float nx, float nz, int idx) {
+        if (idx == selfIdx || idx < 0 || idx >= anCount_) return;
+        if (anKind_[idx] != PIG || anHealth_[idx] <= 0.f) return;
+        sumX += nx; sumZ += nz;
+        ++count;
+    });
+    float baseX = count > 1 ? sumX / static_cast<float>(count) : homeX;
+    float baseZ = count > 1 ? sumZ / static_cast<float>(count) : homeZ;
+    if (dist2(baseX, baseZ, homeX, homeZ) > homeRange * homeRange) {
+        baseX = homeX; baseZ = homeZ;
+    }
+    int sx = world_.sizeX(), sz = world_.sizeZ();
+    float reach = count > 1 ? 20.f : 18.f;
+    for (int attempt = 0; attempt < 6; ++attempt) {
+        float ang = rng.nextFloat() * 6.2831855f;
+        float rad = reach * (0.25f + rng.nextFloat() * 0.75f);
+        float cx = clampf(baseX + std::cos(ang) * rad, 2.f, sx - 3.f);
+        float cz = clampf(baseZ + std::sin(ang) * rad, 2.f, sz - 3.f);
+        if (isWalkableLand(cx, cz)) {
+            tx = cx; tz = cz;
+            return count;
+        }
+    }
+    tx = x; tz = z;
+    return count;
+}
+
+int Simulation::findPigMatePartner(int selfIdx, float x, float z, float& px, float& pz) const {
+    int best = -1;
+    float bestD = 26.f * 26.f;
+    pigGrid_->forEachWithin(x, z, 26.f, [&](float nx, float nz, int idx) {
+        if (idx == selfIdx || idx < 0 || idx >= anCount_) return;
+        if (anKind_[idx] != PIG || anHealth_[idx] <= 0.f) return;
         if (anSex_[idx] != ANIMAL_SEX_MALE || anStage_[idx] != STAGE_ADULT) return;
         if (wallClockSeconds_ < anNextMateTime_[idx]) return;
         if (anGestation_[idx] > 0.f) return;
@@ -4182,22 +4231,43 @@ void Simulation::updateCowAI(int i, float dt, float centerX, float centerZ, floa
                         targetX = x; targetZ = z; targetId = -1;
                         stateTimer = 1.4f + rng.nextFloat() * 1.4f;
                         ate = true;
+                        // Slow graze-walk: after a bite, occasionally step to
+                        // a nearby tuft so the herd drifts across the pasture
+                        // instead of standing frozen on one tile.
+                        if (rng.nextFloat() < 0.45f) {
+                            int gx = 0, gz = 0;
+                            if (findNearbyGrassTile(x, z, 5, gx, gz)) {
+                                targetX = gx + 0.5f; targetZ = gz + 0.5f;
+                            }
+                        }
                     }
                     if (!ate) {
-                        state = GRAZE;
-                        int tgx = static_cast<int>(std::floor(targetX));
-                        int tgz = static_cast<int>(std::floor(targetZ));
-                        int tt = world_.terrainTop(tgx, tgz);
-                        bool targetGrass = tt >= 0 && isGrass(world_.getBlockId(tgx, tt, tgz));
-                        if (!targetGrass) {
-                            int gx = 0, gz = 0;
-                            if (findNearbyGrassTile(x, z, 14, gx, gz)) {
-                                targetX = gx + 0.5f; targetZ = gz + 0.5f;
-                            } else {
-                                findCowHerdTarget(i, x, z, homeX, homeZ,
-                                                  info.farmRange, targetX, targetZ, rng);
+                        // Dietary supplement: berry bushes when grass is gone.
+                        int ri = foodGrid_.count() > 0 ? foodGrid_.nearest(x, z, 90.f) : -1;
+                        if (ri >= 0 && ri < reCount_ && reAlive_[ri]) {
+                            state = GRAZE;
+                            targetX = reX_[ri]; targetZ = reZ_[ri];
+                            targetId = ri;
+                            if (dist2(x, z, reX_[ri], reZ_[ri]) < 3.2f * 3.2f) {
+                                hunger = std::min(100.f, hunger + dt * 14.f);
+                                if (hunger >= 88.f) { state = WANDER_A; stateTimer = 0.2f; }
                             }
-                            targetId = -1;
+                        } else {
+                            state = GRAZE;
+                            int tgx = static_cast<int>(std::floor(targetX));
+                            int tgz = static_cast<int>(std::floor(targetZ));
+                            int tt = world_.terrainTop(tgx, tgz);
+                            bool targetGrass = tt >= 0 && isGrass(world_.getBlockId(tgx, tt, tgz));
+                            if (!targetGrass) {
+                                int gx = 0, gz = 0;
+                                if (findNearbyGrassTile(x, z, 14, gx, gz)) {
+                                    targetX = gx + 0.5f; targetZ = gz + 0.5f;
+                                } else {
+                                    findCowHerdTarget(i, x, z, homeX, homeZ,
+                                                      info.farmRange, targetX, targetZ, rng);
+                                }
+                                targetId = -1;
+                            }
                         }
                     }
                 }
@@ -4322,6 +4392,305 @@ void Simulation::updateCowAI(int i, float dt, float centerX, float centerZ, floa
     anRng_[i] = rng.exportState();
 }
 
+/**
+ * Dedicated pig AI — omnivore forager with rooting, wallowing and a tight
+ * sounder (herd). Distinct from cows: pigs dig for truffles in dirt, seek
+ * berry/crop bushes, cool off at the water's edge, and breed on a shorter
+ * wall-clock cycle.
+ */
+void Simulation::updatePigAI(int i, float dt, float centerX, float centerZ, float worldBounds) {
+    if (i < 0 || i >= anCount_ || anHealth_[i] <= 0.f) return;
+    Rng rng(anRng_[i]);
+    const AnimalKindInfo& info = animalKindInfo(PIG);
+    float x = anX_[i], z = anZ_[i], y = anY_[i];
+    float yaw = anYaw_[i], hunger = anHunger_[i], thirst = anThirst_[i], health = anHealth_[i];
+    float hopPhase = anHopPhase_[i], age = anAge_[i];
+    float gestation = anGestation_[i];
+    float targetX = anTargetX_[i], targetZ = anTargetZ_[i];
+    float stateTimer = anStateTimer_[i];
+    int targetId = anTargetId_[i];
+    int state = anState_[i];
+    bool moving = anMoving_[i] != 0;
+    float homeX = anHomeX_[i], homeZ = anHomeZ_[i];
+
+    hunger = std::max(0.f, hunger - dt * kPigHungerDecayPerSec);
+    thirst = std::max(0.f, thirst - dt * kPigThirstDecayPerSec);
+    if (raining_) thirst = std::min(100.f, thirst + dt * kRainThirstRestorePerSec);
+    if (hunger <= 0.f || thirst <= 0.f) health = std::max(0.f, health - dt * 0.014f);
+    age += dt;
+    stateTimer -= dt;
+    if (gestation > 0.f) {
+        hunger = std::max(0.f, hunger - dt * 0.45f);
+        gestation -= dt;
+        if (gestation <= 0.f) {
+            gestation = 0.f;
+            anBirthReq_[i] = 1;
+            state = REST;
+            stateTimer = 3.f + rng.nextFloat() * 2.f;
+        }
+    }
+    float maturity = info.maturitySeconds;
+    float growth = maturity <= 0.f ? 1.f : clampf(age / maturity, 0.f, 1.f);
+    uint8_t stage = growth >= 0.999f ? STAGE_ADULT : STAGE_JUVENILE;
+    if (age >= info.lifespanSeconds) {
+        anHealth_[i] = 0.f;
+        anRng_[i] = rng.exportState();
+        return;
+    }
+    if (health <= 0.f) {
+        anHealth_[i] = 0.f;
+        anRng_[i] = rng.exportState();
+        return;
+    }
+
+    int threat = predatorGrid_.nearest(x, z, 72.f);
+    float threatDist = threat >= 0 ? std::sqrt(predatorGrid_.bestDist2()) : 3.4e38f;
+    bool threatActive = false;
+    if (threat >= 0) {
+        threatActive = true;
+        if (state != FLEE && state != PANIC) {
+            state = threatDist < 28.f ? PANIC : FLEE;
+            stateTimer = 3.0f + rng.nextFloat() * 2.f;
+            ++predatorFleeCount_;
+        }
+        applyFleeStep(targetX, targetZ, x, z, predatorGrid_.bestX(), predatorGrid_.bestZ(), 48.f);
+        targetId = -1;
+    } else if (state == FLEE || state == PANIC) {
+        threatActive = true;
+        if (stateTimer <= 0.f) {
+            state = ALERTED;
+            stateTimer = 2.2f + rng.nextFloat() * 1.5f;
+            targetX = x; targetZ = z;
+        }
+    } else if (state == ALERTED) {
+        threatActive = true;
+        targetX = x; targetZ = z;
+        if (stateTimer <= 0.f) {
+            state = WANDER_A;
+            stateTimer = 0.5f;
+        }
+    }
+
+    if (!threatActive) {
+        if (state == DOZE || state == REST) {
+            if (hunger < 45.f || thirst < 40.f || stateTimer <= 0.f) {
+                state = WANDER_A;
+                stateTimer = 0.f;
+            } else {
+                targetX = x; targetZ = z;
+            }
+        }
+        if (state != DOZE && state != REST) {
+            if (thirst < 42.f || (state == DRINK && thirst < 88.f)) {
+                int shoreY = shoreGrid_.count() > 0 ? shoreGrid_.nearest(x, z, 3.4e38f) : -1;
+                if (shoreY >= 0) {
+                    state = DRINK;
+                    targetX = shoreGrid_.bestX();
+                    targetZ = shoreGrid_.bestZ();
+                    targetId = shoreY;
+                    if (reached(x, z, targetX, targetZ, 2.0f)) {
+                        if (hasAdjacentWater(targetX, targetZ, shoreY)) {
+                            thirst = std::min(100.f, thirst + dt * (kAnimalDrinkRatePerSec * 0.85f));
+                            // Pigs also wallow while at the water's edge:
+                            // a short cool-down rest between drinks.
+                            if (thirst >= 88.f) {
+                                if (rng.nextFloat() < 0.35f) {
+                                    state = REST;
+                                    stateTimer = 3.f + rng.nextFloat() * 3.f;
+                                } else {
+                                    state = WANDER_A;
+                                    stateTimer = 0.2f;
+                                }
+                            }
+                        } else {
+                            shoreDirty_ = true;
+                        }
+                    }
+                } else {
+                    state = WANDER_A;
+                    stateTimer = 0.f;
+                }
+            } else if (hunger < 62.f || state == GRAZE) {
+                if (state == GRAZE && hunger >= 90.f) {
+                    state = WANDER_A;
+                    stateTimer = 0.2f;
+                } else {
+                    // Omnivore first choice: berry / crop bushes.
+                    int ri = foodGrid_.count() > 0 ? foodGrid_.nearest(x, z, 110.f) : -1;
+                    if (ri >= 0 && ri < reCount_ && reAlive_[ri]) {
+                        state = GRAZE;
+                        targetX = reX_[ri]; targetZ = reZ_[ri];
+                        targetId = ri;
+                        if (dist2(x, z, reX_[ri], reZ_[ri]) < 3.2f * 3.2f) {
+                            hunger = std::min(100.f, hunger + dt * 18.f);
+                            if (hunger >= 90.f) { state = WANDER_A; stateTimer = 0.2f; }
+                        }
+                    } else {
+                        // Rooting: dig the tile underfoot. Grass converts to
+                        // dirt like a cow bite; bare dirt has a chance to
+                        // yield a truffle (large hunger bonus).
+                        int ix = static_cast<int>(std::floor(x));
+                        int iz = static_cast<int>(std::floor(z));
+                        int top = world_.terrainTop(ix, iz);
+                        bool rooted = false;
+                        if (top >= 0) {
+                            uint8_t b = world_.getBlockId(ix, top, iz);
+                            if (isGrass(b)) {
+                                convertGrassToDirt(ix, top, iz);
+                                hunger = std::min(100.f, hunger + 18.f);
+                                rooted = true;
+                            } else if (b == kDirt || b == kSand || b == kMud) {
+                                // Truffle find — the pig's signature reward.
+                                if (rng.nextFloat() < 0.28f) {
+                                    hunger = std::min(100.f, hunger + kPigRootBonus);
+                                } else {
+                                    hunger = std::min(100.f, hunger + 8.f);
+                                }
+                                rooted = true;
+                            }
+                        }
+                        if (rooted) {
+                            state = GRAZE;
+                            targetX = x; targetZ = z; targetId = -1;
+                            stateTimer = 1.2f + rng.nextFloat() * 1.4f;
+                        } else {
+                            state = GRAZE;
+                            int tgx = static_cast<int>(std::floor(targetX));
+                            int tgz = static_cast<int>(std::floor(targetZ));
+                            int tt = world_.terrainTop(tgx, tgz);
+                            bool targetRootable = tt >= 0 && (isGrass(world_.getBlockId(tgx, tt, tgz)) ||
+                                                              world_.getBlockId(tgx, tt, tgz) == kDirt);
+                            if (!targetRootable) {
+                                int gx = 0, gz = 0;
+                                if (rng.nextFloat() < 0.55f && findNearbyGrassTile(x, z, 12, gx, gz)) {
+                                    targetX = gx + 0.5f; targetZ = gz + 0.5f;
+                                } else {
+                                    findPigHerdTarget(i, x, z, homeX, homeZ,
+                                                      info.farmRange, targetX, targetZ, rng);
+                                }
+                                targetId = -1;
+                            }
+                        }
+                    }
+                }
+            } else {
+                // Mating: adult females attempt once per 15 wall-clock minutes
+                // when well fed and watered.
+                bool didMate = false;
+                if (anSex_[i] == ANIMAL_SEX_FEMALE && stage == STAGE_ADULT &&
+                    hunger >= 65.f && thirst >= 50.f && gestation <= 0.f &&
+                    wallClockSeconds_ >= anNextMateTime_[i]) {
+                    float px = 0.f, pz = 0.f;
+                    int pi = findPigMatePartner(i, x, z, px, pz);
+                    if (pi >= 0) {
+                        anNextMateTime_[i] = wallClockSeconds_ + kPigMateCooldownSeconds;
+                        anNextMateTime_[pi] = wallClockSeconds_ + kPigMateCooldownSeconds;
+                        state = MATE;
+                        stateTimer = 3.5f;
+                        targetX = px; targetZ = pz;
+                        targetId = anId_[pi];
+                        if (rng.nextFloat() < 0.72f) {
+                            gestation = kPigGestationSeconds;
+                        }
+                        didMate = true;
+                    }
+                }
+                if (!didMate) {
+                    if (state == MATE && stateTimer > 0.f) {
+                        // Finish the short pairing animation in place.
+                    } else {
+                        state = WANDER_A;
+                        if (reached(x, z, targetX, targetZ, 1.6f) || stateTimer <= 0.f) {
+                            findPigHerdTarget(i, x, z, homeX, homeZ,
+                                              info.farmRange, targetX, targetZ, rng);
+                            targetId = -1;
+                            stateTimer = 3.0f + rng.nextFloat() * 4.5f;
+                            float nf = nightFactor(timeOfDay_);
+                            if (hunger >= 74.f && thirst >= 64.f &&
+                                (nf > 0.3f || rng.nextFloat() < 0.14f)) {
+                                state = DOZE;
+                                stateTimer = 5.f + rng.nextFloat() * 5.f;
+                                targetX = x; targetZ = z;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    float speed;
+    if (state == PANIC) speed = 36.f;
+    else if (state == FLEE) speed = 30.f;
+    else if (state == MATE) speed = 9.f;
+    else if (state == GRAZE) speed = 5.f;
+    else if (state == DRINK) speed = 14.f;
+    else if (state == REST || state == DOZE) speed = 0.f;
+    else speed = 9.f;
+    speed *= (0.55f + 0.45f * growth);
+
+    float desiredX = targetX, desiredZ = targetZ;
+    if (state == WANDER_A || state == GRAZE || state == DRINK) {
+        addSeparation(x, z, 4.2f, i, *pigGrid_, desiredX, desiredZ);
+    }
+    float dx = desiredX - x, dz = desiredZ - z;
+    float d = std::sqrt(dx * dx + dz * dz);
+    moving = d > 0.7f && speed > 0.01f;
+    if (moving) {
+        float step = std::min(speed * dt, d);
+        float nx = x + (dx / d) * step;
+        float nz = z + (dz / d) * step;
+        if (!isWalkableLand(nx, nz)) {
+            if (isWalkableLand(x + (dx / d) * step, z)) {
+                nx = x + (dx / d) * step; nz = z;
+            } else if (isWalkableLand(x, z + (dz / d) * step)) {
+                nx = x; nz = z + (dz / d) * step;
+            } else {
+                nx = x; nz = z; moving = false;
+                targetX = x; targetZ = z; stateTimer = 0.f;
+            }
+        }
+        x = nx; z = nz;
+        if (moving) {
+            yaw = static_cast<float>(std::atan2(dz, dx) * 180.0 / 3.14159265358979323846);
+            hopPhase += dt * ((state == FLEE || state == PANIC) ? 13.f : 6.5f);
+        }
+    } else {
+        hopPhase += dt * 1.2f;
+    }
+
+    float ox = x - centerX, oz = z - centerZ;
+    float r = std::sqrt(ox * ox + oz * oz);
+    if (r > worldBounds && r > 1e-4f) {
+        x = centerX + ox / r * worldBounds;
+        z = centerZ + oz / r * worldBounds;
+    }
+    float hdx = x - homeX, hdz = z - homeZ;
+    float hr = std::sqrt(hdx * hdx + hdz * hdz);
+    float lim = info.farmRange * 1.25f;
+    if (hr > lim && hr > 1e-4f) {
+        x = homeX + hdx / hr * lim;
+        z = homeZ + hdz / hr * lim;
+    }
+
+    anX_[i] = x; anZ_[i] = z; anY_[i] = y;
+    anYaw_[i] = yaw;
+    anHunger_[i] = hunger;
+    anThirst_[i] = thirst;
+    anHealth_[i] = health;
+    anHopPhase_[i] = hopPhase;
+    anAge_[i] = age;
+    anGestation_[i] = gestation;
+    anGrowth_[i] = growth;
+    anStage_[i] = stage;
+    anTargetX_[i] = targetX; anTargetZ_[i] = targetZ;
+    anTargetId_[i] = targetId;
+    anStateTimer_[i] = stateTimer;
+    anState_[i] = state;
+    anMoving_[i] = moving ? 1 : 0;
+    anRng_[i] = rng.exportState();
+}
+
 // ---------------------------------------------------------------------------
 // Fixed simulation tick
 // ---------------------------------------------------------------------------
@@ -4396,6 +4765,8 @@ void Simulation::tickOnce(float dt) {
             updateChickenAI(i, aiDt, cx, cz, bounds);
         } else if (k == COW) {
             updateCowAI(i, aiDt, cx, cz, bounds);
+        } else if (k == PIG) {
+            updatePigAI(i, aiDt, cx, cz, bounds);
         } else {
             updateAnimal(i, aiDt, cx, cz, bounds, herdCX_[k], herdCZ_[k], herdCount_[k]);
         }

@@ -1,6 +1,9 @@
 package com.simoria.world
 
+import kotlin.math.PI
+import kotlin.math.cos
 import kotlin.math.max
+import kotlin.math.sin
 
 /**
  * Builds a heavily culled terrain mesh from a [TerrainWorld].
@@ -806,6 +809,262 @@ object VoxelMeshBuilder {
         out.quadIndices(base)
     }
 
+    // --- Ground-flora multi-box models ------------------------------------
+
+    /** Deterministic 0..15 hash from cell coords so plants vary per column. */
+    private fun plantHash(x: Int, y: Int, z: Int): Int {
+        var h = x * 374761393 + y * 668265263 + z * 1274126177
+        h = (h xor (h ushr 13)) * 1274126177
+        return h xor (h ushr 16)
+    }
+
+    /** Emit one axis-aligned box as 6 shaded faces. Centre-based sizes. */
+    private fun emitBox(
+        out: MeshWriter,
+        cx: Float, cy: Float, cz: Float,
+        sx: Float, sy: Float, sz: Float,
+        r: Float, g: Float, b: Float,
+        ao: Float = 1f
+    ) {
+        val x0 = cx - sx * 0.5f; val x1 = cx + sx * 0.5f
+        val y0 = cy - sy * 0.5f; val y1 = cy + sy * 0.5f
+        val z0 = cz - sz * 0.5f; val z1 = cz + sz * 0.5f
+        // (nx,ny,nz) + 4 CCW corners + face shade.
+        val faces = arrayOf(
+            floatArrayOf(0f, 1f, 0f, x0, y1, z1, x1, y1, z1, x1, y1, z0, x0, y1, z0, 1f),
+            floatArrayOf(0f, -1f, 0f, x0, y0, z0, x1, y0, z0, x1, y0, z1, x0, y0, z1, 0.55f),
+            floatArrayOf(1f, 0f, 0f, x1, y1, z1, x1, y0, z1, x1, y0, z0, x1, y1, z0, 0.78f),
+            floatArrayOf(-1f, 0f, 0f, x0, y1, z0, x0, y0, z0, x0, y0, z1, x0, y1, z1, 0.70f),
+            floatArrayOf(0f, 0f, 1f, x0, y1, z1, x0, y0, z1, x1, y0, z1, x1, y1, z1, 0.86f),
+            floatArrayOf(0f, 0f, -1f, x1, y1, z0, x1, y0, z0, x0, y0, z0, x0, y1, z0, 0.74f)
+        )
+        for (f in faces) {
+            val sh = f[15] * ao
+            val cr = (r * sh).coerceIn(0f, 1f)
+            val cg = (g * sh).coerceIn(0f, 1f)
+            val cb = (b * sh).coerceIn(0f, 1f)
+            val nx = f[0]; val ny = f[1]; val nz = f[2]
+            val base = out.beginQuad()
+            for (ci in 0 until 4) {
+                val o = 3 + ci * 3
+                out.vertex(f[o], f[o + 1], f[o + 2], nx, ny, nz, cr, cg, cb, 1f)
+            }
+            out.quadIndices(base)
+        }
+    }
+
+    /**
+     * Multi-box ground-flora models rooted at cell (x, y, z) — the model
+     * grows upward from the block's base. Each species has a distinct
+     * silhouette; [plantHash] picks per-column jitter so clusters never
+     * look stamped.
+     */
+    private fun emitPlantModel(out: MeshWriter, type: BlockType, x: Int, y: Int, z: Int) {
+        val h = plantHash(x, y, z)
+        val jx = ((h and 7) - 3.5f) * 0.04f
+        val jz = (((h shr 3) and 7) - 3.5f) * 0.04f
+        val jh = 0.88f + ((h shr 6) and 7) * 0.04f
+        val bx = x + 0.5f + jx
+        val bz = z + 0.5f + jz
+        val by = y.toFloat()
+
+        when (type) {
+            BlockType.FLOWER, BlockType.FLOWER_YELLOW, BlockType.FLOWER_BLUE -> {
+                val petal = BlockType.unpackRgba(type.rgba)
+                val stemH = 0.42f * jh
+                emitBox(out, bx, by + stemH * 0.5f, bz, 0.07f, stemH, 0.07f, 0.28f, 0.55f, 0.24f)
+                val py = by + stemH + 0.06f
+                val pw = 0.34f + (h and 3) * 0.03f
+                emitBox(out, bx, py, bz, pw, 0.10f, 0.14f, petal[0], petal[1], petal[2])
+                emitBox(out, bx, py, bz, 0.14f, 0.10f, pw, petal[0], petal[1], petal[2])
+                emitBox(out, bx, py + 0.04f, bz, 0.12f, 0.08f, 0.12f, 0.95f, 0.82f, 0.28f)
+                if ((h shr 8) and 1 == 1) {
+                    val ox = bx + 0.18f; val oz = bz - 0.14f
+                    val sh2 = 0.30f * jh
+                    emitBox(out, ox, by + sh2 * 0.5f, oz, 0.06f, sh2, 0.06f, 0.28f, 0.55f, 0.24f)
+                    emitBox(out, ox, by + sh2 + 0.05f, oz, 0.24f, 0.08f, 0.10f, petal[0], petal[1], petal[2])
+                    emitBox(out, ox, by + sh2 + 0.05f, oz, 0.10f, 0.08f, 0.24f, petal[0], petal[1], petal[2])
+                }
+            }
+
+            BlockType.LEAVES_BUSH -> {
+                val leaf = BlockType.unpackRgba(type.rgba)
+                val leafD = floatArrayOf(leaf[0] * 0.72f, leaf[1] * 0.72f, leaf[2] * 0.72f)
+                val leafL = floatArrayOf(
+                    (leaf[0] * 1.18f).coerceAtMost(1f),
+                    (leaf[1] * 1.18f).coerceAtMost(1f),
+                    (leaf[2] * 1.15f).coerceAtMost(1f)
+                )
+                val s = jh
+                emitBox(out, bx, by + 0.22f * s, bz, 0.78f, 0.40f, 0.78f, leafD[0], leafD[1], leafD[2])
+                emitBox(out, bx, by + 0.48f * s, bz, 0.66f, 0.34f, 0.66f, leaf[0], leaf[1], leaf[2])
+                emitBox(out, bx, by + 0.72f * s, bz, 0.44f, 0.28f, 0.44f, leafL[0], leafL[1], leafL[2])
+                emitBox(out, bx + 0.28f, by + 0.40f * s, bz + 0.12f, 0.34f, 0.30f, 0.34f, leaf[0], leaf[1], leaf[2])
+                emitBox(out, bx - 0.26f, by + 0.36f * s, bz - 0.16f, 0.32f, 0.28f, 0.32f, leafD[0], leafD[1], leafD[2])
+                if ((h shr 4) and 3 == 0) {
+                    emitBox(out, bx + 0.16f, by + 0.58f * s, bz + 0.22f, 0.12f, 0.12f, 0.12f, 0.85f, 0.22f, 0.20f)
+                }
+            }
+
+            BlockType.FERN -> {
+                val frond = BlockType.unpackRgba(type.rgba)
+                val frondD = floatArrayOf(frond[0] * 0.65f, frond[1] * 0.70f, frond[2] * 0.65f)
+                val s = jh
+                emitBox(out, bx, by + 0.18f * s, bz, 0.22f, 0.32f, 0.22f, frondD[0], frondD[1], frondD[2])
+                val dirs = arrayOf(1f to 0f, -1f to 0f, 0f to 1f, 0f to -1f)
+                for (i in dirs.indices) {
+                    val dx = dirs[i].first
+                    val dz = dirs[i].second
+                    val len = 0.55f + ((h shr (i * 2)) and 3) * 0.06f
+                    emitBox(out, bx + dx * len * 0.30f, by + (0.30f + i * 0.04f) * s, bz + dz * len * 0.30f,
+                        if (dx != 0f) len * 0.55f else 0.10f, 0.09f, if (dz != 0f) len * 0.55f else 0.10f,
+                        frond[0], frond[1], frond[2])
+                    emitBox(out, bx + dx * len * 0.72f, by + (0.48f + i * 0.05f) * s, bz + dz * len * 0.72f,
+                        if (dx != 0f) len * 0.40f else 0.08f, 0.08f, if (dz != 0f) len * 0.40f else 0.08f,
+                        (frond[0] * 1.1f).coerceAtMost(1f), (frond[1] * 1.1f).coerceAtMost(1f), frond[2])
+                }
+                emitBox(out, bx, by + 0.72f * s, bz, 0.10f, 0.28f, 0.10f, frond[0], frond[1], frond[2])
+            }
+
+            BlockType.MUSHROOM -> {
+                val s = jh
+                emitBox(out, bx, by + 0.16f * s, bz, 0.16f, 0.32f, 0.16f, 0.94f, 0.90f, 0.80f)
+                emitBox(out, bx, by + 0.36f * s, bz, 0.52f, 0.16f, 0.52f, 0.91f, 0.30f, 0.24f)
+                emitBox(out, bx, by + 0.48f * s, bz, 0.36f, 0.12f, 0.36f, 1.00f, 0.35f, 0.28f)
+                emitBox(out, bx, by + 0.56f * s, bz, 0.18f, 0.08f, 0.18f, 1.00f, 0.40f, 0.32f)
+                emitBox(out, bx + 0.14f, by + 0.46f * s, bz + 0.10f, 0.10f, 0.06f, 0.10f, 0.97f, 0.96f, 0.92f)
+                emitBox(out, bx - 0.12f, by + 0.44f * s, bz - 0.12f, 0.09f, 0.06f, 0.09f, 0.97f, 0.96f, 0.92f)
+                if ((h shr 5) and 1 == 1) {
+                    emitBox(out, bx + 0.08f, by + 0.44f * s, bz - 0.16f, 0.08f, 0.05f, 0.08f, 0.97f, 0.96f, 0.92f)
+                }
+                if ((h shr 9) and 1 == 1) {
+                    val ox = bx + 0.30f; val oz = bz + 0.22f
+                    emitBox(out, ox, by + 0.10f, oz, 0.10f, 0.20f, 0.10f, 0.94f, 0.90f, 0.80f)
+                    emitBox(out, ox, by + 0.24f, oz, 0.32f, 0.12f, 0.32f, 0.91f, 0.30f, 0.24f)
+                    emitBox(out, ox, by + 0.32f, oz, 0.16f, 0.07f, 0.16f, 1.00f, 0.35f, 0.28f)
+                }
+            }
+
+            BlockType.LAVENDER -> {
+                val bud = BlockType.unpackRgba(type.rgba)
+                val s = jh
+                val spikes = 3 + ((h shr 2) and 1)
+                for (i in 0 until spikes) {
+                    val ang = ((h + i * 97) and 255) * (PI.toFloat() / 128f)
+                    val rad = 0.08f + (i % 3) * 0.07f
+                    val sx = bx + cos(ang) * rad
+                    val sz = bz + sin(ang) * rad
+                    val top = (0.55f + (i % 3) * 0.12f) * s
+                    emitBox(out, sx, by + top * 0.45f, sz, 0.05f, top * 0.90f, 0.05f, 0.36f, 0.52f, 0.30f)
+                    emitBox(out, sx, by + top, sz, 0.13f, 0.16f, 0.13f, bud[0], bud[1], bud[2])
+                    emitBox(out, sx, by + top + 0.14f, sz, 0.11f, 0.12f, 0.11f,
+                        (bud[0] * 1.12f).coerceAtMost(1f), (bud[1] * 1.12f).coerceAtMost(1f), bud[2])
+                    emitBox(out, sx, by + top + 0.25f, sz, 0.07f, 0.10f, 0.07f,
+                        bud[0] * 0.90f, bud[1] * 0.90f, bud[2] * 0.95f)
+                }
+                emitBox(out, bx, by + 0.08f, bz, 0.30f, 0.08f, 0.10f, 0.36f, 0.52f, 0.30f)
+                emitBox(out, bx, by + 0.10f, bz, 0.10f, 0.08f, 0.30f, 0.36f, 0.52f, 0.30f)
+            }
+
+            BlockType.CLOVER -> {
+                val leaf = BlockType.unpackRgba(type.rgba)
+                val leafD = floatArrayOf(leaf[0] * 0.78f, leaf[1] * 0.82f, leaf[2] * 0.78f)
+                val s = jh
+                val pads = 3 + ((h shr 7) and 1)
+                for (i in 0 until pads) {
+                    val ang = ((h * 3 + i * 85) and 255) * (PI.toFloat() / 128f)
+                    val rad = 0.14f + (i % 2) * 0.10f
+                    val px = bx + cos(ang) * rad
+                    val pz = bz + sin(ang) * rad
+                    val py = by + (0.14f + (i % 3) * 0.06f) * s
+                    emitBox(out, px, by + 0.07f * s, pz, 0.05f, 0.14f, 0.05f, leafD[0], leafD[1], leafD[2])
+                    emitBox(out, px, py, pz, 0.28f, 0.08f, 0.28f, leaf[0], leaf[1], leaf[2])
+                    emitBox(out, px + cos(ang) * 0.12f, py + 0.02f, pz + sin(ang) * 0.12f,
+                        0.16f, 0.07f, 0.16f,
+                        (leaf[0] * 1.15f).coerceAtMost(1f), (leaf[1] * 1.12f).coerceAtMost(1f), leaf[2])
+                }
+                if ((h shr 10) and 3 == 0) {
+                    emitBox(out, bx + 0.10f, by + 0.34f * s, bz - 0.08f, 0.12f, 0.10f, 0.12f, 0.96f, 0.96f, 0.93f)
+                }
+            }
+
+            BlockType.CATTAIL -> {
+                val s = jh
+                val h1 = 0.95f * s
+                emitBox(out, bx, by + h1 * 0.45f, bz, 0.07f, h1 * 0.90f, 0.07f, 0.38f, 0.58f, 0.28f)
+                emitBox(out, bx, by + h1 * 0.88f, bz, 0.16f, 0.34f, 0.16f, 0.42f, 0.28f, 0.12f)
+                emitBox(out, bx, by + h1 * 0.88f + 0.20f, bz, 0.12f, 0.10f, 0.12f, 0.36f, 0.24f, 0.10f)
+                emitBox(out, bx + 0.16f, by + 0.35f * s, bz + 0.06f, 0.08f, 0.55f, 0.06f, 0.38f, 0.58f, 0.28f)
+                emitBox(out, bx + 0.28f, by + 0.55f * s, bz + 0.10f, 0.07f, 0.35f, 0.06f, 0.42f, 0.64f, 0.31f)
+                if ((h shr 4) and 1 == 1) {
+                    val ox = bx - 0.22f; val oz = bz - 0.16f
+                    val h2 = 0.65f * s
+                    emitBox(out, ox, by + h2 * 0.45f, oz, 0.06f, h2 * 0.90f, 0.06f, 0.38f, 0.58f, 0.28f)
+                    emitBox(out, ox, by + h2 * 0.86f, oz, 0.13f, 0.26f, 0.13f, 0.42f, 0.28f, 0.12f)
+                }
+            }
+
+            BlockType.SUNFLOWER -> {
+                val petal = BlockType.unpackRgba(type.rgba)
+                val s = jh
+                val th = 1.05f * s
+                emitBox(out, bx, by + th * 0.45f, bz, 0.12f, th * 0.90f, 0.12f, 0.32f, 0.54f, 0.26f)
+                emitBox(out, bx + 0.22f, by + th * 0.35f, bz, 0.36f, 0.10f, 0.22f, 0.37f, 0.62f, 0.30f)
+                emitBox(out, bx - 0.20f, by + th * 0.55f, bz + 0.06f, 0.32f, 0.09f, 0.20f, 0.32f, 0.54f, 0.26f)
+                val hy = by + th + 0.10f
+                emitBox(out, bx, hy, bz + 0.06f, 0.72f, 0.72f, 0.12f, petal[0], petal[1], petal[2])
+                emitBox(out, bx, hy, bz + 0.12f, 0.44f, 0.44f, 0.10f, 0.36f, 0.24f, 0.10f)
+                emitBox(out, bx, hy, bz + 0.16f, 0.28f, 0.28f, 0.06f, 0.45f, 0.30f, 0.12f)
+                emitBox(out, bx, hy + 0.40f, bz + 0.06f, 0.22f, 0.18f, 0.10f, petal[0], petal[1], petal[2])
+                emitBox(out, bx, hy - 0.40f, bz + 0.06f, 0.22f, 0.18f, 0.10f, petal[0], petal[1], petal[2])
+                emitBox(out, bx + 0.40f, hy, bz + 0.06f, 0.18f, 0.22f, 0.10f, petal[0], petal[1], petal[2])
+                emitBox(out, bx - 0.40f, hy, bz + 0.06f, 0.18f, 0.22f, 0.10f, petal[0], petal[1], petal[2])
+            }
+
+            BlockType.TALL_GRASS -> {
+                val blade = BlockType.unpackRgba(type.rgba)
+                val bladeD = floatArrayOf(blade[0] * 0.70f, blade[1] * 0.75f, blade[2] * 0.70f)
+                val s = jh
+                val n = 4 + ((h shr 3) and 3)
+                for (i in 0 until n) {
+                    val ang = ((h + i * 41) and 255) * (PI.toFloat() / 128f)
+                    val rad = 0.06f + (i % 4) * 0.07f
+                    val px = bx + cos(ang) * rad
+                    val pz = bz + sin(ang) * rad
+                    val bh = (0.35f + ((h shr (i * 2)) and 7) * 0.05f) * s
+                    val c = if (i % 2 == 0) blade else bladeD
+                    emitBox(out, px, by + bh * 0.5f, pz, 0.06f, bh, 0.06f, c[0], c[1], c[2])
+                    emitBox(out, px, by + bh + 0.06f, pz, 0.05f, 0.12f, 0.05f,
+                        (c[0] * 1.1f).coerceAtMost(1f), (c[1] * 1.1f).coerceAtMost(1f), c[2])
+                }
+            }
+
+            BlockType.REED -> {
+                val reed = BlockType.unpackRgba(type.rgba)
+                val reedD = floatArrayOf(reed[0] * 0.70f, reed[1] * 0.72f, reed[2] * 0.65f)
+                val s = jh
+                val n = 3 + ((h shr 5) and 3)
+                for (i in 0 until n) {
+                    val ang = ((h * 5 + i * 53) and 255) * (PI.toFloat() / 128f)
+                    val rad = 0.05f + (i % 3) * 0.09f
+                    val px = bx + cos(ang) * rad
+                    val pz = bz + sin(ang) * rad
+                    val rh = (0.70f + ((h shr (i * 3)) and 7) * 0.07f) * s
+                    val c = if (i % 2 == 0) reed else reedD
+                    emitBox(out, px, by + rh * 0.5f, pz, 0.07f, rh, 0.07f, c[0], c[1], c[2])
+                    if (i % 2 == 0 && rh > 0.85f) {
+                        emitBox(out, px, by + rh + 0.10f, pz, 0.12f, 0.22f, 0.12f, 0.55f, 0.40f, 0.22f)
+                    }
+                }
+            }
+
+            else -> {
+                val c = BlockType.unpackRgba(type.rgba)
+                emitBox(out, bx, by + 0.25f, bz, 0.40f, 0.50f, 0.40f, c[0], c[1], c[2])
+            }
+        }
+    }
+
     private fun buildWorld(
         world: TerrainWorld,
         maxY: Int,
@@ -867,10 +1126,18 @@ object VoxelMeshBuilder {
                         val id = world.getBlockId(x, y, z)
                         if (id != 0) {
                             val type = BlockType.fromId(id)
-                            if (type.isLiquid == includeWater) {
+                            if (type.isPlant) {
+                                // Ground flora: one multi-box model per cell on
+                                // the first face pass; never cube faces, never
+                                // greedy-merged, never occludes neighbours.
+                                if (face == 0 && !includeWater) {
+                                    emitPlantModel(out, type, x, y, z)
+                                }
+                            } else if (type.isLiquid == includeWater) {
                                 val otherId = world.getBlockId(x + nrmX, y + nrmY, z + nrmZ)
                                 val other = if (otherId == 0) BlockType.AIR else BlockType.fromId(otherId)
                                 val visible = other == BlockType.AIR ||
+                                    other.isPlant ||
                                     (other.isLiquid && !type.isLiquid) ||
                                     (other.isTransparent && !type.isTransparent)
                                 if (visible && !(type.isLiquid && other.isSolid)) {

@@ -151,7 +151,7 @@ class SceneRenderer(
         private const val BEAM_COUNT = 8
 
         /** How much of the direct sun is occluded inside cast shadows. */
-        private const val SHADOW_STRENGTH = 0.90f
+        private const val SHADOW_STRENGTH = 1.0f
 
         /** Opaque blue-sky background — never dark/muddy when the feed lapses. */
         private const val CLEAR_R = 0.55f

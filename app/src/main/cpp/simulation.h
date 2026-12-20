@@ -77,6 +77,12 @@ constexpr float kChickenHungerDecayPerSec = 0.35f;
 constexpr float kChickenThirstDecayPerSec = 0.50f;
 constexpr float kCowHungerDecayPerSec = 0.18f;
 constexpr float kCowThirstDecayPerSec = 0.22f;
+// Pigs: hungrier omnivores with a shorter breeding cycle than cows.
+constexpr float kPigHungerDecayPerSec = 0.26f;
+constexpr float kPigThirstDecayPerSec = 0.24f;
+constexpr float kPigGestationSeconds = 14.f;
+constexpr float kPigMateCooldownSeconds = 900.f; // 15 wall-clock minutes
+constexpr float kPigRootBonus = 32.f;            // truffle find while rooting
 constexpr float kAnimalDrinkRatePerSec = 18.f;
 constexpr float kRainThirstRestorePerSec = 4.f;
 constexpr float kGrassRegrowSeconds = 45.f;
@@ -261,6 +267,7 @@ private:
     void stampWater(int cx, int cz, int topY, float radius, int height);
     void spreadGrass(int cx, int cz, float radius);
     void scatterMeadowTufts(int cx, int cz, int baseY, float radius);
+    void scatterGroundFlora();
     void placeHumanCamp(int cx, int cz, int baseY);
     void setBlockTracked(int x, int y, int z, uint8_t type);
     void applyTerrainTool(int tool, float worldX, float worldZ, int brush);
@@ -283,6 +290,7 @@ private:
                       float herdCX, float herdCZ, int herdCount);
     void updateChickenAI(int i, float dt, float centerX, float centerZ, float worldBounds);
     void updateCowAI(int i, float dt, float centerX, float centerZ, float worldBounds);
+    void updatePigAI(int i, float dt, float centerX, float centerZ, float worldBounds);
     void updateVillager(int i, float dt, float centerX, float centerZ, float worldBounds);
     void moveVillagerBehavior(int i, float dt, float centerX, float centerZ, float worldBounds);
     void moveAnimalMovement(int i, float dt, float centerX, float centerZ, float worldBounds);
@@ -311,6 +319,9 @@ private:
     int findCowHerdTarget(int selfIdx, float x, float z, float homeX, float homeZ,
                           float homeRange, float& tx, float& tz, Rng& rng) const;
     int findCowMatePartner(int selfIdx, float x, float z, float& px, float& pz) const;
+    int findPigHerdTarget(int selfIdx, float x, float z, float homeX, float homeZ,
+                          float homeRange, float& tx, float& tz, Rng& rng) const;
+    int findPigMatePartner(int selfIdx, float x, float z, float& px, float& pz) const;
 
     // Trees / flora
     int treeTrunkHeight(int style, int stage) const;
@@ -690,6 +701,7 @@ private:
     // allocation in host tests / callers.
     std::unique_ptr<SpatialGrid> chickenGrid_;
     std::unique_ptr<SpatialGrid> cowGrid_;
+    std::unique_ptr<SpatialGrid> pigGrid_;
     std::unique_ptr<SpatialGrid> eggGrid_;
     float herdCX_[ANIMAL_KIND_COUNT];
     float herdCZ_[ANIMAL_KIND_COUNT];
