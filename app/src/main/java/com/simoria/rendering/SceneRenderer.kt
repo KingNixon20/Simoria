@@ -157,6 +157,36 @@ class SceneRenderer(
         private const val CLEAR_R = 0.55f
         private const val CLEAR_G = 0.74f
         private const val CLEAR_B = 0.93f
+
+        // --- GL_EXT_disjoint_timer_query (enums not exposed by GLES30) ----
+        /** GL_TIME_ELAPSED_EXT — nanoseconds spent between begin/end. */
+        private const val GL_TIME_ELAPSED_EXT = 0x88BF
+        /** GL_GPU_DISJOINT_EXT — set when pending results were invalidated. */
+        private const val GL_GPU_DISJOINT_EXT = 0x8FBB
+
+        // Physical query slots. Only one GL_TIME_ELAPSED query may be active
+        // at a time, so the scene pass is split into two segments around the
+        // water pass and summed back into one "scene" figure.
+        private const val GPU_ROOM = 0
+        private const val GPU_SHADOW = 1
+        private const val GPU_SCENE_A = 2
+        private const val GPU_SCENE_B = 3
+        private const val GPU_WATER = 4
+        private const val GPU_PHYS_COUNT = 5
+
+        // Logical PROFILE sections (scene = scene-A + scene-B).
+        private const val GPU_SEC_ROOM = 0
+        private const val GPU_SEC_SHADOW = 1
+        private const val GPU_SEC_SCENE = 2
+        private const val GPU_SEC_WATER = 3
+        private const val GPU_SECTIONS = 4
+
+        /**
+         * Cloud puffs drift on the sim tick, not per rendered frame, so the
+         * lattice is re-meshed at most at this rate (10 Hz — same rationale
+         * as the shadow dirty throttle) instead of every other entity frame.
+         */
+        private const val CLOUD_REBUILD_MIN_INTERVAL_NS = 100_000_000L
     }
 
     private val freeMode: Boolean get() = freeCam != null
@@ -246,6 +276,32 @@ class SceneRenderer(
     private var lastLodBuildNs = 0L
     private var appliedLodStep = 0
 
+    // --- GPU timer queries (GL_EXT_disjoint_timer_query) -----------------
+    // Results are read a frame later and only when the driver reports them
+    // available: timing never blocks the pipeline. A device without the
+    // extension (or a driver that rejects the query target) leaves
+    // [gpuQueriesReady] false and every gpuBegin/gpuEnd becomes a no-op, so
+    // the PROFILE line simply logs gpuN=0 there.
+    private var gpuExtOk = false
+    private var gpuDisjointOk = false
+    private var gpuQueriesReady = false
+    private var gpuErrorChecked = false
+    /** Physical query ids: room, shadow, scene-A, scene-B, water. */
+    private val gpuQuery = IntArray(GPU_PHYS_COUNT)
+    /** Bitmask of issued queries whose result has not been read yet. */
+    private var gpuAwaiting = 0
+    /** Physical slot with an open query (-1 = none). */
+    private var gpuActive = -1
+    /** False while a previous frame's result is still pending. */
+    private var gpuCanIssue = false
+    /** Window accumulators per logical section (scene = A + B segments). */
+    private val profGpuNsSum = LongArray(GPU_SECTIONS)
+    private val profGpuNsMax = LongArray(GPU_SECTIONS)
+    private val profGpuSamples = IntArray(GPU_SECTIONS)
+    private var profGpuFrameNsSum = 0L
+    private var profGpuFrameNsMax = 0L
+    private var profGpuFrames = 0
+
     // Shadow-map throttling: only re-render when geometry, model/anchor pose
     // or light direction actually changed (static shadows are cached).
     private var shadowCacheValid = false
@@ -324,6 +380,14 @@ class SceneRenderer(
     private var opaqueMegaDirty: BooleanArray = BooleanArray(0)
     private var waterMegaDirty: BooleanArray = BooleanArray(0)
     private var lodDirty: BooleanArray = BooleanArray(0)
+    // Coalescing rebuild queues for the fine-chunk passes. offer() is
+    // idempotent (the queued bit is the dedup key), so rapid sculpting that
+    // re-hits the same chunk/mega every frame collapses into one pending
+    // entry before VoxelMeshBuilder ever runs. The dirty flags remain the
+    // source of truth: entries are re-validated on poll, and an empty queue
+    // is refilled from the flags so a missed offer can never strand an edit.
+    private var opaqueQueue = CoalesceQueue(0)
+    private var waterQueue = CoalesceQueue(0)
     @Volatile
     private var waterMeshFrameCounter = 0
     private var meshedWorld: TerrainWorld? = null
@@ -399,8 +463,19 @@ class SceneRenderer(
     private val entityRenderer = VoxelEntityRenderer()
     private var entityFrame = 0
     private var cloudFrame = 1
+    private var lastCloudBuildNs = 0L
     private var lastEntityTick = -1L
     private var entitiesEverBuilt = false
+    // Per-bucket entity rebuild dirt (single GLMesh VBO + glBufferSubData is
+    // retained — only the buckets whose inputs changed do emission work).
+    // Dynamic: villagers/animals/particles/birds/falling trees (animated).
+    // Static: campfires and other idle props (cached in VoxelEntityRenderer).
+    private var entityDynamicDirty = true
+    private var entityStaticDirty = true
+    private var entityStaticSig = -1
+    // Persistent bird scratch — the rebuild used to allocate a fresh
+    // ArrayList<Bird> every 1–2 frames (GC churn in the entity= stage).
+    private val birdScratch = ArrayList<EcosystemSimulation.Bird>(48)
 
     // Pending tap in view space
     @Volatile
@@ -649,6 +724,7 @@ class SceneRenderer(
         shadowDirty = true
         shadowHasLastModel = false
         ensureShadowMap(perfPreset)
+        initGpuTimers()
         deleteScaleTarget()
         ensureWaterFieldTexture()
         buildTableMeshes()
@@ -703,6 +779,7 @@ class SceneRenderer(
 
     override fun onDrawFrame(gl: GL10?) {
         if (!ready) return
+        gpuBeginFrame()
         val now = SystemClock.elapsedRealtimeNanos()
         val frameNs = now - lastNanos
         val dt = (frameNs / 1_000_000_000.0).toFloat().coerceIn(0f, 0.05f)
@@ -827,11 +904,14 @@ class SceneRenderer(
             drawReticle()
         } else if (ar.isPlaced) {
             val ts = SystemClock.elapsedRealtimeNanos()
+            gpuBegin(GPU_SHADOW)
             val hasShadow = renderShadowMap(ldx, ldy, ldz, preset)
+            gpuEnd(GPU_SHADOW)
             val shadowDt = SystemClock.elapsedRealtimeNanos() - ts
             profShadowNs += shadowDt
             if (shadowDt > profShadowNsMax) profShadowNsMax = shadowDt
             val td = SystemClock.elapsedRealtimeNanos()
+            // drawSceneMeshes times its own scene/water segments internally.
             drawSceneMeshes(
                 snap, ldx, ldy, ldz, lr, lg, lb, amb,
                 day.skyTintR, day.skyTintG, day.skyTintB, hasShadow, preset
@@ -889,7 +969,9 @@ class SceneRenderer(
         processCreateInput(dt)
         processTerrainInput(dt)
         consumeTapFree()
-        drawRoomBackground(day, amb)
+        gpuBegin(GPU_ROOM)
+        drawRoomBackground(day, amb, preset)
+        gpuEnd(GPU_ROOM)
 
         t0 = SystemClock.elapsedRealtimeNanos()
         updateTerrainMeshes(preset)
@@ -906,11 +988,14 @@ class SceneRenderer(
         GLES30.glEnable(GLES30.GL_DEPTH_TEST)
         GLES30.glDisable(GLES30.GL_CULL_FACE)
         val ts = SystemClock.elapsedRealtimeNanos()
+        gpuBegin(GPU_SHADOW)
         val hasShadow = renderShadowMap(ldx, ldy, ldz, preset)
+        gpuEnd(GPU_SHADOW)
         val shadowDt = SystemClock.elapsedRealtimeNanos() - ts
         profShadowNs += shadowDt
         if (shadowDt > profShadowNsMax) profShadowNsMax = shadowDt
         val td = SystemClock.elapsedRealtimeNanos()
+        // drawSceneMeshes times its own scene/water segments internally.
         drawSceneMeshes(
             snap, ldx, ldy, ldz, lr, lg, lb, amb,
             day.skyTintR, day.skyTintG, day.skyTintB, hasShadow, preset
@@ -970,6 +1055,22 @@ class SceneRenderer(
         sim.reportMeshStats(dirtyChunksMeshedThisFrame, sim.lastJniPollMs)
         sim.resetProfileCounters()
 
+        // GPU time from GL_TIME_ELAPSED queries (results arrive a frame late,
+        // so the window may lag CPU stages by one frame). gpuN = frames with
+        // a complete sample; 0 means the extension is missing or timing was
+        // skipped for the whole window.
+        val gpuN = profGpuFrames
+        val gpuAvgMs = if (gpuN > 0) profGpuFrameNsSum / 1e6f / gpuN else 0f
+        val gpuMaxMs = profGpuFrameNsMax / 1e6f
+        fun sectionMs(sec: Int): Float {
+            val s = profGpuSamples[sec]
+            return if (s > 0) profGpuNsSum[sec] / 1e6f / s else 0f
+        }
+        val gpuRoomMs = sectionMs(GPU_SEC_ROOM)
+        val gpuShadowMs = sectionMs(GPU_SEC_SHADOW)
+        val gpuSceneMs = sectionMs(GPU_SEC_SCENE)
+        val gpuWaterMs = sectionMs(GPU_SEC_WATER)
+
         Log.i(
             TAG,
             String.format(
@@ -985,7 +1086,9 @@ class SceneRenderer(
                     "uiRecomp=%d uiRecompMaxGap=%.0fms | " +
                     "shadowRes=%d shadowPasses=%d lodBuilds=%d megaCombines=%d " +
                     "waterCells=%d activeMax=%d flowSteps=%d waterGrace=%.1f " +
-                    "waterRebuilds=%d dirtyOpaqueMax=%d dirtyWaterMax=%d",
+                    "waterRebuilds=%d dirtyOpaqueMax=%d dirtyWaterMax=%d | " +
+                    "gpu=%.2f/%.2fms gpuN=%d room=%.2f shadow=%.2f scene=%.2f " +
+                    "water=%.2f",
                 preset.label,
                 waterQuality.label,
                 fps,
@@ -1036,7 +1139,14 @@ class SceneRenderer(
                 sim.waterGraceRemaining,
                 profWaterRebuilds,
                 profDirtyOpaqueMax,
-                profDirtyWaterMax
+                profDirtyWaterMax,
+                gpuAvgMs,
+                gpuMaxMs,
+                gpuN,
+                gpuRoomMs,
+                gpuShadowMs,
+                gpuSceneMs,
+                gpuWaterMs
             )
         )
         profFrames = 0
@@ -1070,12 +1180,141 @@ class SceneRenderer(
         profMirrorNsMax = 0L
         profLodBuilds = 0
         profMegaCombines = 0
+        profGpuFrameNsSum = 0L
+        profGpuFrameNsMax = 0L
+        profGpuFrames = 0
+        for (s in 0 until GPU_SECTIONS) {
+            profGpuNsSum[s] = 0L
+            profGpuNsMax[s] = 0L
+            profGpuSamples[s] = 0
+        }
     }
 
     private fun countDirty(flags: BooleanArray): Int {
         var c = 0
         for (b in flags) if (b) c++
         return c
+    }
+
+    // ------------------------------------------------------------------
+    // GPU timer queries (GL_EXT_disjoint_timer_query)
+    // ------------------------------------------------------------------
+
+    /** Detect the extension and allocate query objects (GL thread only). */
+    private fun initGpuTimers() {
+        // Forget any previous context's query names WITHOUT deleting them:
+        // onSurfaceCreated may run against a replaced context where those
+        // ids now alias unrelated objects in the shared GL namespace.
+        forgetGpuTimers()
+        val tokens = (GLES30.glGetString(GLES30.GL_EXTENSIONS) ?: "").split(' ')
+        gpuDisjointOk = tokens.contains("GL_EXT_disjoint_timer_query")
+        gpuExtOk = gpuDisjointOk || tokens.contains("GL_EXT_disjoint_timer_query2")
+        if (!gpuExtOk) {
+            Log.i(TAG, "GPU timers off: GL_EXT_disjoint_timer_query not exposed")
+            return
+        }
+        GLES30.glGenQueries(GPU_PHYS_COUNT, gpuQuery, 0)
+        for (id in gpuQuery) {
+            if (id == 0) {
+                Log.w(TAG, "GPU timers off: glGenQueries failed")
+                forgetGpuTimers()
+                return
+            }
+        }
+        gpuQueriesReady = true
+        Log.i(TAG, "GPU timers on: GL_EXT_disjoint_timer_query")
+    }
+
+    /** Delete query objects on a live context, then drop the bookkeeping. */
+    private fun releaseGpuTimers() {
+        if (gpuQueriesReady) GLES30.glDeleteQueries(GPU_PHYS_COUNT, gpuQuery, 0)
+        forgetGpuTimers()
+    }
+
+    private fun forgetGpuTimers() {
+        java.util.Arrays.fill(gpuQuery, 0)
+        gpuQueriesReady = false
+        gpuAwaiting = 0
+        gpuActive = -1
+        gpuCanIssue = false
+        gpuErrorChecked = false
+    }
+
+    /**
+     * Start-of-frame bookkeeping: drain whatever results the driver has
+     * already produced (never blocking) and decide whether new queries may
+     * be issued. A frame whose previous results are still pending skips
+     * timing entirely rather than stalling on the GPU or reusing an
+     * outstanding query name.
+     */
+    private fun gpuBeginFrame() {
+        if (!gpuQueriesReady) return
+        if (gpuDisjointOk) {
+            val dis = IntArray(1)
+            GLES30.glGetIntegerv(GL_GPU_DISJOINT_EXT, dis, 0)
+            if (dis[0] != 0) gpuAwaiting = 0 // results invalidated — drop them
+        }
+        var readNs = 0L
+        for (p in 0 until GPU_PHYS_COUNT) {
+            val bit = 1 shl p
+            if ((gpuAwaiting and bit) == 0) continue
+            val avail = IntArray(1)
+            GLES30.glGetQueryObjectuiv(gpuQuery[p], GLES30.GL_QUERY_RESULT_AVAILABLE, avail, 0)
+            if (avail[0] == 0) continue // not ready — retry next frame
+            val res = IntArray(1)
+            GLES30.glGetQueryObjectuiv(gpuQuery[p], GLES30.GL_QUERY_RESULT, res, 0)
+            gpuAwaiting = gpuAwaiting and bit.inv()
+            // 64-bit timer read through the 32-bit entry point: the low half
+            // of the nanosecond count, exact for any span under 4.29 s — far
+            // beyond any frame section.
+            val ns = res[0].toLong() and 0xFFFFFFFFL
+            readNs += ns
+            val sec = gpuSectionOf(p)
+            profGpuNsSum[sec] += ns
+            if (ns > profGpuNsMax[sec]) profGpuNsMax[sec] = ns
+            profGpuSamples[sec]++
+        }
+        if (readNs > 0) {
+            profGpuFrameNsSum += readNs
+            if (readNs > profGpuFrameNsMax) profGpuFrameNsMax = readNs
+            profGpuFrames++
+        }
+        gpuCanIssue = gpuAwaiting == 0
+    }
+
+    private fun gpuSectionOf(phys: Int): Int = when (phys) {
+        GPU_ROOM -> GPU_SEC_ROOM
+        GPU_SHADOW -> GPU_SEC_SHADOW
+        GPU_WATER -> GPU_SEC_WATER
+        else -> GPU_SEC_SCENE // scene-A + scene-B segments
+    }
+
+    /** Opens a GL_TIME_ELAPSED query; false when timing is off or skipped. */
+    private fun gpuBegin(phys: Int): Boolean {
+        if (!gpuQueriesReady || !gpuCanIssue || gpuActive >= 0) return false
+        GLES30.glBeginQuery(GL_TIME_ELAPSED_EXT, gpuQuery[phys])
+        gpuActive = phys
+        return true
+    }
+
+    private fun gpuEnd(phys: Int) {
+        if (gpuActive != phys) return
+        GLES30.glEndQuery(GL_TIME_ELAPSED_EXT)
+        gpuActive = -1
+        gpuAwaiting = gpuAwaiting or (1 shl phys)
+        if (!gpuErrorChecked) {
+            // One-shot driver probe: an unsupported query target surfaces as
+            // INVALID_ENUM here. Drop timing instead of raising GL errors on
+            // every frame of an unlucky driver.
+            gpuErrorChecked = true
+            val err = GLES30.glGetError()
+            if (err == GLES30.GL_INVALID_ENUM) {
+                Log.w(TAG, "GPU timers off: driver rejected GL_TIME_ELAPSED_EXT")
+                releaseGpuTimers()
+            } else if (err != 0) {
+                Log.w(TAG, "GL error 0x${Integer.toHexString(err)} during GPU timer probe")
+            }
+        }
     }
 
     // ------------------------------------------------------------------
@@ -1360,12 +1599,17 @@ class SceneRenderer(
      * separable 2-pass Gaussian (ping-pong A→B→A), and composite the soft
      * result behind the crisp table + voxel map. All GL objects are created
      * on size change only — no per-frame allocations.
+     *
+     * [preset] floors the resolution tier: the full-res raymarch (the single
+     * most expensive fragment shader in free mode) is only run on HIGH, so
+     * LOW/BAL always take their low-res FBO path even when RoomBlur is OFF.
      */
     private fun drawRoomBackground(
         day: com.simoria.simulation.SimTypes.DayTint,
-        amb: Float
+        amb: Float,
+        preset: PerfPreset
     ) {
-        val level = roomBlurLevel
+        val level = effectiveRoomBlur(preset)
         if (level == RoomBlur.OFF || skyQuadVao == 0) {
             drawSky(day, amb)
             return
@@ -1394,6 +1638,21 @@ class SceneRenderer(
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, if (renderScaled) scaleFbo else 0)
         GLES30.glViewport(0, 0, renderTargetW, renderTargetH)
         compositeRoom(roomTexA)
+    }
+
+    /**
+     * Resolution tier for the room raymarch. An explicit blur setting always
+     * wins; RoomBlur.OFF (full-screen ~20-box raymarch) is only honoured on
+     * HIGH — LOW falls back to the ¼-res tier and BALANCED to the ½-res
+     * tier, so the cheaper presets never pay full-resolution raymarch cost.
+     */
+    private fun effectiveRoomBlur(preset: PerfPreset): RoomBlur = when (roomBlurLevel) {
+        RoomBlur.OFF -> when (preset) {
+            PerfPreset.LOW -> RoomBlur.HIGH // ¼ res: cheapest raymarch
+            PerfPreset.BALANCED -> RoomBlur.LOW // ½ res
+            PerfPreset.HIGH -> RoomBlur.OFF // full-res sharp room
+        }
+        else -> roomBlurLevel
     }
 
     /** One horizontal/vertical blur tap: src texture → dst FBO (full quad). */
@@ -1636,6 +1895,8 @@ class SceneRenderer(
         prog.setFloat("uShadowTexel", 1f / shadowSize.coerceAtLeast(1).toFloat())
         prog.setFloat("uShadowStrength", if (hasShadow) SHADOW_STRENGTH else 0f)
         prog.setFloat("uHasShadow", if (hasShadow) 1f else 0f)
+        // PCF width follows the preset (1 / 4 / 9 taps) — see PerfPreset.
+        prog.setFloat("uShadowTaps", preset.shadowTaps.toFloat())
         if (hasShadow && shadowTex != 0) {
             GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
             GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, shadowTex)
@@ -1646,6 +1907,8 @@ class SceneRenderer(
         //    spills past the table edges), then terrain/table replace it so
         //    the diorama stays crisp. No depth writes; clouds still draw in
         //    front later.
+        // Scene segment A: everything up to (but not including) water.
+        gpuBegin(GPU_SCENE_A)
         drawAtmosphere(ldx, ldy, ldz, lr, lg, lb, amb)
         prog.use() // dome switched programs; rebind for terrain/table
 
@@ -1701,7 +1964,14 @@ class SceneRenderer(
         // 4) Transparent water last via its own lightweight mobile shader.
         //    Water never casts shadows (excluded from the shadow pass), does
         //    no reflection/refraction grab, and samples no shadow map.
+        // GL_TIME_ELAPSED queries cannot nest, so scene segment A closes
+        // here, water gets its own query, and segment B re-opens after it —
+        // finishProfileFrame sums A+B back into one scene figure.
+        gpuEnd(GPU_SCENE_A)
+        gpuBegin(GPU_WATER)
         drawWaterPass(ldx, ldy, ldz, lr, lg, lb, amb, skyR, skyG, skyB, preset)
+        gpuEnd(GPU_WATER)
+        gpuBegin(GPU_SCENE_B)
 
         // 4b) Chunk / LOD partition outlines (debug only).
         drawChunkBoundsDebug()
@@ -1709,6 +1979,7 @@ class SceneRenderer(
         // 5) Sunbeams: additive shafts slanting along the sun, depth-tested
         //    against the terrain so ridges occlude them.
         drawSunBeams(ldx, ldy, ldz, lr, lg, lb, amb)
+        gpuEnd(GPU_SCENE_B)
 
         if (hasShadow) {
             GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
@@ -2345,7 +2616,9 @@ class SceneRenderer(
         val cz = (z / FINE_CHUNK_BLOCKS).coerceIn(0, fineRows - 1)
         val i = cz * fineCols + cx
         opaqueDirtyFine[i] = true
+        opaqueQueue.offer(i)
         waterDirtyFine[i] = true
+        waterQueue.offer(i)
         markLodDirtyForFine(cx, cz)
         // Cluster edits reach ±RESOLUTION blocks past the mutating call site.
         val margin = VoxelTerrainGenerator.RESOLUTION + 1
@@ -2360,7 +2633,9 @@ class SceneRenderer(
     private fun markFineBoth(cz: Int, cx: Int) {
         val i = cz * fineCols + cx
         opaqueDirtyFine[i] = true
+        opaqueQueue.offer(i)
         waterDirtyFine[i] = true
+        waterQueue.offer(i)
         markLodDirtyForFine(cx, cz)
     }
 
@@ -2378,14 +2653,32 @@ class SceneRenderer(
         }
         val cx = (x / FINE_CHUNK_BLOCKS).coerceIn(0, fineCols - 1)
         val cz = (z / FINE_CHUNK_BLOCKS).coerceIn(0, fineRows - 1)
-        waterDirtyFine[cz * fineCols + cx] = true
+        val i0 = cz * fineCols + cx
+        waterDirtyFine[i0] = true
+        waterQueue.offer(i0)
         // Face culling across chunk borders depends on the adjacent cell.
         val lx = x - cx * FINE_CHUNK_BLOCKS
         val lz = z - cz * FINE_CHUNK_BLOCKS
-        if (lx == 0 && cx > 0) waterDirtyFine[cz * fineCols + cx - 1] = true
-        if (lx == FINE_CHUNK_BLOCKS - 1 && cx < fineCols - 1) waterDirtyFine[cz * fineCols + cx + 1] = true
-        if (lz == 0 && cz > 0) waterDirtyFine[(cz - 1) * fineCols + cx] = true
-        if (lz == FINE_CHUNK_BLOCKS - 1 && cz < fineRows - 1) waterDirtyFine[(cz + 1) * fineCols + cx] = true
+        if (lx == 0 && cx > 0) {
+            val i = i0 - 1
+            waterDirtyFine[i] = true
+            waterQueue.offer(i)
+        }
+        if (lx == FINE_CHUNK_BLOCKS - 1 && cx < fineCols - 1) {
+            val i = i0 + 1
+            waterDirtyFine[i] = true
+            waterQueue.offer(i)
+        }
+        if (lz == 0 && cz > 0) {
+            val i = (cz - 1) * fineCols + cx
+            waterDirtyFine[i] = true
+            waterQueue.offer(i)
+        }
+        if (lz == FINE_CHUNK_BLOCKS - 1 && cz < fineRows - 1) {
+            val i = (cz + 1) * fineCols + cx
+            waterDirtyFine[i] = true
+            waterQueue.offer(i)
+        }
     }
 
     private fun megaIndexOfFine(fineIndex: Int): Int {
@@ -2411,6 +2704,9 @@ class SceneRenderer(
         // queued for detail meshing in updateFineActiveMegas().
         opaqueDirtyFine = BooleanArray(fineCount)
         waterDirtyFine = BooleanArray(fineCount) { true }
+        opaqueQueue = CoalesceQueue(fineCount)
+        waterQueue = CoalesceQueue(fineCount)
+        refillQueue(waterQueue, waterDirtyFine)
         opaqueMegaDirty = BooleanArray(megaCount)
         waterMegaDirty = BooleanArray(megaCount) { true }
         lodDirty = BooleanArray(megaCount) { true }
@@ -2455,26 +2751,29 @@ class SceneRenderer(
         var budget = MAX_CHUNK_REBUILDS_PER_FRAME
         val timeBudget = REBUILD_TIME_BUDGET_NS
         var done = 0
-        var i = 0
-        val fineCount = opaqueDirtyFine.size
-        while (i < fineCount && budget > 0) {
-            if (opaqueDirtyFine[i]) {
-                val fx = i % fineCols
-                val fz = i / fineCols
-                val mi = (fz / MEGA_FINE_FACTOR) * megaCols + (fx / MEGA_FINE_FACTOR)
-                if (mi < fineActiveMega.size && fineActiveMega[mi]) {
-                    rebuildOpaqueFine(i)
-                    opaqueDirtyFine[i] = false
-                    budget--
-                    done++
-                    if (done >= 1 &&
-                        SystemClock.elapsedRealtimeNanos() - frameStart > timeBudget
-                    ) break
-                } else {
-                    opaqueDirtyFine[i] = false
-                }
+        // Drain the coalescing queue; when it runs dry, top it up from the
+        // dirty flags so a mark path that skipped offer() can never strand
+        // an edit (idle frames therefore cost one scan, as before).
+        if (opaqueQueue.isEmpty()) refillQueue(opaqueQueue, opaqueDirtyFine)
+        while (budget > 0) {
+            val i = opaqueQueue.poll()
+            if (i < 0) break
+            // Entry cleared by another path (mega eviction) — already done.
+            if (!opaqueDirtyFine[i]) continue
+            val fx = i % fineCols
+            val fz = i / fineCols
+            val mi = (fz / MEGA_FINE_FACTOR) * megaCols + (fx / MEGA_FINE_FACTOR)
+            if (mi < fineActiveMega.size && fineActiveMega[mi]) {
+                rebuildOpaqueFine(i)
+                opaqueDirtyFine[i] = false
+                budget--
+                done++
+                if (done >= 1 &&
+                    SystemClock.elapsedRealtimeNanos() - frameStart > timeBudget
+                ) break
+            } else {
+                opaqueDirtyFine[i] = false
             }
-            i++
         }
         dirtyChunksMeshedThisFrame += done
 
@@ -2495,20 +2794,20 @@ class SceneRenderer(
                 } else {
                     REBUILD_TIME_BUDGET_NS
                 }
-                var wi = 0
+                if (waterQueue.isEmpty()) refillQueue(waterQueue, waterDirtyFine)
                 var waterDone = 0
-                while (wi < waterDirtyFine.size && waterBudget > 0) {
-                    if (waterDirtyFine[wi]) {
-                        rebuildWaterFine(wi)
-                        waterDirtyFine[wi] = false
-                        waterBudget--
-                        waterDone++
-                        dirtyChunksMeshedThisFrame++
-                        if (waterDone >= 1 &&
-                            SystemClock.elapsedRealtimeNanos() - frameStart > waterTimeBudget
-                        ) break
-                    }
-                    wi++
+                while (waterBudget > 0) {
+                    val wi = waterQueue.poll()
+                    if (wi < 0) break
+                    if (!waterDirtyFine[wi]) continue
+                    rebuildWaterFine(wi)
+                    waterDirtyFine[wi] = false
+                    waterBudget--
+                    waterDone++
+                    dirtyChunksMeshedThisFrame++
+                    if (waterDone >= 1 &&
+                        SystemClock.elapsedRealtimeNanos() - frameStart > waterTimeBudget
+                    ) break
                 }
             }
         }
@@ -2632,8 +2931,9 @@ class SceneRenderer(
                     val row = fz * fineCols
                     for (fx in fx0 until fx1) {
                         val fi = row + fx
-                        opaqueFineData[fi] = null
+                        recycleFineData(opaqueFineData, fi)
                         opaqueDirtyFine[fi] = true
+                        opaqueQueue.offer(fi)
                     }
                 }
                 opaqueMegaDirty[mi] = true
@@ -2643,7 +2943,7 @@ class SceneRenderer(
                     for (fx in fx0 until fx1) {
                         val fi = row + fx
                         opaqueDirtyFine[fi] = false
-                        opaqueFineData[fi] = null
+                        recycleFineData(opaqueFineData, fi)
                     }
                 }
                 opaqueMegaMeshes[mi]?.delete()
@@ -2698,6 +2998,7 @@ class SceneRenderer(
         val maxX = (minX + FINE_CHUNK_BLOCKS).coerceAtMost(w.sizeX)
         val maxZ = (minZ + FINE_CHUNK_BLOCKS).coerceAtMost(w.sizeZ)
         val mesh = VoxelMeshBuilder.buildOpaqueRegion(w, minX, minZ, maxX, maxZ)
+        recycleFineData(opaqueFineData, index)
         opaqueFineData[index] = if (mesh.vertexCount > 0 && mesh.indexCount > 0) mesh else null
         val mi = megaIndexOfFine(index)
         opaqueMegaDirty[mi] = true
@@ -2714,9 +3015,24 @@ class SceneRenderer(
         val maxX = (minX + FINE_CHUNK_BLOCKS).coerceAtMost(w.sizeX)
         val maxZ = (minZ + FINE_CHUNK_BLOCKS).coerceAtMost(w.sizeZ)
         val mesh = VoxelMeshBuilder.buildWaterRegion(w, minX, minZ, maxX, maxZ)
+        recycleFineData(waterFineData, index)
         waterFineData[index] = if (mesh.vertexCount > 0 && mesh.indexCount > 0) mesh else null
         waterMegaDirty[megaIndexOfFine(index)] = true
         profWaterRebuilds++
+    }
+
+    /**
+     * Retire a chunk slot's MeshData so its vertex/index arrays go back to
+     * the VoxelMeshBuilder pool instead of becoming garbage on every edit.
+     */
+    private fun recycleFineData(data: Array<VoxelMeshBuilder.MeshData?>, index: Int) {
+        val mesh = data[index] ?: return
+        data[index] = null
+        VoxelMeshBuilder.recycle(mesh)
+    }
+
+    private fun recycleAllFineData(data: Array<VoxelMeshBuilder.MeshData?>) {
+        for (i in data.indices) recycleFineData(data, i)
     }
 
     private fun combineMega(megaIndex: Int, water: Boolean) {
@@ -2778,6 +3094,8 @@ class SceneRenderer(
         } else {
             existing.update(mesh)
         }
+        // GLMesh copied what it needed into its own staging buffer.
+        VoxelMeshBuilder.recycle(mesh)
         profLodBuilds++
         shadowDirty = true
         debugBoundsDirty = true
@@ -2822,7 +3140,7 @@ class SceneRenderer(
             waterMegaMeshes[i]?.delete()
             waterMegaMeshes[i] = null
         }
-        for (i in waterFineData.indices) waterFineData[i] = null
+        recycleAllFineData(waterFineData)
         java.util.Arrays.fill(waterMegaDirty, false)
     }
 
@@ -2921,8 +3239,12 @@ class SceneRenderer(
         opaqueMegaMeshes = emptyArray()
         waterMegaMeshes = emptyArray()
         opaqueLodMeshes = emptyArray()
+        recycleAllFineData(opaqueFineData)
+        recycleAllFineData(waterFineData)
         opaqueFineData = emptyArray()
         waterFineData = emptyArray()
+        opaqueQueue.clear()
+        waterQueue.clear()
         opaqueDirtyFine = BooleanArray(0)
         waterDirtyFine = BooleanArray(0)
         opaqueMegaDirty = BooleanArray(0)
@@ -2939,13 +3261,24 @@ class SceneRenderer(
      * Entities rebuild at the preset cadence; skipped entirely when nothing is
      * alive/animating (paused + no particles + unchanged tick). Entity mesh
      * changes dirtify the cached shadow map.
+     *
+     * Dirt is tracked per bucket so the two kinds of content are scheduled
+     * independently: the **dynamic** bucket (villagers, animals, particles,
+     * birds, falling trees) changes with every sim tick, while the **static**
+     * bucket (campfires and other idle props) only changes when its set
+     * changes — a paused world with an unchanged campfire set does no work
+     * at all. Both buckets still land in the one entity GLMesh.
      */
     private fun maybeRebuildEntities(snap: com.simoria.simulation.SimTypes.SimSnapshot, preset: PerfPreset) {
         entityFrame++
         val dynamicParticles = snap.particles.isNotEmpty()
-        if (sim.isPaused && !dynamicParticles && entitiesEverBuilt && lastEntityTick == snap.tick) {
-            return
-        }
+        val tickFrozen = entitiesEverBuilt && lastEntityTick == snap.tick
+        entityDynamicDirty = !sim.isPaused || dynamicParticles || !tickFrozen
+        // The static signature is only recorded once a rebuild actually runs
+        // (see rebuildEntities) — recording it here would let the cadence
+        // gate swallow a change that then never gets emitted.
+        entityStaticDirty = !entitiesEverBuilt || snap.campfires.size != entityStaticSig
+        if (!entityDynamicDirty && !entityStaticDirty) return
         val interval = preset.entityRebuildEveryNFrames.coerceAtLeast(1)
         if (entityFrame % interval != 0) return
         rebuildEntities(snap, preset)
@@ -2962,7 +3295,10 @@ class SceneRenderer(
                 camBaseline * preset.entityCullDistanceRatio,
                 islandSpan * 1.6f
             )
-            val birds = ArrayList<EcosystemSimulation.Bird>(sim.birdCount)
+            // Persistent scratch — a fresh ArrayList<Bird> per rebuild was a
+            // steady GC churn point in the entity= stage.
+            val birds = birdScratch
+            birds.clear()
             for (i in 0 until sim.birdCount) birds.add(sim.birdAt(i))
             val mesh = entityRenderer.buildEntityMesh(
                 villagers = snap.villagers,
@@ -2975,25 +3311,34 @@ class SceneRenderer(
                 camY = camLocalY,
                 camZ = camLocalZ,
                 maxDist = maxDist,
-                coarse = preset.entityCoarseGeometry
+                coarse = preset.entityCoarseGeometry,
+                staticDirty = entityStaticDirty
             )
             entityMesh = updateEntityMesh(entityMesh, mesh)
             entitiesEverBuilt = true
             lastEntityTick = snap.tick
+            entityStaticSig = snap.campfires.size
             shadowDirty = true
+            entityDynamicDirty = false
+            entityStaticDirty = false
         } else if (entitiesEverBuilt) {
             entityMesh?.delete()
             entityMesh = null
             entitiesEverBuilt = false
             lastEntityTick = snap.tick
+            entityStaticSig = -1
             shadowDirty = true
         }
 
-        // Clouds drift slowly — refresh their voxel mesh at half the entity rate
+        // Clouds drift on the sim tick, not per rendered frame: refresh their
+        // voxel lattice at the entity cadence but never faster than 10 Hz —
+        // ~100 boxes × 16 clouds is the slow bucket's dominant cost.
         cloudFrame = (cloudFrame + 1) and 1
-        if (!sim.isPaused && (cloudFrame == 0 || cloudMesh == null)) {
-            cloudMesh = updateEntityMesh(cloudMesh, entityRenderer.buildCloudMesh(sim))
-        } else if (cloudMesh == null) {
+        val nowCloud = SystemClock.elapsedRealtimeNanos()
+        val cloudDue = !sim.isPaused && cloudFrame == 0 &&
+            nowCloud - lastCloudBuildNs >= CLOUD_REBUILD_MIN_INTERVAL_NS
+        if (cloudMesh == null || cloudDue) {
+            lastCloudBuildNs = nowCloud
             cloudMesh = updateEntityMesh(cloudMesh, entityRenderer.buildCloudMesh(sim))
         }
     }
@@ -3005,6 +3350,57 @@ class SceneRenderer(
         }
         existing.update(mesh)
         return existing
+    }
+
+    /**
+     * Coalescing index queue for a fine-chunk rebuild pass.
+     *
+     * [offer] is idempotent — the queued bit is the dedup key — so a sculpt
+     * stroke that re-hits the same chunk (or the same mega, which marks its
+     * neighbours) on every frame collapses into exactly one pending entry
+     * before VoxelMeshBuilder runs. Entries are re-validated against the
+     * dirty flag on [poll], so a chunk another path already cleared is
+     * skipped instead of meshed twice, and one it re-dirties later can be
+     * offered again.
+     */
+    private class CoalesceQueue(private val capacity: Int) {
+        private val items = IntArray(capacity)
+        private val queued = BooleanArray(capacity)
+        private var head = 0
+        private var size = 0
+
+        fun isEmpty(): Boolean = size == 0
+
+        /** Enqueue [index] unless it is already waiting (or out of range). */
+        fun offer(index: Int) {
+            if (index < 0 || index >= capacity || queued[index]) return
+            // Full means every slot is already pending — nothing to add.
+            if (size >= capacity) return
+            items[(head + size) % capacity] = index
+            queued[index] = true
+            size++
+        }
+
+        /** Next candidate, or -1 when empty. Clears its queued bit. */
+        fun poll(): Int {
+            if (size == 0) return -1
+            val index = items[head]
+            head = (head + 1) % capacity
+            size--
+            queued[index] = false
+            return index
+        }
+
+        fun clear() {
+            head = 0
+            size = 0
+            java.util.Arrays.fill(queued, false)
+        }
+    }
+
+    /** Enqueue every dirty-but-unqueued index (cheap safety net). */
+    private fun refillQueue(queue: CoalesceQueue, dirty: BooleanArray) {
+        for (i in dirty.indices) if (dirty[i]) queue.offer(i)
     }
 
     /** Growable scratch buffer that concatenates fine chunk meshes into one batch. */
@@ -3611,6 +4007,7 @@ class SceneRenderer(
         deleteChunkMeshes()
         deleteScaleTarget()
         deleteRoomBlurTarget()
+        releaseGpuTimers()
         pendingFullRebuild = true
         entityMesh?.delete()
         cloudMesh?.delete()

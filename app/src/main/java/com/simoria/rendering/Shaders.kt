@@ -60,6 +60,7 @@ uniform sampler2D uShadowMap;
 uniform mat4 uLightVP;
 uniform float uShadowStrength;
 uniform float uShadowTexel;
+uniform float uShadowTaps;
 uniform float uHasShadow;
 
 uniform vec3 uCamPos;
@@ -154,7 +155,11 @@ void main() {
     // Soft wrap lighting — bright, sunlit, never a harsh lambert cut
     float wrap = ndl * 0.68 + 0.32;
 
-    // --- Crisp directional shadow map (PCF 3x3, slope-scaled bias) -----
+    // --- Crisp directional shadow map (preset-sized PCF, slope-scaled bias) --
+    // uShadowTaps comes from PerfPreset: 1 tap on LOW (one lookup), 4 taps
+    // on BAL (2x2 PCF), 9 taps on HIGH (3x3 PCF). All three kernels cover
+    // the same ±0.85 texel footprint, so shadow edges stay aligned across
+    // presets — only the softness/filtering cost changes.
     float shadow = 1.0;
     if (uHasShadow > 0.5) {
         vec4 sc = uLightVP * vec4(vWorldPos, 1.0);
@@ -163,13 +168,28 @@ void main() {
             proj.z < 0.999) {
             float bias = 0.0008 + 0.0022 * (1.0 - ndl);
             float sum = 0.0;
-            for (int ix = -1; ix <= 1; ix++) {
+            float taps = 9.0;
+            if (uShadowTaps < 1.5) {
+                sum = shadowTap(proj, bias);
+                taps = 1.0;
+            } else if (uShadowTaps < 6.0) {
+                for (int iy = 0; iy < 2; iy++) {
+                    for (int ix = 0; ix < 2; ix++) {
+                        vec2 o = (vec2(float(ix), float(iy)) * 2.0 - 1.0) *
+                                 uShadowTexel * 0.85;
+                        sum += shadowTap(proj + vec3(o, 0.0), bias);
+                    }
+                }
+                taps = 4.0;
+            } else {
                 for (int iy = -1; iy <= 1; iy++) {
-                    vec3 o = vec3(float(ix), float(iy), 0.0) * uShadowTexel * 0.85;
-                    sum += shadowTap(proj + o, bias);
+                    for (int ix = -1; ix <= 1; ix++) {
+                        vec3 o = vec3(float(ix), float(iy), 0.0) * uShadowTexel * 0.85;
+                        sum += shadowTap(proj + o, bias);
+                    }
                 }
             }
-            shadow = mix(1.0, sum / 9.0, uShadowStrength);
+            shadow = mix(1.0, sum / taps, uShadowStrength);
         }
     }
 
@@ -417,15 +437,9 @@ float hash21(vec2 p) {
     return fract(p.x * p.y);
 }
 
-float boxHit(vec3 ro, vec3 rd, vec3 mn, vec3 mx) {
-    vec3 r = vec3(
-        abs(rd.x) < 1e-4 ? (rd.x < 0.0 ? -1e-4 : 1e-4) : rd.x,
-        abs(rd.y) < 1e-4 ? (rd.y < 0.0 ? -1e-4 : 1e-4) : rd.y,
-        abs(rd.z) < 1e-4 ? (rd.z < 0.0 ? -1e-4 : 1e-4) : rd.z
-    );
-    vec3 inv = 1.0 / r;
-    vec3 t0 = (mn - ro) * inv;
-    vec3 t1 = (mx - ro) * inv;
+float boxHit(vec3 ro, vec3 invRd, vec3 mn, vec3 mx) {
+    vec3 t0 = (mn - ro) * invRd;
+    vec3 t1 = (mx - ro) * invRd;
     vec3 tsm = min(t0, t1);
     vec3 tbg = max(t0, t1);
     float tn = max(max(tsm.x, tsm.y), tsm.z);
@@ -443,11 +457,13 @@ vec3 boxNormal(vec3 p, vec3 mn, vec3 mx) {
     return vec3(0.0, 0.0, 1.0);
 }
 
+// rd rides along only to rebuild the hit point; invRd is shared by every
+// test so the per-box reciprocal setup is paid once per pixel, not ~20×.
 void testBox(
-    vec3 ro, vec3 rd, vec3 mn, vec3 mx, vec3 col,
+    vec3 ro, vec3 rd, vec3 invRd, vec3 mn, vec3 mx, vec3 col,
     inout float bestT, inout vec3 bestCol, inout vec3 bestN
 ) {
-    float t = boxHit(ro, rd, mn, mx);
+    float t = boxHit(ro, invRd, mn, mx);
     if (t < bestT) {
         vec3 p = ro + rd * t;
         bestT = t;
@@ -464,6 +480,7 @@ void main() {
         abs(rd.y) < 1e-4 ? (rd.y < 0.0 ? -1e-4 : 1e-4) : rd.y,
         abs(rd.z) < 1e-4 ? (rd.z < 0.0 ? -1e-4 : 1e-4) : rd.z
     );
+    vec3 invRd = 1.0 / safeRd;
 
     float tx = ((rd.x > 0.0 ? ROOM_RX : -ROOM_RX) - ro.x) / safeRd.x;
     float ty = ((rd.y > 0.0 ? CEIL_Y : FLOOR_Y) - ro.y) / safeRd.y;
@@ -679,59 +696,79 @@ void main() {
     vec3 fCol = vec3(0.0);
     vec3 fN = vec3(0.0);
 
+    // --- Cluster pre-tests ------------------------------------------------
+    // The furniture lives in three disjoint AABBs. Each ray pays one box
+    // test per cluster and only runs the detailed boxes of the clusters it
+    // can still reach before the current best hit: a pixel that misses all
+    // three drops from ~20 box tests to 3, and one that lands on the lamp
+    // or plant pays 6–8 instead of 20. A cluster hit at t >= bestT can only
+    // contain members at t >= bestT too, so filtering is exact.
+    const vec3 SOFA_MN = vec3(-3.14, FLOOR_Y, -2.46);
+    const vec3 SOFA_MX = vec3(-1.70, FLOOR_Y + 0.98, 1.86);
+    const vec3 LAMP_MN = vec3(2.18, FLOOR_Y, -2.68);
+    const vec3 LAMP_MX = vec3(2.82, 1.62, -2.04);
+    const vec3 PLANT_MN = vec3(-2.92, FLOOR_Y, -2.85);
+    const vec3 PLANT_MX = vec3(-2.42, FLOOR_Y + 1.24, -2.35);
+
     // --- Grounded sofa (left wall): walnut legs, sage base, two cushions,
     // backrest against the wall, low arms — no single boxy slab. ----------
     // Pulled in for the tighter ±3.2 room (was set against the ±4.5 wall).
-    vec3 uph = vec3(0.45, 0.49, 0.43);
-    vec3 uphDk = vec3(0.40, 0.44, 0.39);
-    vec3 cush = vec3(0.51, 0.55, 0.48);
-    vec3 legW = vec3(0.27, 0.20, 0.14);
-    testBox(ro, rd, vec3(-3.00, FLOOR_Y, -2.25), vec3(-2.86, FLOOR_Y + 0.10, -2.11),
-            legW, bestT, fCol, fN);
-    testBox(ro, rd, vec3(-3.00, FLOOR_Y, 1.61), vec3(-2.86, FLOOR_Y + 0.10, 1.75),
-            legW, bestT, fCol, fN);
-    testBox(ro, rd, vec3(-1.86, FLOOR_Y, -2.25), vec3(-1.72, FLOOR_Y + 0.10, -2.11),
-            legW, bestT, fCol, fN);
-    testBox(ro, rd, vec3(-1.86, FLOOR_Y, 1.61), vec3(-1.72, FLOOR_Y + 0.10, 1.75),
-            legW, bestT, fCol, fN);
-    testBox(ro, rd, vec3(-3.04, FLOOR_Y + 0.10, -2.30), vec3(-1.70, FLOOR_Y + 0.36, 1.70),
-            uph, bestT, fCol, fN);
-    testBox(ro, rd, vec3(-2.98, FLOOR_Y + 0.36, -2.24), vec3(-1.76, FLOOR_Y + 0.52, -0.30),
-            cush, bestT, fCol, fN);
-    testBox(ro, rd, vec3(-2.98, FLOOR_Y + 0.36, -0.22), vec3(-1.76, FLOOR_Y + 0.52, 1.64),
-            cush, bestT, fCol, fN);
-    testBox(ro, rd, vec3(-3.14, FLOOR_Y + 0.10, -2.34), vec3(-2.78, FLOOR_Y + 0.98, 1.74),
-            uphDk, bestT, fCol, fN);
-    testBox(ro, rd, vec3(-3.04, FLOOR_Y + 0.10, -2.46), vec3(-1.80, FLOOR_Y + 0.58, -2.30),
-            uphDk, bestT, fCol, fN);
-    testBox(ro, rd, vec3(-3.04, FLOOR_Y + 0.10, 1.70), vec3(-1.80, FLOOR_Y + 0.58, 1.86),
-            uphDk, bestT, fCol, fN);
-    // Throw pillows (linen + terracotta) leaning on the backrest.
-    testBox(ro, rd, vec3(-2.80, FLOOR_Y + 0.52, -1.55), vec3(-2.56, FLOOR_Y + 0.86, -1.05),
-            vec3(0.84, 0.78, 0.66), bestT, fCol, fN);
-    testBox(ro, rd, vec3(-2.80, FLOOR_Y + 0.52, 0.35), vec3(-2.56, FLOOR_Y + 0.84, 0.90),
-            vec3(0.68, 0.46, 0.37), bestT, fCol, fN);
+    if (boxHit(ro, invRd, SOFA_MN, SOFA_MX) < bestT) {
+        vec3 uph = vec3(0.45, 0.49, 0.43);
+        vec3 uphDk = vec3(0.40, 0.44, 0.39);
+        vec3 cush = vec3(0.51, 0.55, 0.48);
+        vec3 legW = vec3(0.27, 0.20, 0.14);
+        testBox(ro, rd, invRd, vec3(-3.00, FLOOR_Y, -2.25), vec3(-2.86, FLOOR_Y + 0.10, -2.11),
+                legW, bestT, fCol, fN);
+        testBox(ro, rd, invRd, vec3(-3.00, FLOOR_Y, 1.61), vec3(-2.86, FLOOR_Y + 0.10, 1.75),
+                legW, bestT, fCol, fN);
+        testBox(ro, rd, invRd, vec3(-1.86, FLOOR_Y, -2.25), vec3(-1.72, FLOOR_Y + 0.10, -2.11),
+                legW, bestT, fCol, fN);
+        testBox(ro, rd, invRd, vec3(-1.86, FLOOR_Y, 1.61), vec3(-1.72, FLOOR_Y + 0.10, 1.75),
+                legW, bestT, fCol, fN);
+        testBox(ro, rd, invRd, vec3(-3.04, FLOOR_Y + 0.10, -2.30), vec3(-1.70, FLOOR_Y + 0.36, 1.70),
+                uph, bestT, fCol, fN);
+        testBox(ro, rd, invRd, vec3(-2.98, FLOOR_Y + 0.36, -2.24), vec3(-1.76, FLOOR_Y + 0.52, -0.30),
+                cush, bestT, fCol, fN);
+        testBox(ro, rd, invRd, vec3(-2.98, FLOOR_Y + 0.36, -0.22), vec3(-1.76, FLOOR_Y + 0.52, 1.64),
+                cush, bestT, fCol, fN);
+        testBox(ro, rd, invRd, vec3(-3.14, FLOOR_Y + 0.10, -2.34), vec3(-2.78, FLOOR_Y + 0.98, 1.74),
+                uphDk, bestT, fCol, fN);
+        testBox(ro, rd, invRd, vec3(-3.04, FLOOR_Y + 0.10, -2.46), vec3(-1.80, FLOOR_Y + 0.58, -2.30),
+                uphDk, bestT, fCol, fN);
+        testBox(ro, rd, invRd, vec3(-3.04, FLOOR_Y + 0.10, 1.70), vec3(-1.80, FLOOR_Y + 0.58, 1.86),
+                uphDk, bestT, fCol, fN);
+        // Throw pillows (linen + terracotta) leaning on the backrest.
+        testBox(ro, rd, invRd, vec3(-2.80, FLOOR_Y + 0.52, -1.55), vec3(-2.56, FLOOR_Y + 0.86, -1.05),
+                vec3(0.84, 0.78, 0.66), bestT, fCol, fN);
+        testBox(ro, rd, invRd, vec3(-2.80, FLOOR_Y + 0.52, 0.35), vec3(-2.56, FLOOR_Y + 0.84, 0.90),
+                vec3(0.68, 0.46, 0.37), bestT, fCol, fN);
+    }
 
     // --- Corner reading lamp (walnut pole/base, warm linen shade) --------
-    testBox(ro, rd, vec3(2.46, FLOOR_Y, -2.42), vec3(2.54, 1.22, -2.34),
-            vec3(0.32, 0.24, 0.17), bestT, fCol, fN);
-    testBox(ro, rd, vec3(2.18, 1.22, -2.68), vec3(2.82, 1.62, -2.04),
-            vec3(0.92, 0.84, 0.68), bestT, fCol, fN);
-    testBox(ro, rd, vec3(2.18, FLOOR_Y, -2.68), vec3(2.82, FLOOR_Y + 0.05, -2.04),
-            vec3(0.30, 0.22, 0.15), bestT, fCol, fN);
+    if (boxHit(ro, invRd, LAMP_MN, LAMP_MX) < bestT) {
+        testBox(ro, rd, invRd, vec3(2.46, FLOOR_Y, -2.42), vec3(2.54, 1.22, -2.34),
+                vec3(0.32, 0.24, 0.17), bestT, fCol, fN);
+        testBox(ro, rd, invRd, vec3(2.18, 1.22, -2.68), vec3(2.82, 1.62, -2.04),
+                vec3(0.92, 0.84, 0.68), bestT, fCol, fN);
+        testBox(ro, rd, invRd, vec3(2.18, FLOOR_Y, -2.68), vec3(2.82, FLOOR_Y + 0.05, -2.04),
+                vec3(0.30, 0.22, 0.15), bestT, fCol, fN);
+    }
 
     // --- Soft potted plant in the far corner (terracotta pot, muted       --
     //     forest-green foliage clusters at varied heights). ---------------
-    testBox(ro, rd, vec3(-2.92, FLOOR_Y, -2.85), vec3(-2.42, FLOOR_Y + 0.34, -2.35),
-            vec3(0.62, 0.44, 0.35), bestT, fCol, fN);
-    testBox(ro, rd, vec3(-2.76, FLOOR_Y + 0.34, -2.69), vec3(-2.58, FLOOR_Y + 1.04, -2.51),
-            vec3(0.30, 0.42, 0.30), bestT, fCol, fN);
-    testBox(ro, rd, vec3(-2.90, FLOOR_Y + 0.52, -2.74), vec3(-2.72, FLOOR_Y + 0.88, -2.56),
-            vec3(0.34, 0.46, 0.33), bestT, fCol, fN);
-    testBox(ro, rd, vec3(-2.64, FLOOR_Y + 0.46, -2.62), vec3(-2.46, FLOOR_Y + 0.80, -2.44),
-            vec3(0.28, 0.40, 0.29), bestT, fCol, fN);
-    testBox(ro, rd, vec3(-2.72, FLOOR_Y + 1.04, -2.65), vec3(-2.62, FLOOR_Y + 1.24, -2.55),
-            vec3(0.38, 0.50, 0.36), bestT, fCol, fN);
+    if (boxHit(ro, invRd, PLANT_MN, PLANT_MX) < bestT) {
+        testBox(ro, rd, invRd, vec3(-2.92, FLOOR_Y, -2.85), vec3(-2.42, FLOOR_Y + 0.34, -2.35),
+                vec3(0.62, 0.44, 0.35), bestT, fCol, fN);
+        testBox(ro, rd, invRd, vec3(-2.76, FLOOR_Y + 0.34, -2.69), vec3(-2.58, FLOOR_Y + 1.04, -2.51),
+                vec3(0.30, 0.42, 0.30), bestT, fCol, fN);
+        testBox(ro, rd, invRd, vec3(-2.90, FLOOR_Y + 0.52, -2.74), vec3(-2.72, FLOOR_Y + 0.88, -2.56),
+                vec3(0.34, 0.46, 0.33), bestT, fCol, fN);
+        testBox(ro, rd, invRd, vec3(-2.64, FLOOR_Y + 0.46, -2.62), vec3(-2.46, FLOOR_Y + 0.80, -2.44),
+                vec3(0.28, 0.40, 0.29), bestT, fCol, fN);
+        testBox(ro, rd, invRd, vec3(-2.72, FLOOR_Y + 1.04, -2.65), vec3(-2.62, FLOOR_Y + 1.24, -2.55),
+                vec3(0.38, 0.50, 0.36), bestT, fCol, fN);
+    }
 
     if (bestT < tRoom) {
         p = ro + rd * bestT;

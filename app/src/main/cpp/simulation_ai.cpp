@@ -1863,9 +1863,9 @@ void Simulation::spawnAmbience() {
         // Varied altitudes, floating well above the tallest peaks (scale-invariant
         // relative to the map span so they read high above any map shape).
         clY_[ci] = maxSpan * (0.075f + rng_.nextFloat() * 0.060f);
-        // Slightly larger puffs (~+18% over the previous 0.032..0.054 band)
-        // relative to the map footprint; the mesh also rounds the lobes more.
-        clScale_[ci] = maxSpan * (0.038f + rng_.nextFloat() * 0.026f);
+        // Slimmer puffs than the old 0.038..0.064 band — the render mesh
+        // stretches them along the drift axis, so scale only sets mass.
+        clScale_[ci] = maxSpan * (0.030f + rng_.nextFloat() * 0.020f);
         clSpeed_[ci] = 4.f + rng_.nextFloat() * 5.f;
         clSeed_[ci] = rng_.nextFloat() * 100.f;
     }
@@ -4241,8 +4241,10 @@ void Simulation::tickOnce(float dt) {
     // Clouds + fireflies + birds ambience.
     int sx = world_.sizeX(), sz = world_.sizeZ();
     for (int i = 0; i < clCount_; ++i) {
-        clX_[i] += clSpeed_[i] * dt;
-        if (clX_[i] > sx + 8.f) clX_[i] = -8.f;
+        // Drift rotated 90° from +X onto +Z: on the default free camera
+        // (yaw 32°) that reads as right-to-left across the screen.
+        clZ_[i] += clSpeed_[i] * dt;
+        if (clZ_[i] > sz + 8.f) clZ_[i] = -8.f;
     }
     for (int i = 0; i < ffCount_; ++i) {
         ffPhase_[i] += dt * ffSpeed_[i] * 2.2f;

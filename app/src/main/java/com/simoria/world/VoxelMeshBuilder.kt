@@ -254,8 +254,8 @@ object VoxelMeshBuilder {
 
         val out = meshWriter
         out.reset()
-        val rgba = FloatArray(4)
-        val attr = FloatArray(7)
+        val rgba = faceRgbaScratch
+        val attr = faceAttrScratch
         var gx = 0
         var gy = 0
         var gz = 0
@@ -432,7 +432,7 @@ object VoxelMeshBuilder {
         includeWater: Boolean = false
     ) {
         if (maxX <= minX || maxZ <= minZ || depth <= 0) return
-        val rgba = FloatArray(4)
+        val rgba = faceRgbaScratch
 
         fun topY(x: Int, z: Int): Int {
             // Prefer the solid cap so the apron hangs from the shoreline,
@@ -536,7 +536,7 @@ object VoxelMeshBuilder {
     // Greedy mesh writer
     // ------------------------------------------------------------------
 
-    private class MeshWriter {
+    private class MeshWriter(private val pooledArrays: Boolean = false) {
         var verts = FloatArray(16 * 1024)
         var vertSize = 0
         var idx = IntArray(6 * 1024)
@@ -599,12 +599,25 @@ object VoxelMeshBuilder {
             if (!copyArrays) {
                 return MeshData(verts, idx, vCount, idxSize)
             }
-            return MeshData(
-                vertices = verts.copyOf(vertSize),
-                indices = idx.copyOf(idxSize),
-                vertexCount = vCount,
-                indexCount = idxSize
-            )
+            if (vertSize == 0 || idxSize == 0) {
+                return VoxelMeshBuilder.EMPTY_MESH
+            }
+            if (!pooledArrays) {
+                return MeshData(
+                    vertices = verts.copyOf(vertSize),
+                    indices = idx.copyOf(idxSize),
+                    vertexCount = vCount,
+                    indexCount = idxSize
+                )
+            }
+            // Chunk rebuilds dominate allocation during sculpting: copy the
+            // used prefix into recycled storage instead of allocating a few
+            // hundred KB on every mesh= (see recycle()).
+            val v = VoxelMeshBuilder.acquireFloats(vertSize)
+            System.arraycopy(verts, 0, v, 0, vertSize)
+            val ix = VoxelMeshBuilder.acquireInts(idxSize)
+            System.arraycopy(idx, 0, ix, 0, idxSize)
+            return MeshData(v, ix, vCount, idxSize)
         }
     }
 
@@ -613,7 +626,68 @@ object VoxelMeshBuilder {
     private var sigHashes = LongArray(128)
     private var sigCount = 0
     private var maskScratch = IntArray(0)
-    private val meshWriter = MeshWriter()
+    private val meshWriter = MeshWriter(pooledArrays = true)
+
+    // Per-face attribute rows and the per-slice used map are re-derived on
+    // every chunk build, so hoisting them out removes several small
+    // allocations from each mesh= rebuild.
+    private val faceRgbaScratch = FloatArray(4)
+    private val faceAttrScratch = FloatArray(28)
+    private var sliceScratch = BooleanArray(0)
+
+    // --- Recycled mesh arrays -------------------------------------------
+    // Greedy-meshing a 48³ chunk yields a few hundred KB of vertex/index
+    // data; allocating that on every sculpt edit is the main GC spike in the
+    // mesh= stage. Retired arrays are pooled (LIFO, capped) and handed back
+    // through [recycle] once no consumer holds the MeshData — GL uploads
+    // copy into their own staging buffer, so upload-only meshes are safe to
+    // recycle immediately after the call that consumed them.
+    private const val MESH_POOL_MAX = 12
+    private val floatPool = arrayOfNulls<FloatArray>(MESH_POOL_MAX)
+    private val intPool = arrayOfNulls<IntArray>(MESH_POOL_MAX)
+    private var floatPoolSize = 0
+    private var intPoolSize = 0
+
+    private fun acquireFloats(minSize: Int): FloatArray {
+        var i = floatPoolSize - 1
+        while (i >= 0) {
+            val a = floatPool[i]!!
+            if (a.size >= minSize) {
+                floatPoolSize--
+                floatPool[i] = floatPool[floatPoolSize]
+                floatPool[floatPoolSize] = null
+                return a
+            }
+            i--
+        }
+        return FloatArray(minSize)
+    }
+
+    private fun acquireInts(minSize: Int): IntArray {
+        var i = intPoolSize - 1
+        while (i >= 0) {
+            val a = intPool[i]!!
+            if (a.size >= minSize) {
+                intPoolSize--
+                intPool[i] = intPool[intPoolSize]
+                intPool[intPoolSize] = null
+                return a
+            }
+            i--
+        }
+        return IntArray(minSize)
+    }
+
+    /**
+     * Return a mesh produced by the pooled builders (opaque / water / LOD
+     * regions) to the array pool. Only call it once nothing references the
+     * MeshData any more — the arrays are handed straight to the next build.
+     */
+    fun recycle(mesh: MeshData) {
+        if (mesh.vertexCount <= 0 || mesh.indexCount <= 0) return
+        if (floatPoolSize < floatPool.size) floatPool[floatPoolSize++] = mesh.vertices
+        if (intPoolSize < intPool.size) intPool[intPoolSize++] = mesh.indices
+    }
 
     private fun maskBuffer(size: Int): IntArray {
         if (maskScratch.size < size) maskScratch = IntArray(size)
@@ -743,8 +817,8 @@ object VoxelMeshBuilder {
     ): MeshData {
         val out = meshWriter
         out.reset()
-        val rgba = FloatArray(4)
-        val attr = FloatArray(28)
+        val rgba = faceRgbaScratch
+        val attr = faceAttrScratch
         val overlap = if (includeWater) 0f else FACE_OVERLAP
 
         for (face in 0..5) {
@@ -770,7 +844,12 @@ object VoxelMeshBuilder {
 
             val maskStride = uLen * vLen
             val masks = maskBuffer(sCount * maskStride)
-            val sliceUsed = BooleanArray(sCount)
+            // Reused across faces/builds — only [0, sCount) is touched and
+            // it is cleared here, so a stale "used" flag can never skip the
+            // -1 mask fill for a slice this build reuses.
+            if (sliceScratch.size < sCount) sliceScratch = BooleanArray(sCount)
+            val sliceUsed = sliceScratch
+            java.util.Arrays.fill(sliceUsed, 0, sCount, false)
             sigCount = 0
 
             // Scan every column once (top-down) instead of every face plane
@@ -915,8 +994,32 @@ object VoxelMeshBuilder {
         maxZ: Int
     ): MeshData {
         if (world.waterBlocks == 0) return EMPTY_MESH
+        // Every opaque edit marks the water bucket dirty too, so most chunks
+        // reaching this call are dry. Probe first: the greedy pass below only
+        // ever meshes liquid sitting above the solid top of a column, so a
+        // region without any can skip regionMaxY + the whole face-plane scan.
+        if (!regionHasLiquid(world, minX, minZ, maxX, maxZ)) return EMPTY_MESH
         val maxY = regionMaxY(world, minX, minZ, maxX, maxZ)
         return buildWorld(world, maxY, includeWater = true, minX, maxX, minZ, maxZ)
+    }
+
+    /**
+     * True when any column in the region holds liquid above its solid top —
+     * exactly the set of columns the water pass would emit faces for.
+     */
+    private fun regionHasLiquid(
+        world: TerrainWorld,
+        minX: Int,
+        minZ: Int,
+        maxX: Int,
+        maxZ: Int
+    ): Boolean {
+        for (z in minZ until maxZ) {
+            for (x in minX until maxX) {
+                if (world.topAnyY(x, z) > world.solidHeight(x, z)) return true
+            }
+        }
+        return false
     }
 
     /**
@@ -1028,6 +1131,30 @@ object VoxelMeshBuilder {
         fun reset() {
             vertSize = 0
             idxSize = 0
+        }
+
+        /**
+         * Append another batch's geometry with indices rebased, so a cached
+         * sub-bucket (e.g. idle props) folds into a fresh batch without
+         * being re-emitted box by box.
+         */
+        fun appendFrom(other: BoxBatch) {
+            if (other.vertSize == 0) return
+            val neededVerts = vertSize + other.vertSize
+            if (neededVerts > verts.size) {
+                verts = verts.copyOf(maxOf(neededVerts, verts.size * 2))
+            }
+            val neededIdx = idxSize + other.idxSize
+            if (neededIdx > indices.size) {
+                indices = indices.copyOf(maxOf(neededIdx, indices.size * 2))
+            }
+            System.arraycopy(other.verts, 0, verts, vertSize, other.vertSize)
+            val base = vertSize / FLOATS_PER_VERTEX
+            for (i in 0 until other.idxSize) {
+                indices[idxSize + i] = other.indices[i] + base
+            }
+            vertSize += other.vertSize
+            idxSize += other.idxSize
         }
 
         fun addBox(

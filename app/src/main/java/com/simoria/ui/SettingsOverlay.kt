@@ -117,7 +117,8 @@ fun SettingsOverlay(
             SettingSection(
                 title = "SHADER QUALITY",
                 hint = "Render ${(perfPreset.renderScale * 100).toInt()}% · " +
-                    "Shadow ${perfPreset.shadowMapSize}px · LOD ${perfPreset.lodStep}",
+                    "Shadow ${perfPreset.shadowMapSize}px PCF ${perfPreset.shadowTaps} · " +
+                    "LOD ${perfPreset.lodStep}",
                 accent = SetCyan
             ) {
                 SegmentedOptions(
@@ -165,7 +166,7 @@ fun SettingsOverlay(
             SettingSection(
                 title = "ROOM BLUR",
                 hint = when (roomBlur) {
-                    RoomBlur.OFF -> "Sharp room · single pass (FPS test)"
+                    RoomBlur.OFF -> "Full-res sharp room (HIGH preset; LOW/BAL use low-res)"
                     RoomBlur.LOW -> "Half-res 2-pass defocus behind the map"
                     RoomBlur.HIGH -> "Quarter-res wide defocus · cheapest room"
                 },

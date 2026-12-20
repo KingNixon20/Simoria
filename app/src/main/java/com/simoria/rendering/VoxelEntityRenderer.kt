@@ -74,6 +74,14 @@ class VoxelEntityRenderer {
     private val fallAmberLight = floatArrayOf(0.91f, 0.69f, 0.29f)
     private val fallOak = floatArrayOf(0.25f, 0.54f, 0.24f)
     private val fallOakLight = floatArrayOf(0.40f, 0.67f, 0.30f)
+    // Bird palettes — shared, because addBird runs per bird per rebuild and
+    // used to allocate these four arrays fresh every time (GC churn).
+    private val birdBody = floatArrayOf(0.48f, 0.50f, 0.55f)
+    private val birdBodyCoarse = floatArrayOf(0.55f, 0.58f, 0.62f)
+    private val birdBodyDark = scaleColor(birdBody, 0.78f)
+    private val birdBodyDarkCoarse = scaleColor(birdBodyCoarse, 0.78f)
+    private val birdWing = floatArrayOf(0.92f, 0.93f, 0.96f)
+    private val birdBeak = floatArrayOf(0.95f, 0.72f, 0.28f)
 
     // Precomputed animal palettes + proportions per AnimalKind ordinal:
     // DEER, SHEEP, WOLF, FOX, RABBIT, CAMEL, CHICKEN, COW, PIG,
@@ -136,6 +144,13 @@ class VoxelEntityRenderer {
     // Reused box batches — avoid a ~250 KB FloatArray allocation per rebuild.
     private val entityBatch = VoxelMeshBuilder.BoxBatch(256)
     private val cloudBatch = VoxelMeshBuilder.BoxBatch(64)
+    // Slow/static bucket (campfires + other idle props): re-emitted only
+    // when [staticDirty] says so or the visible set/positions change.
+    // Otherwise its cached boxes are memcpy'd into [entityBatch], so slow
+    // content is not re-derived on every dynamic rebuild — the result is
+    // still one MeshData → one GLMesh → one glBufferSubData upload.
+    private val staticBatch = VoxelMeshBuilder.BoxBatch(32)
+    private var staticKey = Long.MIN_VALUE
     // Reused animal part emitter (single GL thread) — no per-animal lambdas.
     private val partCtx = AnimalPartCtx()
 
@@ -165,6 +180,13 @@ class VoxelEntityRenderer {
      * Assemble the opaque entity batch: villagers + animals + campfire
      * flames + particles. Entities beyond [maxDist] (from the island-local
      * camera position) are culled; [coarse] uses simplified silhouettes.
+     *
+     * Emission is split into two buckets that share the one returned mesh:
+     *  - **static** (campfires / idle props) — re-derived only when
+     *    [staticDirty] is set or its visible set/positions change, then
+     *    memcpy'd from [staticBatch] on later rebuilds;
+     *  - **dynamic** (villagers, animals, trees, birds, particles) —
+     *    re-emitted every call because they animate.
      */
     fun buildEntityMesh(
         villagers: List<VillagerSnapshot>,
@@ -177,11 +199,40 @@ class VoxelEntityRenderer {
         camY: Float,
         camZ: Float,
         maxDist: Float,
-        coarse: Boolean
+        coarse: Boolean,
+        staticDirty: Boolean = false
     ): VoxelMeshBuilder.MeshData {
         val batch = entityBatch
         batch.reset()
         val maxDist2 = maxDist * maxDist
+
+        // --- Static bucket: campfires / idle props ----------------------
+        // Key covers the visible set (index + position), so camera motion
+        // that changes culling re-derives it while an unchanged set is
+        // copied straight through without touching the emitter.
+        var key = -0x340d635a7d5f5c6bL
+        for (i in campfires.indices) {
+            val c = campfires[i]
+            val dx = c.x - camX
+            val dz = c.z - camZ
+            if (dx * dx + dz * dz > maxDist2) continue
+            key = (key xor (i.toLong() + 1)) * 0x100000001b3L
+            key = (key xor c.x.toRawBits().toLong()) * 0x100000001b3L
+            key = (key xor c.y.toRawBits().toLong()) * 0x100000001b3L
+            key = (key xor c.z.toRawBits().toLong()) * 0x100000001b3L
+        }
+        if (staticDirty || key != staticKey) {
+            staticBatch.reset()
+            for (i in campfires.indices) {
+                val c = campfires[i]
+                val dx = c.x - camX
+                val dz = c.z - camZ
+                if (dx * dx + dz * dz > maxDist2) continue
+                addCampfireGlow(staticBatch, c.x, c.y, c.z)
+            }
+            staticKey = key
+        }
+        batch.appendFrom(staticBatch)
 
         for (i in 0 until villagers.size) {
             val v = villagers[i]
@@ -205,13 +256,6 @@ class VoxelEntityRenderer {
             val dz = t.z - camZ
             if (dx * dx + dz * dz > maxDist2) continue
             addFallingTree(batch, t, coarse)
-        }
-        for (i in 0 until campfires.size) {
-            val c = campfires[i]
-            val dx = c.x - camX
-            val dz = c.z - camZ
-            if (dx * dx + dz * dz > maxDist2) continue
-            addCampfireGlow(batch, c.x, c.y, c.z)
         }
         for (i in 0 until birds.size) {
             val b = birds[i]
@@ -819,12 +863,10 @@ class VoxelEntityRenderer {
     }
 
     /**
-     * White 3D micro-voxel cloud: a lattice of small voxel cubes arranged in
-     * overlapping puffs — a rounded base with fat top domes and side/front
-     * lobes so the silhouette reads as stacked cauliflower rather than a
-     * flat slab. [scale] is the sim's cloud size (already map-relative);
-     * [CLOUD_RENDER_BOOST] nudges every puff slightly larger on top of that
-     * so older saves pick up the chunkier look without a regen.
+     * Stylized micro-voxel cloud: flat base, fat stepped lobes, stretched
+     * along the sim's drift axis (Z) so it reads as a long cartoon cloud
+     * rather than a round puffball. [scale] is the sim's cloud size;
+     * [CLOUD_RENDER_BOOST] is a mild draw-time nudge for older saves.
      */
     private fun addCloud(
         batch: VoxelMeshBuilder.BoxBatch,
@@ -832,58 +874,66 @@ class VoxelEntityRenderer {
         scale: Float, seed: Float
     ) {
         val s = scale * CLOUD_RENDER_BOOST
-        // Chunkier voxels fill the lobes more solidly (puffier, less lace).
-        val vox = s * 0.22f
-        val nx = 11
-        val ny = 6
-        val nz = 5
-        val offTopX = 0.16f * sin(seed * 1.7f)
-        val offTopZ = 0.14f * cos(seed * 2.3f)
-        val offSide = 0.14f * sin(seed * 0.9f)
+        val vox = s * 0.20f
+        // Slim across wind (X), short in height (Y), long along travel (Z).
+        val nx = 7
+        val ny = 5
+        val nz = 13
+        // Classic flat cut — lobes sit on an invisible deck, not a bowl.
+        val flatY = -0.40f
+        val offTopX = 0.12f * sin(seed * 1.7f)
+        val offTopZ = 0.22f * cos(seed * 2.3f)
+        val offSide = 0.10f * sin(seed * 0.9f)
 
         for (iy in 0 until ny) {
             val y = iy / (ny - 1f) * 2f - 1f
-            val t = iy / (ny - 1f)
-            val cr = 0.88f + 0.11f * t
-            val cg = 0.91f + 0.08f * t
-            val cb = 0.97f + 0.03f * t
+            if (y < flatY) continue
+            val t = (y - flatY) / (1f - flatY)
+            // Soft cool underside → warm lit crown.
+            val cr = 0.84f + 0.15f * t
+            val cg = 0.88f + 0.11f * t
+            val cb = 0.96f + 0.04f * t
             val wy = cy + (iy - (ny - 1f) * 0.5f) * vox
             for (ix in 0 until nx) {
                 val x = ix / (nx - 1f) * 2f - 1f
                 val wx = cx + (ix - (nx - 1f) * 0.5f) * vox
                 for (iz in 0 until nz) {
                     val z = iz / (nz - 1f) * 2f - 1f
-                    // Rounded base (taller than before — not a flat pancake).
-                    val inBase = ellipsoid(x, y, z, 0f, -0.26f, 0f, 0.98f, 0.90f, 0.98f)
-                    // Fat primary top dome + secondary bump for a cauliflower crown.
+                    // Long low keel along the drift axis (Z).
+                    val inBase = ellipsoid(x, y, z, 0f, -0.18f, 0f, 0.70f, 0.48f, 1.08f)
+                    // Primary crown, stretched in Z, plus a trailing bump.
                     val inTop = ellipsoid(
                         x, y, z,
-                        offTopX - 0.12f, 0.36f, offTopZ,
-                        0.64f, 0.84f, 0.64f
+                        offTopX - 0.08f, 0.28f, offTopZ - 0.18f,
+                        0.46f, 0.58f, 0.72f
                     )
                     val inTop2 = ellipsoid(
                         x, y, z,
-                        offTopX + 0.30f, 0.26f, -0.08f,
-                        0.54f, 0.72f, 0.58f
+                        offTopX + 0.14f, 0.18f, offTopZ + 0.42f,
+                        0.40f, 0.48f, 0.58f
                     )
-                    // Bulbous side lobes.
-                    val inRight = ellipsoid(
+                    // Nose / tail lobes stretch the silhouette end-to-end.
+                    val inNose = ellipsoid(
                         x, y, z,
-                        0.64f + offSide, -0.10f, 0.10f,
-                        0.52f, 0.64f, 0.56f
+                        offSide * 0.5f, -0.12f, 0.78f,
+                        0.38f, 0.36f, 0.48f
                     )
-                    val inLeft = ellipsoid(
+                    val inTail = ellipsoid(
                         x, y, z,
-                        -0.64f - offSide, -0.14f, -0.06f,
-                        0.54f, 0.62f, 0.58f
+                        -offSide * 0.5f, -0.10f, -0.78f,
+                        0.40f, 0.34f, 0.52f
                     )
-                    // Front lobe breaks the side-to-side symmetry.
-                    val inFront = ellipsoid(
+                    // Small shoulder bumps break the keel's straight edge.
+                    val inShoulder = ellipsoid(
                         x, y, z,
-                        0.04f + offSide * 0.5f, -0.08f, 0.52f,
-                        0.50f, 0.58f, 0.50f
+                        0.42f + offSide, 0.02f, 0.10f,
+                        0.32f, 0.38f, 0.50f
+                    ) || ellipsoid(
+                        x, y, z,
+                        -0.42f - offSide, 0.00f, -0.08f,
+                        0.32f, 0.36f, 0.52f
                     )
-                    if (!inBase && !inTop && !inTop2 && !inRight && !inLeft && !inFront) continue
+                    if (!inBase && !inTop && !inTop2 && !inNose && !inTail && !inShoulder) continue
                     val wz = cz + (iz - (nz - 1f) * 0.5f) * vox
                     batch.addBox(wx, wy, wz, vox, vox, vox, cr, cg, cb, 0.80f, 1f)
                 }
@@ -921,11 +971,10 @@ class VoxelEntityRenderer {
         b: EcosystemSimulation.Bird,
         coarse: Boolean
     ) {
-        val body = if (coarse) floatArrayOf(0.55f, 0.58f, 0.62f)
-                   else floatArrayOf(0.48f, 0.50f, 0.55f)
-        val bodyDark = scaleColor(body, 0.78f)
-        val wing = floatArrayOf(0.92f, 0.93f, 0.96f)
-        val beak = floatArrayOf(0.95f, 0.72f, 0.28f)
+        val body = if (coarse) birdBodyCoarse else birdBody
+        val bodyDark = if (coarse) birdBodyDarkCoarse else birdBodyDark
+        val wing = birdWing
+        val beak = birdBeak
         val landed = b.state == 2 // BIRD_SIT
         val yaw = b.yaw
         val cy = cos(yaw)
@@ -970,10 +1019,11 @@ class VoxelEntityRenderer {
         private const val FINE_UNIT = 0.82f
 
         /**
-         * Extra size on every cloud puff at draw time (~+12%) so slightly
-         * bigger clouds show up without waiting for a terrain regen.
+         * Mild draw-time size nudge so older saves keep a consistent mass
+         * after the stylized elongated reshape (net smaller than the old
+         * +12% boost).
          */
-        private const val CLOUD_RENDER_BOOST = 1.12f
+        private const val CLOUD_RENDER_BOOST = 0.96f
 
         private fun scaleColor(c: FloatArray, f: Float): FloatArray =
             floatArrayOf(c[0] * f, c[1] * f, c[2] * f)

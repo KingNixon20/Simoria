@@ -6,9 +6,10 @@ Backend
 OpenGL ES 3.0, single GLSurfaceView thread. One renderer: SceneRenderer.kt
 (3694 lines). UI is Jetpack Compose on top (not GL). Two modes share the
 same 3D path: AR (camera feed + ARCore pose) and free (NON-AR orbit camera
-+ raymarched room). No Vulkan, no MSAA, no GPU timer queries — all
-instrumentation is CPU wall-clock (SceneRenderer.kt:210-247, logged every
-~2 s from finishProfileFrame:929).
++ raymarched room). No Vulkan, no MSAA. Instrumentation is CPU wall-clock
+(SceneRenderer.kt:240+, logged every ~2 s from finishProfileFrame:1014)
+plus GL_EXT_disjoint_timer_query GPU timings on the same line (gpu=,
+room=, shadow=, scene=, water= — gpuN=0 when the extension is missing).
 
 Frame order (free mode, drawFreeFrame:852):
 
@@ -34,6 +35,17 @@ Every subsystem and its cost
      (:117,125); mega combine 2/frame; LOD 1 per 100 ms after stream (:128).
    - Fine window: Only 2 megas within radius 1100 get full-res meshes
      (:105-108); everything else draws coarse LOD.
+   - Queue: fine-chunk rebuilds drain a coalescing index queue — a chunk
+     already pending is not enqueued twice, so rapid sculpting that
+     re-hits the same chunk/mega collapses into one VoxelMeshBuilder run.
+     The dirty flags stay authoritative and refill the queue when it runs
+     dry, so a missed enqueue can never strand an edit.
+   - Allocations: opaque/water/LOD meshes copy into recycled vertex/index
+     arrays (VoxelMeshBuilder.recycle, pool of 12) instead of allocating
+     a few hundred KB per rebuild; face colour/attribute rows and the
+     per-slice map are shared scratch. Dry chunks skip the water pass
+     entirely (regionHasLiquid) even though every opaque edit marks the
+     water bucket.
 
    Cost: Steady-state draw is cheap (few dozen batches, frustum +
    AABB-distance culled at :1981-2008). The expensive moments are
@@ -45,11 +57,15 @@ Every subsystem and its cost
 2. Entities — one merged voxel-box mesh
    CPU: rebuild every 1–2 frames · GPU: 1 draw, moderate tris
 
-   - Build: Full re-emit every rebuild (no incremental): buildEntityMesh:169
-     resets a BoxBatch and re-adds every villager/animal/particle/bird/
-     campfire/falling tree.
+   - Build: full re-emit of the dynamic bucket every rebuild:
+     buildEntityMesh:183 resets a BoxBatch and re-adds every villager/
+     animal/particle/bird/falling tree. The static bucket (campfires /
+     idle props) is cached in its own BoxBatch and only re-derived when
+     its dirty flag or visible set changes; otherwise it is memcpy'd into
+     the same batch, so the upload stays one glBufferSubData.
    - Cadence: HIGH every frame, BAL every 2, LOW every 4
-     (PerfPreset.kt:31-33); clouds at half that rate (SceneRenderer.kt:2992).
+     (PerfPreset.kt:37-39); clouds share that cadence but are capped at
+     10 Hz (SceneRenderer CLOUD_REBUILD_MIN_INTERVAL_NS).
    - Upload: Shared direct scratch + glBufferSubData into a reused VBO
      (GLMesh.kt:44-87) — no GL alloc in steady state.
    - Draw: 1 draw opaque + 1 in shadow pass (:1687, :2231).
@@ -63,9 +79,10 @@ Every subsystem and its cost
    Cost: This is the hottest recurring CPU path after terrain edits —
    profiler stage entity=. It is amortized (not every frame on BAL/LOW),
    but when it fires it does full list walks, distance culls, and a
-   multi-hundred-KB upload. The per-rebuild ArrayList<Bird> (:2965) is a
-   small GC churn point. GPU side is fine: one draw call, boxes baked in
-   world space (no per-entity matrices).
+   multi-hundred-KB upload. Birds come from a persistent scratch list
+   (SceneRenderer birdScratch), so the rebuild allocates no list. GPU side
+   is fine: one draw call, boxes baked in world space (no per-entity
+   matrices).
 
 3. Shadow map — depth-only FBO
    GPU: second geometry pass when dirty · well throttled
@@ -77,31 +94,38 @@ Every subsystem and its cost
    - Throttle: Skip entirely if sun + island pose unchanged (:2187); dirty
      refreshes rate-limited to 100 ms (:136,2195-2198) — comment says this
      drops the second pass from ~30+/s to ≤10/s.
-   - Lookup: 3×3 PCF in the scene fragment shader (Shaders.kt:166-167) —
-     9 texture taps on every lit terrain/entity fragment.
+   - Lookup: preset-sized PCF in the scene fragment shader
+     (Shaders.kt:172-191, PerfPreset.shadowTaps) — 1 tap on LOW, 4 (2×2)
+     on BAL, 9 (3×3) on HIGH, all on the same ±0.85 texel footprint.
 
    Cost: When it runs, it is a full extra rasterization of the map
    (~33 draws). The 100 ms gate makes it ~10 passes/s max, not 60. The
-   PCF in the main pass is always paid though — that is baked into every
-   terrain fragment.
+   PCF in the main pass is always paid, but its tap count now follows the
+   preset (1 / 4 / 9), so the cheapest tier drops 8 of the original 9
+   lookups on every lit terrain fragment.
 
 4. Room background — fullscreen analytic raymarch
    GPU: highest per-pixel cost in free mode
 
-   - Shader: skyProgram (Shaders.kt:364-381): ray vs room box, then ~15
+   - Shader: skyProgram (Shaders.kt:364+): ray vs room box, then ~20
      analytic testBox calls (sofa, lamp, plant, shelves, window…) +
-     procedural floor/rug/wall shading (:448-736).
-   - When: Free mode every frame (drawRoomBackground:1364); AR mode draws
+     procedural floor/rug/wall shading. The furniture sits behind three
+     cluster AABB pre-tests (sofa / lamp / plant, Shaders.kt:699+) and
+     every box shares one per-pixel inverse ray, so a background pixel
+     that misses all three pays 3 tests instead of 20.
+   - When: Free mode every frame (drawRoomBackground:1607); AR mode draws
      camera feed instead.
-   - Blur path: OFF = direct fullscreen; LOW/HIGH = raymarch into ½ or
-     ¼-res FBO → 2 separable Gaussian passes → composite (:1373-1396) =
-     4 fullscreen draws but at reduced res.
+   - Resolution: the raymarch always runs at ½ or ¼ resolution on LOW/BAL
+     (effectiveRoomBlur — RoomBlur.OFF is only honoured on HIGH), through
+     a reused FBO → 2 separable Gaussian passes → composite = 4 fullscreen
+     draws but at reduced res. Only HIGH/OFF pays full-screen raymarch.
 
    Cost: The single most expensive fragment shader — runs on every
    background pixel before terrain covers it, with a long dependent chain
-   of box intersections. Without Room Blur it is full-resolution. With
-   blur ON it is cheaper overall (low-res raymarch + cheap taps) despite
-   more draw calls. This is the main GPU bottleneck in NON-AR mode.
+   of box intersections. On LOW/BAL it only ever runs against the ½/¼-res
+   FBO, which is what keeps it off the top of the frame; only HIGH/OFF
+   still pays full-screen raymarch (cluster pre-tests cut its box work).
+   This is the main GPU bottleneck in NON-AR mode.
 
 5. Atmosphere dome — analytic volume
    GPU: moderate fill, drawn first
@@ -140,12 +164,14 @@ Every subsystem and its cost
      small; fill is minor.
 
 8. Clouds — merged puff mesh
-   CPU: half-rate rebuild · GPU: blended overdraw
+   CPU: cadence-capped rebuild · GPU: blended overdraw
 
-   - 16 clouds × ~80–140 boxes from an 11×6×5 lattice
-     (VoxelEntityRenderer.kt:844-891), one draw, depth-write off,
-     alpha 0.96 (SceneRenderer.kt:1691-1698).
-   - Rebuilt every other frame while unpaused.
+   - 16 clouds × ~40–90 boxes from a 7×5×13 lattice
+     (VoxelEntityRenderer addCloud), one draw, depth-write off,
+     alpha 0.96 (SceneRenderer drawSceneMeshes step 3).
+   - Rebuilt on the entity cadence but never faster than 10 Hz while
+     unpaused (CLOUD_REBUILD_MIN_INTERVAL_NS) — clouds drift on the sim
+     tick, so a per-frame lattice rebuild bought nothing.
 
    Cost: Moderate CPU (lattice tests) and soft blended overdraw over the
    sky/dome.
@@ -174,20 +200,21 @@ Every subsystem and its cost
 What costs the most (ranked)
 ----------------------------
 
-No GPU timers exist, so this is structural ranking from code + what the
-CPU profiler can see — not measured ms on device. Pull a
-"logcat -s SceneRenderer" PROFILE line to confirm on hardware.
+GPU timings now exist on the PROFILE line (gpu= / room= / shadow= /
+scene= / water=, gpuN=0 without the extension), so this ranking is the
+structural expectation to check them against. Pull a PROFILE line with
+"adb logcat -s SimoriaAR | grep PROFILE" to confirm on hardware.
 
   Rank  System                        Why
   ----  ----------------------------  ----------------------------------------
-  1     Room raymarch (free mode)     Fullscreen, ~15 analytic box hits +
+  1     Room raymarch (free mode)     Fullscreen, ~20 analytic box hits +
                                       lighting per pixel, every frame. Biggest
-                                      GPU fill item; only mitigated by Room
-                                      Blur (¼-res) or renderScale on LOW.
+                                      GPU fill item; LOW/BAL now run it at
+                                      ½/¼ res, only HIGH/OFF is full-screen.
   2     Terrain main pass             Largest vertex/triangle load (up to 32
-                                      fine megas) + 3×3 PCF shadow taps +
-                                      fog/AO per fragment. Always on.
-  3     Entity mesh rebuild (CPU)     Full re-emit of thousands of boxes +
+                                      fine megas) + preset PCF shadow taps
+                                      (1/4/9) + fog/AO per fragment. Always on.
+  3     Entity mesh rebuild (CPU)     Full re-emit of the dynamic bucket +
                                       VBO upload, every 1–2 frames. Dominates
                                       entity= stage; spikes when
                                       populations/particles peak.
@@ -201,16 +228,25 @@ CPU profiler can see — not measured ms on device. Pull a
                                       always paid in the pre-opaque pass.
   7     Water pass                    Second transparent batch sweep +
                                       overdraw; scales with water coverage.
-  8     Clouds / sunbeams / misc      Cloud lattice rebuild half-rate; beams
-                                      rebuild every frame but tiny.
+  8     Clouds / sunbeams / misc      Cloud lattice rebuild capped at 10 Hz;
+                                      beams rebuild every frame but tiny.
 
-Steadiest hidden tax: the scene shader's 9-tap PCF on every lit fragment
-— always on, no quality toggle below HIGH/BAL.
+Steadiest hidden tax: the scene shader's PCF on every lit fragment —
+always on, but its tap count is now preset-sized (1 / 4 / 9).
 
-Biggest structural wins if you optimize next:
-  (a) cut room-shader cost (cheaper box set, or default blur/low-res
-      raymarch),
-  (b) amortize entity rebuilds further or emit only dirty entities,
-  (c) make PCF taps preset-dependent (1 tap on LOW),
-  (d) add GL_TIME_ELAPSED queries so the PROFILE line stops guessing at
-      GPU cost.
+Optimizations landed in this pass:
+  (a) room shader: three cluster AABB pre-tests + one shared inverse ray
+      per pixel, and LOW/BAL always take the ½/¼-res raymarch path
+      instead of full screen (effectiveRoomBlur);
+  (b) entity rebuild: persistent bird scratch, per-bucket dirt with a
+      cached static (campfire) bucket folded into the single GLMesh, and
+      the cloud lattice capped at 10 Hz;
+  (c) PCF taps are preset-dependent (1 on LOW, 4 on BAL, 9 on HIGH) —
+      same footprint, so shadow alignment is unchanged;
+  (d) GL_EXT_disjoint_timer_query timings on the PROFILE line (gpu=,
+      room=, shadow=, scene=, water=), read a frame later and only when
+      available, so unsupported devices never stall (gpuN=0);
+  (e) terrain edits: fine-chunk rebuilds drain a coalescing queue (one
+      pending entry per chunk/mega, dedup before VoxelMeshBuilder), dry
+      chunks skip the water mesh pass, and chunk/LOD meshes recycle their
+      vertex/index arrays instead of allocating on every mesh=.
