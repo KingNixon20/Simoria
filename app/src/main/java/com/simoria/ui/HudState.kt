@@ -33,4 +33,24 @@ class HudState {
     var fps by mutableFloatStateOf(0f)
     var deathSerial by mutableIntStateOf(0)
     var deathCause by mutableIntStateOf(0)
+    /** Settlement age (1..4) — advanced when humans make a discovery. */
+    var age by mutableIntStateOf(1)
+
+    companion object {
+        /** Roman age label shared by the HUD telemetry line and the toast. */
+        fun romanAge(age: Int): String = when (age) {
+            2 -> "II"
+            3 -> "III"
+            4 -> "IV"
+            else -> "I"
+        }
+
+        /** What the newly discovered age brings (toast copy). */
+        fun ageDiscovery(age: Int): String = when (age) {
+            2 -> "houses upgrade to level 2"
+            3 -> "ore fittings unlocked"
+            4 -> "twin-chimney halls unlocked"
+            else -> "a new age dawns"
+        }
+    }
 }

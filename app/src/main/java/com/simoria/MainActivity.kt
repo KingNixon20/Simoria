@@ -783,6 +783,7 @@ class MainActivity : ComponentActivity() {
             var lastBirths = 0
             var lastMateChecks = 0
             var lastEcoSig = ""
+            var lastAge = 0
             while (true) {
                 // Read published scalar stats only — never touch the live
                 // simulation lists from the UI thread. Throttled to ~4 Hz and
@@ -833,6 +834,14 @@ class MainActivity : ComponentActivity() {
                 }
                 hudState.xp = simulation.hudXp
                 hudState.level = simulation.hudLevel
+                hudState.age = simulation.hudAge
+                val ageNow = simulation.hudAge
+                if (lastAge in 1..3 && ageNow > lastAge) {
+                    Log.i(TAG, "AGE ${HudState.romanAge(ageNow)} discovered: ${HudState.ageDiscovery(ageNow)}")
+                    statusHint = "AGE ${HudState.romanAge(ageNow)} · ${HudState.ageDiscovery(ageNow)}"
+                    statusHintLockedUntil = SystemClock.elapsedRealtime() + 2_400L
+                }
+                lastAge = ageNow
                 hudState.fps = renderer.currentFps
                 if (!freeMode) {
                     val ar = arController

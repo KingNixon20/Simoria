@@ -617,7 +617,8 @@ private fun TopStatsBar(
             val fpsLabel = if (fps > 0f) "  ${fps.toInt()}FPS" else ""
             "V${hudState.villagerCount} A${hudState.animalCount} T${hudState.treesAlive} " +
                 "W${hudState.storedWood} F${hudState.storedFood} " +
-                "B${hudState.barnCount} N${hudState.births}$fpsLabel"
+                "B${hudState.barnCount} N${hudState.births} " +
+                "AGE${HudState.romanAge(hudState.age)}$fpsLabel"
         }
     }
 

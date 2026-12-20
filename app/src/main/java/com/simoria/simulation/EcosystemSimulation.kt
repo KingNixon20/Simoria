@@ -133,6 +133,7 @@ class EcosystemSimulation(
     @Volatile private var hudStockpilesValue = 0
     @Volatile private var hudXpValue = 0
     @Volatile private var hudLevelValue = 1
+    @Volatile private var hudAgeValue = 1
     @Volatile private var waterCellCountValue = 0
     @Volatile private var activeWaterCountValue = 0
     @Volatile private var waterFlowStepCountValue = 0
@@ -394,6 +395,7 @@ class EcosystemSimulation(
         hudStockpilesValue = frameBuffer.getInt(NativeSim.H_STOCKPILES)
         hudXpValue = frameBuffer.getInt(NativeSim.H_XP)
         hudLevelValue = frameBuffer.getInt(NativeSim.H_LEVEL)
+        hudAgeValue = telemetryInt(NativeSim.H_AGE)
         waterCellCountValue = frameBuffer.getInt(NativeSim.H_WATER_CELLS)
         activeWaterCountValue = frameBuffer.getInt(NativeSim.H_ACTIVE_WATER)
         waterFlowStepCountValue = frameBuffer.getInt(NativeSim.H_FLOW_STEPS)
@@ -907,6 +909,8 @@ class EcosystemSimulation(
     val hudStockpiles: Int get() = hudStockpilesValue
     val hudXp: Int get() = hudXpValue
     val hudLevel: Int get() = hudLevelValue
+    /** Settlement age (1..kAgeCount) — advanced by human discoveries. */
+    val hudAge: Int get() = hudAgeValue
     val hudChickens: Int get() = hudChickensValue
     val hudChicks: Int get() = hudChicksValue
     val hudEggs: Int get() = hudEggsValue

@@ -79,6 +79,7 @@ constexpr uint8_t kMoss = 52;
 constexpr uint8_t kReed = 53;
 constexpr uint8_t kStockBorder = 54; // bright yellow storage-area outline
 constexpr uint8_t kLog = 55;         // dropped log item from a felled tree
+constexpr uint8_t kFence = 56;       // stockyard fence post / rail around a pad
 
 inline bool isLiquid(uint8_t id) { return id == kWater; }
 inline bool isAir(uint8_t id) { return id == kAir; }
@@ -346,6 +347,7 @@ enum TelemetrySlot : int {
     TEL_RAIN_ACTIVE = 18,    // weather hook: 1 while raining
     TEL_CHICKEN_FEMALES = 19,// adult laying hens
     TEL_COW_FEMALES = 20,    // adult cows
+    TEL_AGE = 21,            // settlement age (1..kAgeCount) for the HUD
     TEL_SLOT_COUNT = 24
 };
 // Extended per-frame section (after telemetry): packed villager carry info

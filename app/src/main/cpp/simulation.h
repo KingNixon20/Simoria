@@ -86,6 +86,10 @@ constexpr float kGrassRegrowNearWaterSeconds = 20.f;
 constexpr int kMaxStockpiles = 32;
 constexpr int kMaxBarns = 8;
 constexpr int kMaxHouses = 8;
+// Settlement ages (one house model per age). Ages advance when humans make
+// a discovery: 1 Dawn (start) → 2 first house → 3 first ore → 4 first barn.
+// Append entries here (and a model row in buildHousePhase) to add more.
+constexpr int kAgeCount = 4;
 constexpr int kHouseFoodCapacity = 40;
 constexpr int kHouseHalf = 4;        // house footprint ±4 => 9x9
 constexpr int kHouseWallHeight = 5;  // wall height above foundation
@@ -225,6 +229,12 @@ public:
     int houseFoodStored(int i) const {
         return (i >= 0 && i < houseCount_) ? houseFood_[i] : 0;
     }
+    /** Current settlement age (1..kAgeCount) — advanced by discoveries. */
+    int settlementAge() const { return age_; }
+    /** Age whose house model house [i] was last built / upgraded with. */
+    int houseLevelAt(int i) const {
+        return (i >= 0 && i < houseCount_) ? houseLevel_[i] : 0;
+    }
     int downloadTerrainChunks(uint8_t* dst, int startOrdinal, int maxChunks);
     void downloadColumnMaps(int16_t* heights, int16_t* tops, int startCol, int count);
 
@@ -336,6 +346,11 @@ private:
     void completeHouse(int hIdx);
     bool selectHouseSite(int& bx, int& bz);
     bool planNewHouse();
+    // Settlement age progression (one house model per age).
+    void discoverAge(int age);
+    void applyAgeUpgrades();
+    void rebuildHouseModel(int hIdx, int newLevel);
+    static int houseModelMaxY(int level);
     bool findMaterialStorage(float x, float z, int kind, bool& isBarn, int& idx,
                              float& tx, float& tz);
     bool findHouseFood(float x, float z, int& idx, float& tx, float& tz);
@@ -351,6 +366,7 @@ private:
     int createStockpile(int cx, int cz);
     void ensureStockpilesNear(float cx, float cz);
     void refreshStockpileVisual(int idx);
+    void ensureStockpileFence(int idx);
     int totalStoredWood() const;
     int totalStoredFood() const;
     int totalStoredRock() const;
@@ -363,8 +379,10 @@ private:
     bool storageTakeFood(bool isBarn, int idx);
     void removeWoodFromStorage(int amount);
     void addWoodToStorage(int amount);
-    bool findFreeStorage(float x, float z, bool& isBarn, int& idx,
-                         float& tx, float& tz);
+    // [preferStockpile] routes surplus loads to the fenced ground yards
+    // first; construction supply keeps the barn-first default.
+    bool findFreeStorage(float x, float z, bool preferStockpile, bool& isBarn,
+                         int& idx, float& tx, float& tz);
     bool findFoodStorage(float x, float z, bool& isBarn, int& idx,
                          float& tx, float& tz);
     bool selectBarnSite(int& bx, int& bz);
@@ -542,6 +560,11 @@ private:
     int houseOre_[kMaxHouses];
     int houseFood_[kMaxHouses];    // stored food
     int houseResidents_[kMaxHouses];
+    // Age the house was started at — decides which model it was built with
+    // until the next age-up rebuilds it (see applyAgeUpgrades).
+    int houseLevel_[kMaxHouses];
+    // Current settlement age (1..kAgeCount), advanced by discoveries.
+    int age_ = 1;
     // Ticks until the next full house-site ring scan (rate-limits
     // selectHouseSite when flat 9×9 sites keep being rejected).
     int houseScanCooldown_ = 0;

@@ -176,6 +176,7 @@ void Simulation::captureSnapshot() {
     telScratch_[TEL_CULLED] = culledCount_;
     telScratch_[TEL_WATER_DRIED] = waterDriedCount_;
     telScratch_[TEL_RAIN_ACTIVE] = raining_ ? 1 : 0;
+    telScratch_[TEL_AGE] = age_;
 }
 
 void Simulation::publishFrame() {
@@ -763,6 +764,12 @@ std::vector<uint8_t> Simulation::exportState() {
         writeVal(out, flockAnchorZ_[f]);
     }
     writeVal(out, brRng_.exportState());
+    // --- trailing: settlement age + per-house model level (absent on older
+    // blobs → importState infers the age from what the village already has)
+    writeVal(out, static_cast<int32_t>(age_));
+    for (int i = 0; i < houseCount_; ++i) {
+        writeVal(out, static_cast<int32_t>(houseLevel_[i]));
+    }
     return out;
 }
 
@@ -1206,6 +1213,26 @@ void Simulation::importState(const uint8_t* data, size_t len) {
         if (readVal(p, end, brng)) brRng_.importState(brng);
     }
 
+    // Trailing settlement age: optional like the birds section. Older blobs
+    // have no age at all — infer it from what the village already achieved
+    // (any house → 2, banked ore → 3, a barn → 4) and mark the pre-age
+    // houses as level 2, which is the model they were actually built with.
+    age_ = 1;
+    int32_t agev = 0;
+    if (readVal(p, end, agev)) {
+        age_ = agev < 1 ? 1 : (agev > kAgeCount ? kAgeCount : agev);
+        for (int i = 0; i < houseCount_; ++i) {
+            int32_t lv = 1;
+            if (!readVal(p, end, lv)) break;
+            houseLevel_[i] = lv < 1 ? 1 : (lv > kAgeCount ? kAgeCount : lv);
+        }
+    } else {
+        if (houseCount_ > 0) age_ = 2;
+        if (age_ < 3 && totalStoredOre() > 0) age_ = 3;
+        if (age_ < 4 && barnCount_ > 0) age_ = 4;
+        for (int i = 0; i < houseCount_; ++i) houseLevel_[i] = 2;
+    }
+
     world_.rebuildMapsFromChunks();
     if (legacyV1) {
         if (viCount_ > 0 && spileCount_ == 0) {
@@ -1214,6 +1241,10 @@ void Simulation::importState(const uint8_t* data, size_t len) {
     } else {
         for (int i = 0; i < spileCount_; ++i) refreshStockpileVisual(i);
     }
+    // Post-load fixups: stockyard fences for saves written before the fence
+    // existed (idempotent), and house models caught up to the age.
+    for (int i = 0; i < spileCount_; ++i) ensureStockpileFence(i);
+    applyAgeUpgrades();
     updateDayTint(timeOfDay_);
     captureSnapshot();
     flushDirty();

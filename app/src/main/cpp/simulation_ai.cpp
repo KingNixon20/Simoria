@@ -8,9 +8,54 @@ namespace {
 constexpr float kStageCanopy[6] = {3.f, 5.5f, 8.5f, 11.5f, 14.5f, 17.5f};
 constexpr int kStageTrunk[6] = {4, 12, 22, 36, 54, 74};
 constexpr float kStageSeconds[5] = {4.f, 6.f, 8.f, 12.f, 16.f};
-constexpr int kHouseReqWood[5] = {0, 14, 30, 46, 54};
-constexpr int kHouseReqRock[5] = {10, 10, 10, 10, 16};
-constexpr int kHouseReqOre[5]  = {0, 0, 0, 0, 6};
+// Per-age house build costs [level-1][phase]. Age 1 is a cheap first hut so
+// the opening discovery stays reachable; later ages trade up in stone and ore.
+constexpr int kHouseReqWood[4][5] = {
+    {0,  8, 16, 22,  0},   // L1 Dawn hut
+    {0, 14, 30, 46, 54},   // L2 Settlement (original cost table)
+    {0, 16, 34, 50, 58},   // L3 Forge
+    {0, 18, 38, 56, 64},   // L4 Legacy hall
+};
+constexpr int kHouseReqRock[4][5] = {
+    {6,  6,  6,  6,  0},
+    {10, 10, 10, 10, 16},
+    {12, 12, 14, 14, 20},
+    {14, 14, 16, 16, 24},
+};
+constexpr int kHouseReqOre[4][5] = {
+    {0, 0, 0, 0,  0},
+    {0, 0, 0, 0,  6},
+    {0, 0, 0, 4, 10},
+    {0, 0, 4, 8, 14},
+};
+
+// One visual model per settlement age (same 9x9 footprint for every age so
+// site selection, clearing and resident assignment stay shared; ages differ
+// in wall/roof materials, roof height and ornament).
+struct HouseModel {
+    uint8_t wall;       // wall courses material
+    uint8_t roof;       // stepped roof slab material
+    uint8_t trim;       // eave trim + door frame material
+    uint8_t post;       // frame posts / pilasters
+    int wallH;          // wall courses above the foundation
+    int roofTiers;      // stepped roof layers (extras raise a cupola)
+    bool chimney;       // stone chimney + ember vent
+    bool lanterns;      // ember lanterns flanking the door
+    bool oreInlay;      // ore corner inlays (+ ore roof cap)
+    bool secondChimney; // twin chimneys on the Legacy hall
+};
+constexpr HouseModel kHouseModels[4] = {
+    // L1 Dawn: humble plank hut, low roof, no ornament.
+    {kHutWall, kHutRoof, kWoodDark, kWoodDark, 4, 3, false, false, false, false},
+    // L2 Settlement: the original detailed house (timber frame, chimney).
+    {kHutWall, kHutRoof, kWoodDark, kWoodDark, 5, 6, true, true, true, false},
+    // L3 Forge: stone walls, taller slate roof, ore-lit corners.
+    {kKeepStone, kKeepRoof, kWoodDark, kKeepStone, 5, 7, true, true, true, false},
+    // L4 Legacy hall: tall stone keep, ore trim + roof cap, twin chimneys.
+    {kKeepStone, kKeepRoof, kOre, kKeepStone, 6, 8, true, true, true, true},
+};
+static_assert(sizeof(kHouseModels) / sizeof(kHouseModels[0]) == kAgeCount,
+              "one house model per settlement age");
 
 inline bool isTreeLeafBlock(uint8_t b) {
     switch (b) {
@@ -30,6 +75,28 @@ inline bool isTreeLeafBlock(uint8_t b) {
 inline bool reached(float x, float z, float tx, float tz, float eps) {
     float dx = tx - x, dz = tz - z;
     return dx * dx + dz * dz < eps * eps;
+}
+/**
+ * Blocks a house rebuild may safely clear. Everything the house models emit
+ * is erasable; neighbouring structures (barns, stockyard pads, graves) and
+ * natural ground are not, so an age-up can never eat another building even
+ * if the sites sit closer than the placement rules intended.
+ */
+inline bool isHouseErasable(uint8_t id) {
+    if (id == kAir) return false;
+    if (isTerrain(id)) return false;
+    switch (id) {
+        case kBarnWall:
+        case kBarnRoof:
+        case kStockpile:
+        case kStockBorder:
+        case kStockWood:
+        case kStockFood:
+        case kGrave:
+            return false;
+        default:
+            return true;
+    }
 }
 inline void pickWander(Rng& rng, float cx, float cz, float bounds,
                        float minFrac, float span, float& tx, float& tz) {
@@ -646,6 +713,8 @@ int Simulation::harvestResource(int resIdx, int kind, float fromX, float fromZ) 
         return 0;
     }
     if (actualKind == ROCK || actualKind == ORE) {
+        // Discovery: the first ore the settlement ever mines opens Age 3.
+        if (actualKind == ORE) discoverAge(3);
         int sx = world_.sizeX(), sy = world_.sizeY(), sz = world_.sizeZ();
         int cx = static_cast<int>(reX_[resIdx]);
         int cz = static_cast<int>(reZ_[resIdx]);
@@ -827,48 +896,58 @@ void Simulation::addWoodToStorage(int amount) {
     }
 }
 
-bool Simulation::findFreeStorage(float x, float z, bool& isBarn, int& idx,
-                                 float& tx, float& tz) {
-    if (barnFreeGrid_.count() > 0) {
-        int h = barnFreeGrid_.nearest(x, z, 3.4e38f);
-        if (h >= 0 && h < barnCount_ && storageFree(true, h)) {
-            isBarn = true; idx = h;
-            tx = barnX_[h] + 0.5f; tz = barnZ_[h] + 0.5f;
+bool Simulation::findFreeStorage(float x, float z, bool preferStockpile, bool& isBarn,
+                                 int& idx, float& tx, float& tz) {
+    // Unchanged barn-first / stockpile-first searches; only the order flips
+    // so surplus loads land in the fenced yards instead of the barns.
+    auto tryBarn = [&]() -> bool {
+        if (barnFreeGrid_.count() > 0) {
+            int h = barnFreeGrid_.nearest(x, z, 3.4e38f);
+            if (h >= 0 && h < barnCount_ && storageFree(true, h)) {
+                isBarn = true; idx = h;
+                tx = barnX_[h] + 0.5f; tz = barnZ_[h] + 0.5f;
+                return true;
+            }
+        }
+        int best = -1;
+        float bestD = 3.4e38f;
+        for (int i = 0; i < barnCount_; ++i) {
+            if (!storageFree(true, i)) continue;
+            float d = dist2(x, z, barnX_[i] + 0.5f, barnZ_[i] + 0.5f);
+            if (d < bestD) { bestD = d; best = i; }
+        }
+        if (best >= 0) {
+            isBarn = true; idx = best;
+            tx = barnX_[best] + 0.5f; tz = barnZ_[best] + 0.5f;
             return true;
         }
-    }
-    int best = -1;
-    float bestD = 3.4e38f;
-    for (int i = 0; i < barnCount_; ++i) {
-        if (!storageFree(true, i)) continue;
-        float d = dist2(x, z, barnX_[i] + 0.5f, barnZ_[i] + 0.5f);
-        if (d < bestD) { bestD = d; best = i; }
-    }
-    if (best >= 0) {
-        isBarn = true; idx = best;
-        tx = barnX_[best] + 0.5f; tz = barnZ_[best] + 0.5f;
-        return true;
-    }
-    if (stockpileFreeGrid_.count() > 0) {
-        int h = stockpileFreeGrid_.nearest(x, z, 3.4e38f);
-        if (h >= 0 && h < spileCount_ && storageFree(false, h)) {
-            isBarn = false; idx = h;
-            tx = spileX_[h] + 0.5f; tz = spileZ_[h] + 0.5f;
+        return false;
+    };
+    auto tryStock = [&]() -> bool {
+        if (stockpileFreeGrid_.count() > 0) {
+            int h = stockpileFreeGrid_.nearest(x, z, 3.4e38f);
+            if (h >= 0 && h < spileCount_ && storageFree(false, h)) {
+                isBarn = false; idx = h;
+                tx = spileX_[h] + 0.5f; tz = spileZ_[h] + 0.5f;
+                return true;
+            }
+        }
+        int best = -1;
+        float bestD = 3.4e38f;
+        for (int i = 0; i < spileCount_; ++i) {
+            if (!storageFree(false, i)) continue;
+            float d = dist2(x, z, spileX_[i] + 0.5f, spileZ_[i] + 0.5f);
+            if (d < bestD) { bestD = d; best = i; }
+        }
+        if (best >= 0) {
+            isBarn = false; idx = best;
+            tx = spileX_[best] + 0.5f; tz = spileZ_[best] + 0.5f;
             return true;
         }
-    }
-    best = -1; bestD = 3.4e38f;
-    for (int i = 0; i < spileCount_; ++i) {
-        if (!storageFree(false, i)) continue;
-        float d = dist2(x, z, spileX_[i] + 0.5f, spileZ_[i] + 0.5f);
-        if (d < bestD) { bestD = d; best = i; }
-    }
-    if (best >= 0) {
-        isBarn = false; idx = best;
-        tx = spileX_[best] + 0.5f; tz = spileZ_[best] + 0.5f;
-        return true;
-    }
-    return false;
+        return false;
+    };
+    if (preferStockpile) return tryStock() || tryBarn();
+    return tryBarn() || tryStock();
 }
 
 bool Simulation::findFoodStorage(float x, float z, bool& isBarn, int& idx,
@@ -950,7 +1029,49 @@ int Simulation::createStockpile(int cx, int cz) {
         }
     }
     refreshStockpileVisual(s);
+    ensureStockpileFence(s);
     return s;
+}
+
+/**
+ * Ring the chosen (already yellow-outlined) 3x3 storage pad with a wooden
+ * fence: a 7x7 ring at radius 3, posts every 2 cells standing two courses
+ * tall with a single rail between them, and a three-wide gate on the north
+ * side so the yard stays walkable. Idempotent — a column that already holds
+ * fence is left alone — and it never overwrites this or a neighbouring
+ * pad/outline, so tightly spaced yards simply share an edge.
+ */
+void Simulation::ensureStockpileFence(int idx) {
+    if (idx < 0 || idx >= spileCount_) return;
+    const int cx = spileX_[idx], cz = spileZ_[idx];
+    const int sx = world_.sizeX(), sy = world_.sizeY(), sz = world_.sizeZ();
+    const int R = 3; // just outside the 5x5 outline
+    if (cx - R < 1 || cx + R >= sx - 1 || cz - R < 1 || cz + R >= sz - 1) return;
+    for (int dz = -R; dz <= R; ++dz) {
+        for (int dx = -R; dx <= R; ++dx) {
+            if (std::max(std::abs(dx), std::abs(dz)) != R) continue;
+            // Three-wide gate on the north side.
+            if (dz == -R && std::abs(dx) <= 1) continue;
+            const int x = cx + dx, z = cz + dz;
+            if (x < 1 || z < 1 || x >= sx - 1 || z >= sz - 1) continue;
+            const int top = world_.surfaceY(x, z);
+            if (top < 1 || top >= sy - 3) continue;
+            const uint8_t here = world_.getBlockId(x, top, z);
+            // Never eat a pad/outline/pip (this yard or a neighbour's) or a
+            // grave; an existing fence means this column is already done.
+            if (here == kStockpile || here == kStockBorder || here == kStockWood ||
+                here == kStockFood || here == kGrave || here == kFence) {
+                continue;
+            }
+            // Posts on the corners and every second cell along each edge.
+            const int t = (std::abs(dx) == R) ? (dz + R) : (dx + R);
+            const int h = (t % 2 == 0) ? 2 : 1;
+            for (int k = 1; k <= h; ++k) {
+                if (top + k >= sy - 1) break;
+                setBlockTracked(x, top + k, z, kFence);
+            }
+        }
+    }
 }
 
 void Simulation::ensureStockpilesNear(float cx, float cz) {
@@ -1377,10 +1498,11 @@ bool Simulation::planNewHouse() {
         }
     }
     int baseY = maxG + 1;
-    if (baseY + 16 >= sy) return false;
+    if (baseY + houseModelMaxY(age_) >= sy) return false;
     int hi = houseCount_++;
     houseX_[hi] = bx; houseY_[hi] = baseY; houseZ_[hi] = bz;
     housePhase_[hi] = 0;
+    houseLevel_[hi] = age_;   // built with the current age's model
     houseWood_[hi] = 0; houseRock_[hi] = 0; houseOre_[hi] = 0;
     houseFood_[hi] = 0; houseResidents_[hi] = 0;
     return true;
@@ -1392,6 +1514,12 @@ void Simulation::buildHousePhase(int hIdx) {
     int sy = world_.sizeY();
     int phase = housePhase_[hIdx];
     const int half = kHouseHalf;
+    // The age decides materials and silhouette; the five phases (and their
+    // pacing) are shared by every level, so an upgrade rebuilds the same
+    // phase sequence with the new model.
+    int lvl = houseLevel_[hIdx];
+    if (lvl < 1 || lvl > kAgeCount) lvl = 1;
+    const HouseModel& m = kHouseModels[lvl - 1];
     auto put = [&](int x, int y, int z, uint8_t type) {
         if (y > 0 && y < sy - 1) setBlockTracked(x, y, z, type);
     };
@@ -1411,34 +1539,37 @@ void Simulation::buildHousePhase(int hIdx) {
             put(bx + dx, baseY, bz + half + 1, kKeepStone);
         }
     } else if (phase == 1) {
-        // Phase 2: heavy timber frame: corner + mid posts and rim beams.
+        // Phase 2: structural frame — timber posts for the hut ages, stone
+        // pilasters once the masons work in stone (age 3+).
         const int posts[8][2] = {
             {-half, -half}, {0, -half}, {half, -half},
             {-half, 0}, {half, 0},
             {-half, half}, {0, half}, {half, half}
         };
         for (int p = 0; p < 8; ++p) {
-            for (int dy = 1; dy <= kHouseWallHeight; ++dy) {
-                put(bx + posts[p][0], baseY + dy, bz + posts[p][1], kWoodDark);
+            for (int dy = 1; dy <= m.wallH; ++dy) {
+                put(bx + posts[p][0], baseY + dy, bz + posts[p][1], m.post);
             }
         }
         for (int d = -half; d <= half; ++d) {
-            put(bx + d, baseY + kHouseWallHeight, bz - half, kWoodDark);
-            put(bx + d, baseY + kHouseWallHeight, bz + half, kWoodDark);
-            put(bx - half, baseY + kHouseWallHeight, bz + d, kWoodDark);
-            put(bx + half, baseY + kHouseWallHeight, bz + d, kWoodDark);
+            put(bx + d, baseY + m.wallH, bz - half, m.post);
+            put(bx + d, baseY + m.wallH, bz + half, m.post);
+            put(bx - half, baseY + m.wallH, bz + d, m.post);
+            put(bx + half, baseY + m.wallH, bz + d, m.post);
         }
-        // Corner knee braces under the rim beams.
-        for (int sx2 = -1; sx2 <= 1; sx2 += 2) {
-            for (int sz2 = -1; sz2 <= 1; sz2 += 2) {
-                put(bx + sx2 * (half - 1), baseY + kHouseWallHeight - 1,
-                    bz + sz2 * half, kWoodDark);
-                put(bx + sx2 * half, baseY + kHouseWallHeight - 1,
-                    bz + sz2 * (half - 1), kWoodDark);
+        // Corner knee braces read as timber joinery — hut ages only.
+        if (lvl <= 2) {
+            for (int sx2 = -1; sx2 <= 1; sx2 += 2) {
+                for (int sz2 = -1; sz2 <= 1; sz2 += 2) {
+                    put(bx + sx2 * (half - 1), baseY + m.wallH - 1,
+                        bz + sz2 * half, kWoodDark);
+                    put(bx + sx2 * half, baseY + m.wallH - 1,
+                        bz + sz2 * (half - 1), kWoodDark);
+                }
             }
         }
     } else if (phase == 2) {
-        // Phase 3: plank walls with front doorway and dark glass windows.
+        // Phase 3: wall courses with front doorway and dark glass windows.
         for (int dz = -half; dz <= half; ++dz) {
             for (int dx = -half; dx <= half; ++dx) {
                 bool edge = (std::abs(dx) == half || std::abs(dz) == half);
@@ -1450,9 +1581,9 @@ void Simulation::buildHousePhase(int hIdx) {
                 bool doorway = (dz == half && dx >= -1 && dx <= 1);
                 bool frontWindow = (dz == half && (dx == -3 || dx == 3));
                 bool sideWindow = (std::abs(dx) == half && (dz == -2 || dz == 2));
-                for (int dy = 1; dy <= kHouseWallHeight - 1; ++dy) {
+                for (int dy = 1; dy <= m.wallH - 1; ++dy) {
                     if (doorway && dy <= 3) continue;
-                    uint8_t mat = kHutWall;
+                    uint8_t mat = m.wall;
                     if ((frontWindow || sideWindow) && (dy == 2 || dy == 3)) {
                         mat = kKeepRoof; // dark glazed window pane
                     }
@@ -1461,49 +1592,68 @@ void Simulation::buildHousePhase(int hIdx) {
             }
         }
     } else if (phase == 3) {
-        // Phase 4: six-tier stepped roof with a generous eave overhang.
-        const int roofBase = baseY + kHouseWallHeight + 1;
-        for (int layer = 0; layer <= 5; ++layer) {
-            int hr = half + 1 - layer; // 5,4,3,2,1,0
+        // Phase 4: stepped roof. The first six layers step in from the
+        // eave (identical to the original house); ages with a taller roof
+        // stop at a 3x3 plateau and raise a cupola on the extra tiers.
+        const int roofBase = baseY + m.wallH + 1;
+        const int stopR = m.roofTiers > 6 ? 1 : 0;
+        const int topLayer = m.roofTiers - 1;
+        for (int layer = 0; layer < m.roofTiers; ++layer) {
+            int hr = half + 1 - layer;
+            if (hr > 5) hr = 5;
+            if (hr < stopR) hr = stopR;
             int y = roofBase + layer;
-            uint8_t mat = (layer == 0 && (hr == half + 1)) ? kHutRoof : kHutRoof;
             for (int dz = -hr; dz <= hr; ++dz) {
                 for (int dx = -hr; dx <= hr; ++dx) {
-                    // Keep the outer eave edge dark timber-trimmed.
-                    bool trim = (std::max(std::abs(dx), std::abs(dz)) == hr) &&
-                                layer == 0;
-                    put(bx + dx, y, bz + dz, trim ? kWoodDark : mat);
+                    bool edge = (std::max(std::abs(dx), std::abs(dz)) == hr);
+                    uint8_t mat = (edge && layer == 0) ? m.trim : m.roof;
+                    // The Legacy hall caps its cupola in ore.
+                    if (m.oreInlay && layer == topLayer) mat = kOre;
+                    put(bx + dx, y, bz + dz, mat);
                 }
             }
         }
     } else if (phase == 4) {
-        // Phase 5: door frame, front awning, chimney, lanterns, ore inlays.
+        // Phase 5: door frame + awning for every age, then the ornament
+        // each model asks for (chimney, ore inlays, lanterns).
         for (int dy = 1; dy <= 3; ++dy) {
-            put(bx - 1, baseY + dy, bz + half, kWoodDark);
-            put(bx + 1, baseY + dy, bz + half, kWoodDark);
+            put(bx - 1, baseY + dy, bz + half, m.trim);
+            put(bx + 1, baseY + dy, bz + half, m.trim);
         }
         for (int dx = -1; dx <= 1; ++dx) {
-            put(bx + dx, baseY + 4, bz + half, kWoodDark);
+            put(bx + dx, baseY + 4, bz + half, m.trim);
         }
         // Front awning over the door.
         for (int dx = -2; dx <= 2; ++dx) {
-            put(bx + dx, baseY + 5, bz + half + 1, kHutRoof);
+            put(bx + dx, baseY + 5, bz + half + 1, m.roof);
         }
-        // Stone chimney rising through the roof with a glowing vent.
-        for (int dy = kHouseWallHeight; dy <= 12; ++dy) {
-            put(bx + 3, baseY + dy, bz - 3,
-                dy == 12 ? kStoneDark : kKeepStone);
-        }
-        put(bx + 3, baseY + 13, bz - 3, kEmber);
-        // Ore corner inlays on the foundation.
-        for (int sx2 = -1; sx2 <= 1; sx2 += 2) {
-            for (int sz2 = -1; sz2 <= 1; sz2 += 2) {
-                put(bx + sx2 * half, baseY, bz + sz2 * half, kOre);
+        if (m.chimney) {
+            // Stone chimney rising through the roof with a glowing vent.
+            const int chTop = m.wallH + 7;
+            for (int dy = m.wallH; dy <= chTop; ++dy) {
+                put(bx + 3, baseY + dy, bz - 3, dy == chTop ? kStoneDark : kKeepStone);
+            }
+            put(bx + 3, baseY + chTop + 1, bz - 3, kEmber);
+            if (m.secondChimney) {
+                for (int dy = m.wallH; dy <= chTop; ++dy) {
+                    put(bx - 3, baseY + dy, bz - 3, dy == chTop ? kStoneDark : kKeepStone);
+                }
+                put(bx - 3, baseY + chTop + 1, bz - 3, kEmber);
             }
         }
-        // Latern blocks flanking the doorway.
-        put(bx - 2, baseY + 3, bz + half, kEmber);
-        put(bx + 2, baseY + 3, bz + half, kEmber);
+        if (m.oreInlay) {
+            // Ore corner inlays on the foundation.
+            for (int sx2 = -1; sx2 <= 1; sx2 += 2) {
+                for (int sz2 = -1; sz2 <= 1; sz2 += 2) {
+                    put(bx + sx2 * half, baseY, bz + sz2 * half, kOre);
+                }
+            }
+        }
+        if (m.lanterns) {
+            // Lantern blocks flanking the doorway.
+            put(bx - 2, baseY + 3, bz + half, kEmber);
+            put(bx + 2, baseY + 3, bz + half, kEmber);
+        }
     }
     awardXp(25);
 }
@@ -1526,18 +1676,94 @@ void Simulation::completeHouse(int hIdx) {
         viHomeZ_[best] = hz + 0.5f;
         ++houseResidents_[hIdx];
     }
+    // Discovery: the first finished house opens Age 2, which rebuilds every
+    // completed house (this one included) onto the new model. A house that
+    // finishes after the age already advanced is caught the same way.
+    if (age_ < 2) discoverAge(2);
+    else if (houseLevel_[hIdx] < age_) rebuildHouseModel(hIdx, age_);
 }
 
 void Simulation::advanceHousePhases(int hIdx) {
     while (hIdx >= 0 && hIdx < houseCount_ && housePhase_[hIdx] < 5) {
         int p = housePhase_[hIdx];
-        if (houseWood_[hIdx] < kHouseReqWood[p] ||
-            houseRock_[hIdx] < kHouseReqRock[p] ||
-            houseOre_[hIdx] < kHouseReqOre[p]) break;
+        int lvl = houseLevel_[hIdx];
+        if (lvl < 1 || lvl > kAgeCount) lvl = 1;
+        if (houseWood_[hIdx] < kHouseReqWood[lvl - 1][p] ||
+            houseRock_[hIdx] < kHouseReqRock[lvl - 1][p] ||
+            houseOre_[hIdx] < kHouseReqOre[lvl - 1][p]) break;
         buildHousePhase(hIdx);
         housePhase_[hIdx] = p + 1;
         if (housePhase_[hIdx] >= 5) completeHouse(hIdx);
     }
+}
+
+// ---------------------------------------------------------------------------
+// Settlement ages: discovery-driven progression + per-age house models
+// ---------------------------------------------------------------------------
+
+/** Highest local Y a house of [level] can reach (roof top + chimney margin). */
+int Simulation::houseModelMaxY(int level) {
+    int lvl = level < 1 ? 1 : (level > kAgeCount ? kAgeCount : level);
+    const HouseModel& m = kHouseModels[lvl - 1];
+    int roofTop = m.wallH + 1 + std::max(0, m.roofTiers - 1);
+    int top = roofTop;
+    if (m.chimney) top = std::max(top, m.wallH + 8);
+    return top + 2;
+}
+
+/**
+ * Advance the settlement to [age] (if it is ahead of the current one) and
+ * rebuild every completed house onto that age's model. The age-up upgrade is
+ * automatic and free — only *building* a house costs resources.
+ */
+void Simulation::discoverAge(int age) {
+    if (age <= age_ || age > kAgeCount) return;
+    const int gained = age - age_;
+    age_ = age;
+    applyAgeUpgrades();
+    awardXp(40 * gained);
+}
+
+/** Rebuild every completed house that is still on an older age's model. */
+void Simulation::applyAgeUpgrades() {
+    for (int i = 0; i < houseCount_; ++i) {
+        if (housePhase_[i] == 5 && houseLevel_[i] < age_) {
+            rebuildHouseModel(i, age_);
+        }
+    }
+}
+
+/**
+ * Strip [hIdx]'s current model and re-run all five phases with [newLevel]'s
+ * model. Everything from the foundation floor upward (inside footprint +
+ * margin, so porch/awning/chimney overhangs clear too) returns to air; the
+ * ground levelling fill below houseY_ stays. Delivered material totals are
+ * kept — the age-up upgrade is free, they are history, not a new budget.
+ */
+void Simulation::rebuildHouseModel(int hIdx, int newLevel) {
+    if (hIdx < 0 || hIdx >= houseCount_) return;
+    int lvl = newLevel < 1 ? 1 : (newLevel > kAgeCount ? kAgeCount : newLevel);
+    const int bx = houseX_[hIdx], bz = houseZ_[hIdx], baseY = houseY_[hIdx];
+    const int sx = world_.sizeX(), sy = world_.sizeY(), sz = world_.sizeZ();
+    const int half = kHouseHalf;
+    const int topY = std::min(sy - 2, baseY + houseModelMaxY(kAgeCount) + 2);
+    for (int dz = -half - 2; dz <= half + 2; ++dz) {
+        for (int dx = -half - 2; dx <= half + 2; ++dx) {
+            const int x = bx + dx, z = bz + dz;
+            if (x < 1 || z < 1 || x >= sx - 1 || z >= sz - 1) continue;
+            for (int y = baseY; y <= topY; ++y) {
+                if (!isHouseErasable(world_.getBlockId(x, y, z))) continue;
+                setBlockTracked(x, y, z, kAir);
+            }
+        }
+    }
+    houseLevel_[hIdx] = lvl;
+    housePhase_[hIdx] = 0;
+    for (int p = 0; p < 5; ++p) {
+        buildHousePhase(hIdx);
+        housePhase_[hIdx] = p + 1;
+    }
+    housePhase_[hIdx] = 5;
 }
 
 void Simulation::recordHumanDeath(int cause, float x, float z) {
@@ -1658,6 +1884,13 @@ bool Simulation::selectBarnSite(int& bx, int& bz) {
                     near = true; break;
                 }
             }
+            // Keep barns clear of house footprints: an age-up rebuild strips
+            // everything from the foundation up within footprint + margin.
+            for (int i = 0; i < houseCount_ && !near; ++i) {
+                if (std::abs(houseX_[i] - cx) <= 8 && std::abs(houseZ_[i] - cz) <= 8) {
+                    near = true; break;
+                }
+            }
             if (near) continue;
             if (barnSitePending_ &&
                 std::abs(barnSiteX_ - cx) <= 6 && std::abs(barnSiteZ_ - cz) <= 6) continue;
@@ -1717,6 +1950,8 @@ void Simulation::finishBarnConstruction(int bx, int bz) {
         barnZ_[bi] = bz;
         barnWood_[bi] = 0;
         barnFood_[bi] = 0;
+        // Discovery: finishing the first barn opens Age 4.
+        discoverAge(4);
     }
     awardXp(60);
 }
@@ -2863,7 +3098,15 @@ void Simulation::updateVillager(int i, float dt, float centerX, float centerZ,
             bool sb = false;
             int si = -1;
             float stx = 0.f, stz = 0.f;
-            if (!handled && findFreeStorage(x, z, sb, si, stx, stz)) {
+            // Surplus loads (the village is already at/above its reserve, or
+            // the food is extra) go to the fenced ground yards first — that
+            // is what the stockyard exists for. Construction supply and the
+            // plain gather loop keep the barn-first default.
+            bool surplus = (carryWood > 0 && totalStoredWood() >= kWoodReserveTarget) ||
+                           (carryRock > 0 && totalStoredRock() > 0) ||
+                           (carryOre > 0 && totalStoredOre() > 0) ||
+                           ((carryApple + carryMeat) > 0 && hunger >= kHungerSatisfied);
+            if (!handled && findFreeStorage(x, z, surplus, sb, si, stx, stz)) {
                 state = H_DEPOSIT;
                 handled = true;
                 targetX = stx;
@@ -2964,10 +3207,12 @@ void Simulation::updateVillager(int i, float dt, float centerX, float centerZ,
         if (buildHouse >= 0 && buildHouse < houseCount_ &&
             housePhase_[buildHouse] < 5) {
             int p = housePhase_[buildHouse];
+            int lvl = houseLevel_[buildHouse];
+            if (lvl < 1 || lvl > kAgeCount) lvl = 1;
             int needKind = 0; // 1 wood, 2 rock, 3 ore
-            if (houseOre_[buildHouse] < kHouseReqOre[p]) needKind = 3;
-            else if (houseRock_[buildHouse] < kHouseReqRock[p]) needKind = 2;
-            else if (houseWood_[buildHouse] < kHouseReqWood[p]) needKind = 1;
+            if (houseOre_[buildHouse] < kHouseReqOre[lvl - 1][p]) needKind = 3;
+            else if (houseRock_[buildHouse] < kHouseReqRock[lvl - 1][p]) needKind = 2;
+            else if (houseWood_[buildHouse] < kHouseReqWood[lvl - 1][p]) needKind = 1;
             if (needKind != 0) {
                 float htx = houseX_[buildHouse] + 0.5f;
                 float htz = houseZ_[buildHouse] + 0.5f;
@@ -2980,9 +3225,11 @@ void Simulation::updateVillager(int i, float dt, float centerX, float centerZ,
                     targetZ = htz;
                     targetId = 2000 + buildHouse;
                     if (reached(x, z, targetX, targetZ, 6.0f)) {
-                        int missing = needKind == 1 ? (kHouseReqWood[p] - houseWood_[buildHouse])
-                                    : needKind == 2 ? (kHouseReqRock[p] - houseRock_[buildHouse])
-                                                    : (kHouseReqOre[p] - houseOre_[buildHouse]);
+                        int missing = needKind == 1
+                                ? (kHouseReqWood[lvl - 1][p] - houseWood_[buildHouse])
+                                : needKind == 2
+                                ? (kHouseReqRock[lvl - 1][p] - houseRock_[buildHouse])
+                                : (kHouseReqOre[lvl - 1][p] - houseOre_[buildHouse]);
                         int give = std::min(std::max(0, missing), have);
                         if (give > 0) {
                             if (needKind == 1) {
@@ -3085,7 +3332,7 @@ void Simulation::updateVillager(int i, float dt, float centerX, float centerZ,
                         bool sb = false;
                         int si = -1;
                         float stx = 0.f, stz = 0.f;
-                        if (findFreeStorage(x, z, sb, si, stx, stz)) {
+                        if (findFreeStorage(x, z, false, sb, si, stx, stz)) {
                             state = H_DEPOSIT;
                             targetX = stx;
                             targetZ = stz;

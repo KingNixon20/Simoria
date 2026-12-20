@@ -89,7 +89,9 @@ enum class BlockType(
     REED(53, 0xFF7FA65A.toInt(), isFoliage = true),
     // Bright yellow outline marking a chosen storage area.
     STOCK_BORDER(54, 0xFFF7D53C.toInt(), isTerrain = true, emitsLight = 0.35f),
-    LOG(55, 0xFF9A6A3E.toInt());
+    LOG(55, 0xFF9A6A3E.toInt()),
+    // Stockyard fence: posts + rails ringing a chosen storage pad.
+    FENCE(56, 0xFFB07A45.toInt());
 
     companion object {
         private val byId: Array<BlockType?> = arrayOfNulls<BlockType>(64).also { arr ->

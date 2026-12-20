@@ -299,11 +299,13 @@ int main() {
         int barns = ef.get<int32_t>(168);
         int mateChecks = ef.get<int32_t>(176);
         int stockpiles = ef.get<int32_t>(180);
-        std::printf("economy: humans=%d storedWood=%d barns=%d stockpiles=%d mateChecks=%d\n",
-                    humans, storedWood, barns, stockpiles, mateChecks);
+        int age = ef.get<int32_t>(kFrameTelemetryOffset + TEL_AGE * 4);
+        std::printf("economy: humans=%d storedWood=%d barns=%d stockpiles=%d mateChecks=%d age=%d\n",
+                    humans, storedWood, barns, stockpiles, mateChecks, age);
         check(humans >= 2, "humans survive needs loop");
         check(storedWood > 0, "wood persisted in storage");
         check(barns >= 1, "barn constructed from saved wood");
+        check(barns < 1 || age >= 4, "first barn discovered the final age");
         check(stockpiles >= 3, "ground stockpiles created near camp");
         check(mateChecks >= 1, "weekly mating check ran");
         std::vector<uint8_t> eblob = econ.exportState();
@@ -569,7 +571,7 @@ int main() {
         stock.drainCommands();
         for (int i = 0; i < 20; ++i) stock.advance(0.05f);
 
-        long stockPad = 0, border = 0;
+        long stockPad = 0, border = 0, fence = 0;
         std::vector<uint8_t> rec(8 + kChunkVolume);
         int totalChunks = stock.terrainChunkCount();
         for (int ord = 0; ord < totalChunks; ++ord) {
@@ -577,11 +579,15 @@ int main() {
             for (int i = 8; i < 8 + kChunkVolume; ++i) {
                 if (rec[i] == kStockpile) ++stockPad;
                 else if (rec[i] == kStockBorder) ++border;
+                else if (rec[i] == kFence) ++fence;
             }
         }
-        std::printf("storage outline: pad=%ld border=%ld\n", stockPad, border);
+        std::printf("storage outline: pad=%ld border=%ld fence=%ld\n",
+                    stockPad, border, fence);
         check(stockPad > 0, "stockpile pad created near human camp");
         check(border > 0, "storage area outlined with yellow border");
+        check(fence > 0, "storage area ringed with a wooden fence");
+        check(fence < 200, "fence is a ring, not a wall");
     }
 
     // 14) Chopping a tree makes it fall over and drop many logs at once.
@@ -654,7 +660,8 @@ int main() {
         }
 
         int houses = houseSim.houseTotal();
-        long keepStone = 0, hutWall = 0, hutRoof = 0, woodDark = 0, ember = 0;
+        long keepStone = 0, hutWall = 0, hutRoof = 0, keepRoof = 0;
+        long woodDark = 0, ember = 0;
         std::vector<uint8_t> rec(8 + kChunkVolume);
         int totalChunks = houseSim.terrainChunkCount();
         for (int ord = 0; ord < totalChunks; ++ord) {
@@ -664,17 +671,41 @@ int main() {
                 if (b == kKeepStone) ++keepStone;
                 else if (b == kHutWall) ++hutWall;
                 else if (b == kHutRoof) ++hutRoof;
+                else if (b == kKeepRoof) ++keepRoof;
                 else if (b == kWoodDark) ++woodDark;
                 else if (b == kEmber) ++ember;
             }
         }
-        std::printf("house: count=%d keep=%ld wall=%ld roof=%ld wood=%ld ember=%ld\n",
-                    houses, keepStone, hutWall, hutRoof, woodDark, ember);
+        // The house model follows the settlement age, so assert on structure
+        // (foundation / roof mass / lit detail) rather than one age's palette.
+        int age = houseSim.settlementAge();
+        int level0 = houseSim.houseLevelAt(0);
+        std::printf("house: count=%d age=%d level=%d keep=%ld wall=%ld "
+                    "roof=%ld/%ld wood=%ld ember=%ld\n",
+                    houses, age, level0, keepStone, hutWall,
+                    hutRoof, keepRoof, woodDark, ember);
         check(houses >= 1, "humans planned and built a house");
+        check(age >= 2, "first completed house discovered age 2");
+        check(level0 == age, "house sits on the current age's model");
         check(keepStone > 40, "house foundation is large (9x9 keep-stone pad)");
-        check(hutRoof > 80, "house has a large stepped roof");
-        check(woodDark > 20, "house has detailed timber framing");
+        check(hutRoof + keepRoof > 80, "house has a large stepped roof");
         check(ember > 0, "house detail includes glowing lantern/chimney blocks");
+
+        // Age + house level survive a save/load round trip …
+        std::vector<uint8_t> hblob = houseSim.exportState();
+        auto reloaded = std::make_unique<Simulation>(11ULL, 512, 96, 512, false);
+        reloaded->importState(hblob.data(), hblob.size());
+        check(reloaded->settlementAge() == age, "age survives a save round trip");
+        check(reloaded->houseLevelAt(0) == level0,
+              "house level survives a save round trip");
+
+        // … and a blob written before the age existed (age tail stripped)
+        // still infers the age from what the village already has.
+        hblob.resize(hblob.size() - static_cast<size_t>(4 + 4 * houses));
+        auto legacy = std::make_unique<Simulation>(12ULL, 512, 96, 512, false);
+        legacy->importState(hblob.data(), hblob.size());
+        check(legacy->settlementAge() >= 2, "legacy save infers the age from its houses");
+        check(legacy->houseLevelAt(0) >= 2, "legacy houses read as built structures");
     }
 
     if (failures == 0) {
