@@ -28,6 +28,17 @@ constexpr int kMaxClouds = 16;
 constexpr int kMaxFireflies = 64;
 constexpr int kMaxBirds = 48;
 constexpr int kBirdFlockCount = 4;
+// --- Weather cells (cloud grouping → rain → storm) ------------------------
+constexpr int kMaxStormCells = 3;
+// Clouds within this radius of a cell anchor count toward its rain mass.
+constexpr float kStormCloudRadius = 90.f;
+// Footprint of the rain the cell sheds on the ground.
+constexpr float kStormRainRadius = 55.f;
+// Concurrent visual rain/lightning drops (element particles are capped at
+// kMaxParticles; this keeps weather from starving sculpt pours).
+constexpr int kMaxRainParticles = 180;
+// Visual-only particle kind: falls, flashes, vanishes — never deposits.
+constexpr int kVisualRainKind = 99;
 // Must match SceneRenderer.ATMOS_HEIGHT_FRAC — birds may only fly inside
 // the top-half atmosphere dome (ellipsoid centred on the tray floor).
 constexpr float kAtmosHeightFrac = 0.26f;
@@ -98,6 +109,9 @@ constexpr int kMaxHouses = 8;
 constexpr int kAgeCount = 4;
 constexpr int kHouseFoodCapacity = 40;
 constexpr int kHouseHalf = 4;        // house footprint ±4 => 9x9
+// Community buildings get a grander footprint than dwellings (±6 => 13x13)
+// so the civic structure reads at a glance without dwarfing the diorama.
+constexpr int kCommunityHalf = 6;
 constexpr int kHouseWallHeight = 5;  // wall height above foundation
 constexpr int kMaxFallingTrees = 12;
 constexpr float kTreeFallDuration = 1.5f;
@@ -136,6 +150,7 @@ enum CommandType : int {
     CMD_GOD_CULL = 8,
     CMD_GOD_DRY_WATER = 9,
     CMD_GOD_WEATHER = 10,
+    CMD_SUMMON_STORM = 11,
 };
 
 struct Command {
@@ -208,6 +223,8 @@ public:
     void enqueueCull(float worldX, float worldZ, float radius);
     void enqueueDryWater(float worldX, float worldZ, float radius);
     void enqueueWeather(bool rain, float durationSeconds = 120.f);
+    // God-hand: yank a cloud bank to (worldX, worldZ) and start a rainstorm.
+    void enqueueSummonStorm(float worldX, float worldZ);
     void setBlockTrackedCmd(int x, int y, int z, int id) { setBlockImmediate(x, y, z, id); }
 
     // --- Render-thread handoff ---------------------------------------------
@@ -232,6 +249,18 @@ public:
     int houseStage(int i) const {
         return (i >= 0 && i < houseCount_) ? housePhase_[i] : -1;
     }
+    /** Community style of house [i] (0 = dwelling, 1..4 = civic building). */
+    int houseStyleAt(int i) const {
+        return (i >= 0 && i < houseCount_) ? houseStyle_[i] : 0;
+    }
+    /** Foundation centre of house [i] (-1 when out of range). */
+    int houseXAt(int i) const { return (i >= 0 && i < houseCount_) ? houseX_[i] : -1; }
+    int houseYAt(int i) const { return (i >= 0 && i < houseCount_) ? houseY_[i] : -1; }
+    int houseZAt(int i) const { return (i >= 0 && i < houseCount_) ? houseZ_[i] : -1; }
+    /** Community buildings founded so far (one per age at most). */
+    int communityTotal() const;
+    /** Community buildings whose five construction stages are all stamped. */
+    int communityCompleted() const;
     int houseFoodStored(int i) const {
         return (i >= 0 && i < houseCount_) ? houseFood_[i] : 0;
     }
@@ -345,6 +374,14 @@ private:
     void spawnAmbience();
     void spawnBirds();
     void updateBirds(float dt);
+    // Weather cells: cloud banks group on slow-drifting anchors, clustered
+    // mass builds moisture, moisture sheds rain, heavy rain escalates to a
+    // storm (dark clouds, lightning streaks, mood dimming).
+    void initWeatherCells();
+    void updateWeather(float dt);
+    bool rainAt(float x, float z) const;
+    int rainParticleCount() const;
+    void addRainDrop(float x, float y, float z, float vy, int flavor);
     // True when (x,y,z) sits inside the top-half atmosphere dome the
     // renderer draws (SceneRenderer ATMOS_HEIGHT_FRAC / border footprint).
     bool inAtmosphere(float x, float y, float z) const;
@@ -356,7 +393,20 @@ private:
     void advanceHousePhases(int hIdx);
     void completeHouse(int hIdx);
     bool selectHouseSite(int& bx, int& bz);
+    // Shared flat-site ring scan; a0 is the starting angle so dwelling plans
+    // can keep drawing it from rng_ while community plans stay deterministic.
+    // halfProbe is the footprint half-extent the flatness pass walks.
+    bool selectSiteRing(int& bx, int& bz, float a0, int halfProbe);
     bool planNewHouse();
+    // Community buildings: one civic structure per settlement age, staged by
+    // a self-driven clock (no villager hauling) so dwelling AI is untouched.
+    bool planCommunityBuildings(int throughAge);
+    void advanceCommunityBuildings(float dt);
+    void buildCommunityPhase(int hIdx);
+    void stampDiningHall(int bx, int baseY, int bz, int phase);
+    void stampMarketHall(int bx, int baseY, int bz, int phase);
+    void stampTownhouse(int bx, int baseY, int bz, int phase);
+    void stampCastle(int bx, int baseY, int bz, int phase);
     // Settlement age progression (one house model per age).
     void discoverAge(int age);
     void applyAgeUpgrades();
@@ -574,6 +624,10 @@ private:
     // Age the house was started at — decides which model it was built with
     // until the next age-up rebuilds it (see applyAgeUpgrades).
     int houseLevel_[kMaxHouses];
+    // Community building kind per house slot (COMM_NONE for dwellings).
+    uint8_t houseStyle_[kMaxHouses];
+    // Sim-seconds banked toward the next community construction stage.
+    float communityAccum_ = 0.f;
     // Current settlement age (1..kAgeCount), advanced by discoveries.
     int age_ = 1;
     // Ticks until the next full house-site ring scan (rate-limits
@@ -633,6 +687,15 @@ private:
     int waterDriedCount_ = 0;
     bool raining_ = false;
     float rainTimer_ = 0.f;
+    // Weather-cell state (cloud grouping / rain / storm), one anchor per cell.
+    float wcX_[kMaxStormCells], wcZ_[kMaxStormCells];
+    float wcAng_[kMaxStormCells];   // wandering heading (radians)
+    float wcMoist_[kMaxStormCells]; // 0..1 moisture before rain starts
+    float wcRainT_[kMaxStormCells]; // seconds of rain remaining
+    float wcStorm_[kMaxStormCells]; // 0..1 storm intensity while raining
+    uint8_t clCell_[kMaxClouds];    // weather cell each cloud banks with
+    float clDark_[kMaxClouds];      // 0..1 per-cloud storm shading
+    Rng wxRng_{7};                  // weather-only RNG; never touches rng_
     int telScratch_[TEL_SLOT_COUNT];
 
     // Water particles / acorns

@@ -163,6 +163,12 @@ Java_com_simoria_nativebridge_NativeSim_nativeWeather(
 }
 
 JNIEXPORT void JNICALL
+Java_com_simoria_nativebridge_NativeSim_nativeSummonStorm(
+    JNIEnv*, jclass, jlong handle, jfloat worldX, jfloat worldZ) {
+    if (auto* s = simFrom(handle)) s->enqueueSummonStorm(worldX, worldZ);
+}
+
+JNIEXPORT void JNICALL
 Java_com_simoria_nativebridge_NativeSim_nativeGenerateTerrain(JNIEnv*, jclass, jlong handle) {
     if (auto* s = simFrom(handle)) s->enqueueGenerateTerrain();
 }

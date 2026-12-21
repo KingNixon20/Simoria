@@ -525,6 +525,7 @@ void Simulation::generateTerrainApply(
     barnReservedWood_ = 0;
     barnSiteX_ = barnSiteZ_ = 0;
     barnBuilderId_ = -1;
+    communityAccum_ = 0.f;
     mateWeekTicks_ = 0;
     mateCheckedWeek_ = false;
     mateCheckCount_ = 0;
@@ -549,6 +550,7 @@ void Simulation::generateTerrainApply(
     waterDriedCount_ = 0;
     raining_ = false;
     rainTimer_ = 0.f;
+    initWeatherCells();
     shoreDirty_ = true;
     lastShoreRebuildTick_ = 0;
     shoreGrid_.clear();
@@ -631,6 +633,7 @@ void Simulation::resetLocked(uint64_t seed, int sx, int sy, int sz, int waterLev
     barnReservedWood_ = 0;
     barnSiteX_ = barnSiteZ_ = 0;
     barnBuilderId_ = -1;
+    communityAccum_ = 0.f;
     mateWeekTicks_ = 0;
     mateCheckedWeek_ = false;
     mateCheckCount_ = 0;
@@ -655,6 +658,7 @@ void Simulation::resetLocked(uint64_t seed, int sx, int sy, int sz, int waterLev
     waterDriedCount_ = 0;
     raining_ = false;
     rainTimer_ = 0.f;
+    initWeatherCells();
     shoreDirty_ = true;
     lastShoreRebuildTick_ = 0;
     shoreBits_.reset();
@@ -846,6 +850,17 @@ void Simulation::enqueueWeather(bool rain, float durationSeconds) {
     c.a = c.b = c.c = 0.f;
     c.d = durationSeconds;
     c.i0 = rain ? 1 : 0; c.i1 = c.i2 = 0;
+    cmdTail_ = next;
+}
+
+void Simulation::enqueueSummonStorm(float worldX, float worldZ) {
+    std::lock_guard<std::mutex> lk(cmdMutex_);
+    int next = (cmdTail_ + 1) % 512;
+    if (next == cmdHead_) return;
+    Command& c = cmds_[cmdTail_];
+    c.type = CMD_SUMMON_STORM;
+    c.a = worldX; c.b = worldZ; c.c = 0.f; c.d = 0.f;
+    c.i0 = c.i1 = c.i2 = 0;
     cmdTail_ = next;
 }
 
@@ -1069,6 +1084,57 @@ void Simulation::processCommands() {
                 rainTimer_ = raining_ ? std::max(1.f, c.d) : 0.f;
                 break;
             }
+            case CMD_SUMMON_STORM: {
+                // Park the least-busy weather cell on the summoned spot,
+                // start its rain immediately, and bank clouds overhead (spawn
+                // a couple when the sky is empty so the button always reads).
+                const float sxw = static_cast<float>(world_.sizeX());
+                const float szw = static_cast<float>(world_.sizeZ());
+                const float wx = clampf(c.a, 48.f, sxw - 48.f);
+                const float wz = clampf(c.b, 48.f, szw - 48.f);
+                int cell = 0;
+                float best = 3.4e38f;
+                for (int k = 0; k < kMaxStormCells; ++k) {
+                    float score = wcRainT_[k] * 2.f + wcMoist_[k];
+                    if (score < best) { best = score; cell = k; }
+                }
+                wcX_[cell] = wx;
+                wcZ_[cell] = wz;
+                wcAng_[cell] = wxRng_.range(0.f, 6.2831855f);
+                wcMoist_[cell] = 0.55f;
+                wcRainT_[cell] = std::max(wcRainT_[cell], 22.f + wxRng_.range(0.f, 12.f));
+                // Yank the four nearest clouds onto this bank (halfway there
+                // so the grouping reads immediately, not after a slow drift).
+                for (int n = 0; n < 4 && clCount_ > 0; ++n) {
+                    int bestI = -1;
+                    float bestD = 3.4e38f;
+                    for (int i = 0; i < clCount_; ++i) {
+                        float d = dist2(clX_[i], clZ_[i], wx, wz);
+                        if (d < bestD && clCell_[i] != cell) { bestD = d; bestI = i; }
+                    }
+                    if (bestI < 0) break;
+                    clCell_[bestI] = static_cast<uint8_t>(cell);
+                    clX_[bestI] += (wx - clX_[bestI]) * 0.6f;
+                    clZ_[bestI] += (wz - clZ_[bestI]) * 0.6f;
+                }
+                // Always top the bank up with a couple of fresh clouds.
+                const float span = std::max(sxw, szw);
+                int want = std::min(3, kMaxClouds - clCount_);
+                for (int n = 0; n < want; ++n) {
+                    int i = clCount_++;
+                    float j = wxRng_.range(0.f, 6.2831855f);
+                    float r = wxRng_.range(8.f, 42.f);
+                    clX_[i] = wx + std::cos(j) * r;
+                    clZ_[i] = wz + std::sin(j) * r;
+                    clY_[i] = span * (0.085f + wxRng_.range(0.f, 0.04f));
+                    clScale_[i] = span * wxRng_.range(0.032f, 0.048f);
+                    clSpeed_[i] = wxRng_.range(2.5f, 5.f);
+                    clSeed_[i] = wxRng_.range(0.f, 100.f);
+                    clCell_[i] = static_cast<uint8_t>(cell);
+                    clDark_[i] = 0.25f;
+                }
+                break;
+            }
             default:
                 break;
         }
@@ -1149,6 +1215,9 @@ void Simulation::updateElementPhysics(float dt) {
                     ptZ_[i] = ptZ_[ptCount_]; ptVy_[i] = ptVy_[ptCount_];
                     ptKind_[i] = ptKind_[ptCount_]; ptBrush_[i] = ptBrush_[ptCount_];
                 }
+                // Rain / lightning streaks are visual-only: they die on
+                // impact instead of depositing element blocks.
+                if (kind == kVisualRainKind) continue;
                 depositElement(kind, ix, iz, top, brush);
             } else {
                 ++i;
@@ -1498,6 +1567,9 @@ void Simulation::placeHumanCamp(int cx, int cz, int baseY) {
         }
     }
     ensureStockpilesNear(static_cast<float>(cx) + 0.5f, static_cast<float>(cz) + 0.5f);
+    // Found the settlement's civic buildings for every age reached so far
+    // (idempotent — planCommunityBuildings skips ages that already exist).
+    planCommunityBuildings(age_);
     (void)sy;
 }
 

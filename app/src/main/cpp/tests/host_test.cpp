@@ -766,15 +766,27 @@ int main() {
         }
         // The house model follows the settlement age, so assert on structure
         // (foundation / roof mass / lit detail) rather than one age's palette.
+        // Index 0 may be the Age-I dining hall (community buildings are
+        // founded first), so the age-model check looks at the first dwelling.
         int age = houseSim.settlementAge();
-        int level0 = houseSim.houseLevelAt(0);
-        std::printf("house: count=%d age=%d level=%d keep=%ld wall=%ld "
-                    "roof=%ld/%ld wood=%ld ember=%ld\n",
-                    houses, age, level0, keepStone, hutWall,
+        int dwIdx = -1;
+        for (int i = 0; i < houses; ++i) {
+            if (houseSim.houseStyleAt(i) == 0) { dwIdx = i; break; }
+        }
+        int level0 = dwIdx >= 0 ? houseSim.houseLevelAt(dwIdx) : -1;
+        std::printf("house: count=%d age=%d level=%d community=%d/%d keep=%ld "
+                    "wall=%ld roof=%ld/%ld wood=%ld ember=%ld\n",
+                    houses, age, level0, houseSim.communityTotal(),
+                    houseSim.communityCompleted(), keepStone, hutWall,
                     hutRoof, keepRoof, woodDark, ember);
         check(houses >= 1, "humans planned and built a house");
         check(age >= 2, "first completed house discovered age 2");
-        check(level0 == age, "house sits on the current age's model");
+        check(dwIdx >= 0, "settlement still grows ordinary dwellings");
+        check(level0 == age, "dwelling sits on the current age's model");
+        check(houseSim.communityTotal() >= 2,
+              "ages founded their civic community buildings");
+        check(houseSim.communityCompleted() >= 1,
+              "community building finished all five staged models");
         check(keepStone > 40, "house foundation is large (9x9 keep-stone pad)");
         check(hutRoof + keepRoof > 80, "house has a large stepped roof");
         check(ember > 0, "house detail includes glowing lantern/chimney blocks");
@@ -784,16 +796,87 @@ int main() {
         auto reloaded = std::make_unique<Simulation>(11ULL, 512, 96, 512, false);
         reloaded->importState(hblob.data(), hblob.size());
         check(reloaded->settlementAge() == age, "age survives a save round trip");
-        check(reloaded->houseLevelAt(0) == level0,
+        check(reloaded->houseLevelAt(dwIdx) == level0,
               "house level survives a save round trip");
+        check(reloaded->communityTotal() == houseSim.communityTotal(),
+              "community buildings survive a save round trip");
 
-        // … and a blob written before the age existed (age tail stripped)
-        // still infers the age from what the village already has.
-        hblob.resize(hblob.size() - static_cast<size_t>(4 + 4 * houses));
+        // … and a blob written before the age existed (age + level + style
+        // tails stripped) still infers the age from what the village has and
+        // backfills the civic buildings it never recorded.
+        hblob.resize(hblob.size() - static_cast<size_t>(4 + 8 * houses));
         auto legacy = std::make_unique<Simulation>(12ULL, 512, 96, 512, false);
         legacy->importState(hblob.data(), hblob.size());
         check(legacy->settlementAge() >= 2, "legacy save infers the age from its houses");
         check(legacy->houseLevelAt(0) >= 2, "legacy houses read as built structures");
+        check(legacy->communityTotal() >= 1,
+              "legacy save backfills its missing community buildings");
+        check(legacy->communityCompleted() == legacy->communityTotal(),
+              "backfilled community buildings arrive fully staged");
+    }
+
+    // 16) Community buildings: one civic structure per age, each rising
+    // through five distinct staged models on its own construction clock.
+    {
+        Simulation comm(31337ULL, 256, 64, 256, false);
+        for (int z = 40; z <= 216; ++z)
+            for (int x = 40; x <= 216; ++x) comm.setBlockImmediate(x, 1, z, kGrass);
+        comm.enqueuePlaceObject(HUMAN, 128.f, 128.f, 2.f, -1);
+        comm.drainCommands();
+        FrameView cf;
+        cf.reload(comm);
+        auto blockCount = [&](uint8_t id) {
+            long n = 0;
+            std::vector<uint8_t> rec(8 + kChunkVolume);
+            int totalChunks = comm.terrainChunkCount();
+            for (int ord = 0; ord < totalChunks; ++ord) {
+                if (comm.downloadTerrainChunks(rec.data(), ord, 1) != 1) break;
+                for (int j = 8; j < 8 + kChunkVolume; ++j) {
+                    if (rec[j] == id) ++n;
+                }
+            }
+            return n;
+        };
+        int started = cf.get<int32_t>(kFrameTelemetryOffset + TEL_COMMUNITY * 4);
+        int done = cf.get<int32_t>(kFrameTelemetryOffset + TEL_COMMUNITY_DONE * 4);
+        long keep0 = blockCount(kKeepStone);
+        long wall0 = blockCount(kHutWall);
+        std::printf("community: founded=%d done=%d keep0=%ld wall0=%ld\n",
+                    started, done, keep0, wall0);
+        check(started == 1, "first human founds the Age-I community building");
+        check(done == 0, "new community building starts unstaged");
+        check(keep0 == 0 && wall0 == 0, "no stage model stamped before the clock");
+
+        // ~14s: the foundation stage lands (one stage per 12 sim seconds).
+        for (int i = 0; i < 280; ++i) comm.advance(0.05f);
+        cf.reload(comm);
+        done = cf.get<int32_t>(kFrameTelemetryOffset + TEL_COMMUNITY_DONE * 4);
+        long keep1 = blockCount(kKeepStone);
+        long floor1 = blockCount(kWoodDark);
+        long wall1 = blockCount(kHutWall);
+        std::printf("community: t=14s stage=%d keep=%ld floor=%ld wall=%ld\n",
+                    comm.houseStage(0), keep1, floor1, wall1);
+        check(comm.houseStage(0) >= 1, "foundation stage stamped after first clock");
+        check(done == 0, "still building after the foundation");
+        check(floor1 > 100, "foundation pad lays the full plank hall floor");
+        check(keep1 >= 5, "foundation step cut from keep stone");
+        check(wall1 == 0, "wall stage has not run yet");
+
+        // ~70s: all five stages stamped → the finished dining hall.
+        for (int i = 0; i < 1120; ++i) comm.advance(0.05f);
+        cf.reload(comm);
+        done = cf.get<int32_t>(kFrameTelemetryOffset + TEL_COMMUNITY_DONE * 4);
+        long wall2 = blockCount(kHutWall);
+        long ember = blockCount(kEmber);
+        long platters = blockCount(kStockFood);
+        std::printf("community: t=70s stage=%d done=%d wall=%ld ember=%ld food=%ld\n",
+                    comm.houseStage(0), done, wall2, ember, platters);
+        check(done == 1, "dining hall completed all five staged models");
+        check(wall2 > 40, "finished hall has plank walls + gables");
+        check(ember > 0, "finished hall detail includes chimney glow");
+        check(platters > 0, "trestle tables carry platters inside the hall");
+        check(comm.communityTotal() == 1 && comm.communityCompleted() == 1,
+              "telemetry counts match the finished community building");
     }
 
     if (failures == 0) {

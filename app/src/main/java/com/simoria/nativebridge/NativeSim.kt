@@ -106,6 +106,8 @@ object NativeSim {
     const val H_CHICKEN_FEMALES = 19
     const val H_COW_FEMALES = 20
     const val H_AGE = 21
+    const val H_COMMUNITY = 22
+    const val H_COMMUNITY_DONE = 23
 
     // Extended frame section: packed villager carry nibbles + death event.
     const val EXTRA_OFFSET = 64768

@@ -175,8 +175,17 @@ void Simulation::captureSnapshot() {
     telScratch_[TEL_GRASS_REGROWN] = grassRegrownCount_;
     telScratch_[TEL_CULLED] = culledCount_;
     telScratch_[TEL_WATER_DRIED] = waterDriedCount_;
-    telScratch_[TEL_RAIN_ACTIVE] = raining_ ? 1 : 0;
+    telScratch_[TEL_RAIN_ACTIVE] =
+        (raining_ || wcRainT_[0] > 0.f || wcRainT_[1] > 0.f || wcRainT_[2] > 0.f) ? 1 : 0;
+    {
+        float storm = wcStorm_[0];
+        if (wcStorm_[1] > storm) storm = wcStorm_[1];
+        if (wcStorm_[2] > storm) storm = wcStorm_[2];
+        telScratch_[TEL_STORM] = static_cast<int>(storm * 100.f);
+    }
     telScratch_[TEL_AGE] = age_;
+    telScratch_[TEL_COMMUNITY] = communityTotal();
+    telScratch_[TEL_COMMUNITY_DONE] = communityCompleted();
 }
 
 void Simulation::publishFrame() {
@@ -363,6 +372,7 @@ void Simulation::publishFrame() {
         putF32(buf, o + 12, clScale_[i]);
         putF32(buf, o + 16, clSpeed_[i]);
         putF32(buf, o + 20, clSeed_[i]);
+        putF32(buf, o + 24, clDark_[i]);
         ++cWritten;
     }
     putI32(buf, 80, cWritten);
@@ -770,6 +780,11 @@ std::vector<uint8_t> Simulation::exportState() {
     for (int i = 0; i < houseCount_; ++i) {
         writeVal(out, static_cast<int32_t>(houseLevel_[i]));
     }
+    // Trailing community-building styles (one per house; absent on older
+    // blobs → import defaults every slot to COMM_NONE).
+    for (int i = 0; i < houseCount_; ++i) {
+        writeVal(out, static_cast<int32_t>(houseStyle_[i]));
+    }
     return out;
 }
 
@@ -1100,6 +1115,9 @@ void Simulation::importState(const uint8_t* data, size_t len) {
         readVal(p, end, clScale_[i]); readVal(p, end, clSpeed_[i]); readVal(p, end, clSeed_[i]);
         clCount_ = i + 1;
     }
+    // Weather-cell state is derived, not saved: anchors, moisture and cloud
+    // bank assignments restart fresh (rain/thirst effects rebuild in ticks).
+    initWeatherCells();
 
     if (!readVal(p, end, n)) return;
     if (n < 0) n = 0;
@@ -1233,6 +1251,22 @@ void Simulation::importState(const uint8_t* data, size_t len) {
         for (int i = 0; i < houseCount_; ++i) houseLevel_[i] = 2;
     }
 
+    // Trailing community-building styles: optional, and absent on every blob
+    // written before the feature existed (those worlds get their missing
+    // civic buildings backfilled fully staged after the maps rebuild).
+    bool stylesRestored = true;
+    for (int i = 0; i < houseCount_; ++i) houseStyle_[i] = COMM_NONE;
+    for (int i = 0; i < houseCount_; ++i) {
+        int32_t st = 0;
+        if (!readVal(p, end, st)) {
+            stylesRestored = false;
+            break;
+        }
+        houseStyle_[i] = (st < 0 || st > kAgeCount)
+                             ? static_cast<uint8_t>(COMM_NONE)
+                             : static_cast<uint8_t>(st);
+    }
+
     world_.rebuildMapsFromChunks();
     if (legacyV1) {
         if (viCount_ > 0 && spileCount_ == 0) {
@@ -1245,6 +1279,20 @@ void Simulation::importState(const uint8_t* data, size_t len) {
     // existed (idempotent), and house models caught up to the age.
     for (int i = 0; i < spileCount_; ++i) ensureStockpileFence(i);
     applyAgeUpgrades();
+    if (!stylesRestored) {
+        // Save predates community buildings: found every missing age's civic
+        // structure already fully staged — the settlement earned it history.
+        const int before = houseCount_;
+        planCommunityBuildings(age_);
+        for (int i = before; i < houseCount_; ++i) {
+            if (houseStyle_[i] == COMM_NONE) continue;
+            for (int ph = 0; ph < 5; ++ph) {
+                buildCommunityPhase(i);
+                housePhase_[i] = ph + 1;
+            }
+            completeHouse(i);
+        }
+    }
     updateDayTint(timeOfDay_);
     captureSnapshot();
     flushDirty();

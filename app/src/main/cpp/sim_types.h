@@ -224,6 +224,16 @@ enum CreateElement : int {
     MUD_ELEM = 9    // Mire element
 };
 enum TerrainTool : int { TOOL_SMOOTH = 0, TOOL_RAISE = 1, TOOL_LOWER = 2, TOOL_REMOVE = 3 };
+// Community buildings: one civic structure per settlement age. Stored in the
+// house arrays with a non-zero style so the staged-construction pipeline and
+// site selection are shared with dwellings (ordinals = age that founded it).
+enum CommunityStyle : int {
+    COMM_NONE = 0,         // ordinary dwelling
+    COMM_DINING_HALL = 1,  // Age I  — timber great hall with trestle tables
+    COMM_MARKET_HALL = 2,  // Age II — stone arcade market with stall goods
+    COMM_TOWNHOUSE = 3,    // Age III — brick multistory townhouse
+    COMM_CASTLE = 4        // Age IV — walled castle with keep
+};
 
 struct AnimalKindInfo {
     bool isFarm;
@@ -344,7 +354,8 @@ constexpr int kFrameBirdCap = 48;
 constexpr int kVillagerStride = 12; // floats
 constexpr int kAnimalStride = 12;   // floats
 constexpr int kParticleStride = 8;  // floats
-constexpr int kCloudStride = 6;     // floats
+// x,y,z,scale,speed,seed,dark — dark0..1 storm shading for grouped clouds.
+constexpr int kCloudStride = 7;     // floats
 constexpr int kCampfireStride = 3;  // floats
 // x,y,z,yaw,flapPhase,state,flockId
 constexpr int kBirdStride = 7; // floats
@@ -389,7 +400,10 @@ enum TelemetrySlot : int {
     TEL_CHICKEN_FEMALES = 19,// adult laying hens
     TEL_COW_FEMALES = 20,    // adult cows
     TEL_AGE = 21,            // settlement age (1..kAgeCount) for the HUD
-    TEL_SLOT_COUNT = 24
+    TEL_COMMUNITY = 22,      // community buildings founded (style > 0)
+    TEL_COMMUNITY_DONE = 23, // community buildings fully staged (phase 5)
+    TEL_STORM = 24,          // storm intensity0..100 (weather cells)
+    TEL_SLOT_COUNT = 26
 };
 // Extended per-frame section (after telemetry): packed villager carry info
 // (128 ints) and the latest human death event. Fills the 64 KiB frame packet.

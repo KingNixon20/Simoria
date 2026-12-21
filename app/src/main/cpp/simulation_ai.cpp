@@ -29,6 +29,16 @@ constexpr int kHouseReqOre[4][5] = {
     {0, 0, 4, 8, 14},
 };
 
+// --- Community buildings ---------------------------------------------------
+// One civic structure per settlement age (see CommunityStyle). Each is
+// staged by a self-driven clock — kCommunityPhaseSeconds per stage, five
+// stages — instead of villager hauling, so the dwelling economy and its AI
+// stay untouched while the structure visibly rises block by block.
+constexpr float kCommunityPhaseSeconds = 12.f;
+// Tallest block a community model stacks above its foundation pad; site
+// selection rejects ground where pad + this would reach the world ceiling.
+constexpr int kCommunityMaxY = 16;
+
 // One visual model per settlement age (same 9x9 footprint for every age so
 // site selection, clearing and resident assignment stay shared; ages differ
 // in wall/roof materials, roof height and ornament).
@@ -1426,12 +1436,15 @@ void Simulation::decorateGeneratedBiomes() {
 }
 
 bool Simulation::selectHouseSite(int& bx, int& bz) {
+    return selectSiteRing(bx, bz, rng_.nextFloat() * 6.2831855f, kHouseHalf);
+}
+
+bool Simulation::selectSiteRing(int& bx, int& bz, float a0, int halfProbe) {
     float vcx, vcz;
     villageCenter(vcx, vcz);
     int sx = world_.sizeX(), sy = world_.sizeY(), sz = world_.sizeZ();
-    const int half = kHouseHalf;
+    const int half = halfProbe;
     static constexpr float kRadii[6] = {20.f, 29.f, 39.f, 50.f, 62.f, 76.f};
-    float a0 = rng_.nextFloat() * 6.2831855f;
     for (int ri = 0; ri < 6; ++ri) {
         float rad = kRadii[ri];
         for (int k = 0; k < 16; ++k) {
@@ -1465,8 +1478,12 @@ bool Simulation::selectHouseSite(int& bx, int& bz) {
                     std::abs(barnZ_[i] - cz) <= half + 6) near = true;
             }
             for (int i = 0; i < houseCount_ && !near; ++i) {
-                if (std::abs(houseX_[i] - cx) <= half * 2 + 3 &&
-                    std::abs(houseZ_[i] - cz) <= half * 2 + 3) near = true;
+                // Clearance uses each structure's own footprint: community
+                // buildings are ±kCommunityHalf, dwellings ±kHouseHalf (and
+                // a dwelling's age-up rebuild strips footprint + 2).
+                int oh = houseStyle_[i] != COMM_NONE ? kCommunityHalf : kHouseHalf;
+                if (std::abs(houseX_[i] - cx) <= half + oh + 3 &&
+                    std::abs(houseZ_[i] - cz) <= half + oh + 3) near = true;
             }
             if (barnSitePending_ &&
                 std::abs(barnSiteX_ - cx) <= half + 6 &&
@@ -1503,6 +1520,7 @@ bool Simulation::planNewHouse() {
     houseX_[hi] = bx; houseY_[hi] = baseY; houseZ_[hi] = bz;
     housePhase_[hi] = 0;
     houseLevel_[hi] = age_;   // built with the current age's model
+    houseStyle_[hi] = COMM_NONE;
     houseWood_[hi] = 0; houseRock_[hi] = 0; houseOre_[hi] = 0;
     houseFood_[hi] = 0; houseResidents_[hi] = 0;
     return true;
@@ -1676,9 +1694,10 @@ void Simulation::completeHouse(int hIdx) {
         viHomeZ_[best] = hz + 0.5f;
         ++houseResidents_[hIdx];
     }
-    // Discovery: the first finished house opens Age 2, which rebuilds every
-    // completed house (this one included) onto the new model. A house that
-    // finishes after the age already advanced is caught the same way.
+    // Discovery: the first finished DWELLING opens Age 2, which rebuilds
+    // every completed dwelling onto the new model. Community buildings are
+    // never rebuilt — each age owns its own civic structure.
+    if (houseStyle_[hIdx] != COMM_NONE) return;
     if (age_ < 2) discoverAge(2);
     else if (houseLevel_[hIdx] < age_) rebuildHouseModel(hIdx, age_);
 }
@@ -1721,13 +1740,17 @@ void Simulation::discoverAge(int age) {
     const int gained = age - age_;
     age_ = age;
     applyAgeUpgrades();
+    // Found the civic buildings for every age the settlement just reached
+    // (ages can jump, e.g. ore before the first dwelling completes).
+    planCommunityBuildings(age_);
     awardXp(40 * gained);
 }
 
-/** Rebuild every completed house that is still on an older age's model. */
+/** Rebuild every completed dwelling that is still on an older age's model. */
 void Simulation::applyAgeUpgrades() {
     for (int i = 0; i < houseCount_; ++i) {
-        if (housePhase_[i] == 5 && houseLevel_[i] < age_) {
+        if (housePhase_[i] == 5 && houseStyle_[i] == COMM_NONE &&
+            houseLevel_[i] < age_) {
             rebuildHouseModel(i, age_);
         }
     }
@@ -1764,6 +1787,662 @@ void Simulation::rebuildHouseModel(int hIdx, int newLevel) {
         housePhase_[hIdx] = p + 1;
     }
     housePhase_[hIdx] = 5;
+}
+
+// ---------------------------------------------------------------------------
+// Community buildings — one civic structure per settlement age, each with
+// its own five-stage construction model (foundation → frame → walls →
+// roof → finish). Staging runs on a self-driven clock so villager hauling,
+// dwelling quotas and the age-discovery chain are unaffected.
+// ---------------------------------------------------------------------------
+
+int Simulation::communityTotal() const {
+    int n = 0;
+    for (int i = 0; i < houseCount_; ++i) {
+        if (houseStyle_[i] != COMM_NONE) ++n;
+    }
+    return n;
+}
+
+int Simulation::communityCompleted() const {
+    int n = 0;
+    for (int i = 0; i < houseCount_; ++i) {
+        if (houseStyle_[i] != COMM_NONE && housePhase_[i] >= 5) ++n;
+    }
+    return n;
+}
+
+/**
+ * Found the community building of every age in [1..throughAge] that does
+ * not exist yet. Site selection reuses the dwelling ring scan (flat 9×9
+ * footprint clear of stockpiles, barns and other structures); a failed
+ * scan simply returns and the per-tick retry picks it up later.
+ */
+bool Simulation::planCommunityBuildings(int throughAge) {
+    // Only a settlement can found civic buildings; the void-world gate also
+    // keeps idle retries from touching site selection at all.
+    if (viCount_ <= 0 && cfCount_ <= 0) return false;
+    for (int age = 1; age <= throughAge && age <= kAgeCount; ++age) {
+        bool have = false;
+        for (int i = 0; i < houseCount_ && !have; ++i) {
+            if (houseStyle_[i] == age) have = true;
+        }
+        if (have) continue;
+        if (houseCount_ >= kMaxHouses) return false;
+        int bx = 0, bz = 0;
+        // Deterministic start angle (age + tick): community planning must not
+        // advance the shared rng_ stream that chickens/eggs/animals follow.
+        float a0 = static_cast<float>((static_cast<uint64_t>(tick_) * 37ULL +
+                                       static_cast<uint64_t>(age) * 101ULL) % 360ULL) *
+                   (3.14159265f / 180.f);
+        if (!selectSiteRing(bx, bz, a0, kCommunityHalf)) return false;
+        int sy = world_.sizeY();
+        int maxG = -1;
+        for (int dz = -kCommunityHalf; dz <= kCommunityHalf; ++dz) {
+            for (int dx = -kCommunityHalf; dx <= kCommunityHalf; ++dx) {
+                int top = world_.surfaceY(bx + dx, bz + dz);
+                if (top > maxG) maxG = top;
+            }
+        }
+        int baseY = maxG + 1;
+        if (baseY + kCommunityMaxY >= sy - 1) return false;
+        int hi = houseCount_++;
+        houseX_[hi] = bx; houseY_[hi] = baseY; houseZ_[hi] = bz;
+        housePhase_[hi] = 0;
+        houseLevel_[hi] = age;
+        houseStyle_[hi] = static_cast<uint8_t>(age);
+        houseWood_[hi] = 0; houseRock_[hi] = 0; houseOre_[hi] = 0;
+        houseFood_[hi] = 0; houseResidents_[hi] = 0;
+    }
+    return true;
+}
+
+/** One construction stage every kCommunityPhaseSeconds for each unfinished
+ *  community building; finishing runs the shared completeHouse path. */
+void Simulation::advanceCommunityBuildings(float dt) {
+    bool any = false;
+    for (int i = 0; i < houseCount_ && !any; ++i) {
+        if (houseStyle_[i] != COMM_NONE && housePhase_[i] < 5) any = true;
+    }
+    if (!any) {
+        communityAccum_ = 0.f;
+        return;
+    }
+    communityAccum_ += dt;
+    if (communityAccum_ < kCommunityPhaseSeconds) return;
+    communityAccum_ = 0.f;
+    for (int i = 0; i < houseCount_; ++i) {
+        if (houseStyle_[i] == COMM_NONE || housePhase_[i] >= 5) continue;
+        buildCommunityPhase(i);
+        housePhase_[i] = housePhase_[i] + 1;
+        if (housePhase_[i] >= 5) completeHouse(i);
+    }
+}
+
+void Simulation::buildCommunityPhase(int hIdx) {
+    if (hIdx < 0 || hIdx >= houseCount_) return;
+    const int bx = houseX_[hIdx], baseY = houseY_[hIdx], bz = houseZ_[hIdx];
+    const int phase = housePhase_[hIdx];
+    switch (houseStyle_[hIdx]) {
+        case COMM_DINING_HALL: stampDiningHall(bx, baseY, bz, phase); break;
+        case COMM_MARKET_HALL: stampMarketHall(bx, baseY, bz, phase); break;
+        case COMM_TOWNHOUSE:   stampTownhouse(bx, baseY, bz, phase);   break;
+        case COMM_CASTLE:      stampCastle(bx, baseY, bz, phase);      break;
+        default: return;
+    }
+    awardXp(40);
+}
+
+// --- Age I: Dining Hall — timber great hall with a gabled roof ------------
+void Simulation::stampDiningHall(int bx, int baseY, int bz, int phase) {
+    const int half = kCommunityHalf;
+    const int wallH = 6;
+    const int sy = world_.sizeY();
+    auto put = [&](int x, int y, int z, uint8_t type) {
+        if (y > 0 && y < sy - 1) setBlockTracked(x, y, z, type);
+    };
+    if (phase == 0) {
+        // Stone-rimmed pad with a plank great-hall floor + front step.
+        for (int dz = -half; dz <= half; ++dz) {
+            for (int dx = -half; dx <= half; ++dx) {
+                int x = bx + dx, z = bz + dz;
+                int g = world_.surfaceY(x, z);
+                if (g < 0) g = baseY - 1;
+                for (int y = g + 1; y < baseY; ++y) put(x, y, z, kRock);
+                bool edge = (std::abs(dx) == half || std::abs(dz) == half);
+                put(x, baseY, z, edge ? kStoneDark : kWoodDark);
+            }
+        }
+        for (int dx = -2; dx <= 2; ++dx) put(bx + dx, baseY, bz + half + 1, kKeepStone);
+    } else if (phase == 1) {
+        // Structural frame: perimeter posts, top-plate ring, cross ties.
+        // No mid-post on the front/back centre lines — the doorway spans
+        // dx -2..2 and needs that bay clear.
+        static constexpr int kPosts[14][2] = {
+            {-half, -half}, {half, -half}, {-half, half}, {half, half},
+            {-half, -3}, {-half, 0}, {-half, 3},
+            {half, -3}, {half, 0}, {half, 3},
+            {-3, -half}, {3, -half},
+            {-3, half}, {3, half}
+        };
+        for (int p = 0; p < 14; ++p) {
+            for (int dy = 1; dy <= wallH; ++dy) {
+                put(bx + kPosts[p][0], baseY + dy, bz + kPosts[p][1], kWoodDark);
+            }
+        }
+        for (int d = -half; d <= half; ++d) {
+            put(bx + d, baseY + wallH, bz - half, kWoodDark);
+            put(bx + d, baseY + wallH, bz + half, kWoodDark);
+            put(bx - half, baseY + wallH, bz + d, kWoodDark);
+            put(bx + half, baseY + wallH, bz + d, kWoodDark);
+        }
+        for (int t = -3; t <= 3; t += 3) {
+            for (int d = -half + 1; d < half; ++d) {
+                put(bx + d, baseY + wallH, bz + t, kWood);
+            }
+        }
+    } else if (phase == 2) {
+        // Plank walls, gable ends, and the trestle-table interior.
+        for (int dz = -half; dz <= half; ++dz) {
+            for (int dx = -half; dx <= half; ++dx) {
+                bool edge = (std::abs(dx) == half || std::abs(dz) == half);
+                if (!edge) continue;
+                bool corner = (std::abs(dx) == half && std::abs(dz) == half);
+                if (corner) continue;
+                bool doorway = (dz == half && dx >= -2 && dx <= 2);
+                bool window = (std::abs(dx) == half && std::abs(dz) == 2) ||
+                              (dz == half && std::abs(dx) == 4) ||
+                              (dz == -half && std::abs(dx) == 4);
+                for (int dy = 1; dy <= wallH - 1; ++dy) {
+                    if (doorway && dy <= 4) continue;
+                    uint8_t mat = kHutWall;
+                    if (window && (dy == 2 || dy == 3)) mat = kKeepRoof;
+                    put(bx + dx, baseY + dy, bz + dz, mat);
+                }
+            }
+        }
+        // Gable triangles above the end walls.
+        for (int end = -1; end <= 1; end += 2) {
+            for (int dy = wallH + 1; dy <= wallH + 3; ++dy) {
+                int lip = 5 - (dy - wallH - 1) * 2; // 5, 3, 1
+                for (int dx = -lip; dx <= lip; ++dx) {
+                    put(bx + dx, baseY + dy, bz + end * half, kHutWall);
+                }
+            }
+        }
+        // Two trestle tables with benches and platters (visible through the
+        // doorway and windows while the roof is still missing).
+        for (int t = -4; t <= 4; ++t) {
+            put(bx - 3, baseY + 1, bz + t, kWoodDark);
+            put(bx + 3, baseY + 1, bz + t, kWoodDark);
+            put(bx - 5, baseY + 1, bz + t, kHutWall);
+            put(bx + 5, baseY + 1, bz + t, kHutWall);
+        }
+        for (int t = -3; t <= 3; t += 3) {
+            put(bx - 3, baseY + 2, bz + t, kStockFood);
+            put(bx + 3, baseY + 2, bz + t, kStockFood);
+        }
+    } else if (phase == 3) {
+        // Gabled roof: prism stepping in along X, ridge along Z, then the
+        // plank gable faces re-laid over the recessed end walls.
+        const int roofBase = baseY + wallH + 1;
+        for (int layer = 0; layer < 4; ++layer) {
+            int lip = half + 1 - layer * 2; // 7, 5, 3, 1
+            for (int dz = -half - 1; dz <= half + 1; ++dz) {
+                for (int dx = -lip; dx <= lip; ++dx) {
+                    bool edge = (std::abs(dx) == lip);
+                    uint8_t mat = (edge && layer == 0) ? kWoodDark : kHutRoof;
+                    put(bx + dx, roofBase + layer, bz + dz, mat);
+                }
+            }
+        }
+        for (int dz = -half - 1; dz <= half + 1; ++dz) {
+            put(bx, roofBase + 4, bz + dz, kHutRoof); // ridge cap
+        }
+        for (int layer = 0; layer < 4; ++layer) {
+            int lip = half + 1 - layer * 2;
+            int y = roofBase + layer;
+            for (int end = -1; end <= 1; end += 2) {
+                for (int dx = -lip; dx <= lip; ++dx) {
+                    uint8_t mat = (layer == 0 && std::abs(dx) == lip)
+                                      ? kWoodDark : kHutWall;
+                    if (layer >= 1 && layer <= 2 && dx == 0) mat = kKeepRoof;
+                    put(bx + dx, y, bz + end * half, mat);
+                }
+            }
+        }
+    } else {
+        // Finish: door surround, porch hood, chimney, banners, lanterns.
+        for (int dy = 1; dy <= 4; ++dy) {
+            put(bx - 3, baseY + dy, bz + half, kWoodDark);
+            put(bx + 3, baseY + dy, bz + half, kWoodDark);
+        }
+        for (int dx = -3; dx <= 3; ++dx) put(bx + dx, baseY + 5, bz + half, kWoodDark);
+        for (int dx = -4; dx <= 4; ++dx) put(bx + dx, baseY + 6, bz + half + 1, kHutRoof);
+        const int chTop = wallH + 8;
+        for (int dy = wallH; dy <= chTop; ++dy) {
+            put(bx + 3, baseY + dy, bz - 3, dy == chTop ? kStoneDark : kKeepStone);
+        }
+        put(bx + 3, baseY + chTop + 1, bz - 3, kEmber);
+        put(bx - 5, baseY + 4, bz + half, kStockBorder); // heraldic banners
+        put(bx + 5, baseY + 4, bz + half, kStockBorder);
+        put(bx - 4, baseY + 4, bz + half, kEmber);       // door lanterns
+        put(bx + 4, baseY + 4, bz + half, kEmber);
+    }
+}
+
+// --- Age II: Market Hall — stone arcade under a clerestory roof -----------
+void Simulation::stampMarketHall(int bx, int baseY, int bz, int phase) {
+    const int half = kCommunityHalf;
+    const int sy = world_.sizeY();
+    auto put = [&](int x, int y, int z, uint8_t type) {
+        if (y > 0 && y < sy - 1) setBlockTracked(x, y, z, type);
+    };
+    // Pilaster layout: corners + two bays per side + end mids. The front
+    // centre line stays clear — that is the gate bay.
+    static constexpr int kPil[15][2] = {
+        {-half, -half}, {half, -half}, {-half, half}, {half, half},
+        {-half, -3}, {-half, 0}, {-half, 3},
+        {half, -3}, {half, 0}, {half, 3},
+        {-3, -half}, {0, -half}, {3, -half},
+        {-3, half}, {3, half}
+    };
+    if (phase == 0) {
+        // Paved plaza pad with a light apron ringing it.
+        for (int dz = -half; dz <= half; ++dz) {
+            for (int dx = -half; dx <= half; ++dx) {
+                int x = bx + dx, z = bz + dz;
+                int g = world_.surfaceY(x, z);
+                if (g < 0) g = baseY - 1;
+                for (int y = g + 1; y < baseY; ++y) put(x, y, z, kRock);
+                bool edge = (std::abs(dx) == half || std::abs(dz) == half);
+                put(x, baseY, z, edge ? kStoneDark : kPlaza);
+            }
+        }
+        for (int d = -half - 1; d <= half + 1; ++d) {
+            put(bx + d, baseY, bz - half - 1, kPlaza);
+            put(bx + d, baseY, bz + half + 1, kPlaza);
+            put(bx - half - 1, baseY, bz + d, kPlaza);
+            put(bx + half + 1, baseY, bz + d, kPlaza);
+        }
+    } else if (phase == 1) {
+        // Stone pilasters, timber roof plate, two interior clerestory posts.
+        for (int p = 0; p < 15; ++p) {
+            for (int dy = 1; dy <= 4; ++dy) {
+                put(bx + kPil[p][0], baseY + dy, bz + kPil[p][1], kKeepStone);
+            }
+        }
+        for (int d = -half; d <= half; ++d) {
+            put(bx + d, baseY + 5, bz - half, kWoodDark);
+            put(bx + d, baseY + 5, bz + half, kWoodDark);
+            put(bx - half, baseY + 5, bz + d, kWoodDark);
+            put(bx + half, baseY + 5, bz + d, kWoodDark);
+        }
+        for (int dy = 1; dy <= 7; ++dy) {
+            put(bx - 3, baseY + dy, bz, kKeepStone);
+            put(bx + 3, baseY + dy, bz, kKeepStone);
+        }
+    } else if (phase == 2) {
+        // Half-height arcade walls with open bays + the front gate, and
+        // stall counters dressed with goods under yellow awnings.
+        auto opening = [&](int dx, int dz) {
+            if (std::abs(dx) == half && std::abs(dz) == half) return false;
+            if (dz == half && std::abs(dx) <= 3) return true; // gate
+            int along = (std::abs(dx) == half) ? dz : dx;
+            return along == -4 || along == 4; // open bay on every side
+        };
+        for (int dz = -half; dz <= half; ++dz) {
+            for (int dx = -half; dx <= half; ++dx) {
+                bool edge = (std::abs(dx) == half || std::abs(dz) == half);
+                if (!edge || opening(dx, dz)) continue;
+                int wallTop = (dz == half && std::abs(dx) <= 3) ? 4 : 2;
+                for (int dy = 1; dy <= wallTop; ++dy) {
+                    put(bx + dx, baseY + dy, bz + dz, kKeepStone);
+                }
+            }
+        }
+        static constexpr uint8_t kGoods[3] = {kStockFood, kStockWood, kBerry};
+        for (int t = -3, gi = 0; t <= 3; t += 3, ++gi) {
+            for (int s = -1; s <= 1; s += 2) {
+                put(bx + s * 4, baseY + 1, bz + t, kStockpile);
+                put(bx + s * 4, baseY + 2, bz + t, kGoods[gi % 3]);
+                for (int dy = 1; dy <= 3; ++dy) {
+                    put(bx + s * 5, baseY + dy, bz + t, kWoodDark); // stall post
+                }
+                put(bx + s * 4, baseY + 4, bz + t, kStockBorder);   // awning
+            }
+        }
+    } else if (phase == 3) {
+        // Hipped roof stepping in from all four sides + glass clerestory.
+        const int roofBase = baseY + 6;
+        for (int layer = 0; layer < 7; ++layer) {
+            int lip = half + 1 - layer; // 7 .. 1
+            for (int dz = -lip; dz <= lip; ++dz) {
+                for (int dx = -lip; dx <= lip; ++dx) {
+                    bool edge = (std::max(std::abs(dx), std::abs(dz)) == lip);
+                    uint8_t mat = (edge && layer == 0) ? kWoodDark : kHutRoof;
+                    put(bx + dx, roofBase + layer, bz + dz, mat);
+                }
+            }
+        }
+        // Glass lantern ring on the3x3 plateau, capped with a finial.
+        for (int dz = -1; dz <= 1; ++dz) {
+            for (int dx = -1; dx <= 1; ++dx) {
+                bool ring = (std::max(std::abs(dx), std::abs(dz)) == 1);
+                if (ring) put(bx + dx, baseY + 13, bz + dz, kKeepRoof);
+                put(bx + dx, baseY + 14, bz + dz, kHutRoof);
+            }
+        }
+        put(bx, baseY + 15, bz, kEmber); // finial
+    } else {
+        // Finish: gate banner, corner lanterns, stall signs, crates.
+        put(bx, baseY + 4, bz + half, kStockBorder);
+        for (int sx = -1; sx <= 1; sx += 2) {
+            for (int sz = -1; sz <= 1; sz += 2) {
+                put(bx + sx * half, baseY + 5, bz + sz * half, kEmber);
+            }
+        }
+        for (int s = -1; s <= 1; s += 2) {
+            put(bx + s * 5, baseY + 4, bz - 3, kStockBorder);
+            put(bx + s * 5, baseY + 4, bz + 3, kStockBorder);
+        }
+        put(bx - 4, baseY + 1, bz + half + 1, kStockFood);
+        put(bx + 4, baseY + 1, bz + half + 1, kStockWood);
+    }
+}
+
+// --- Age III: Brick Townhouse — three storeys, flat roof, modern trim -----
+void Simulation::stampTownhouse(int bx, int baseY, int bz, int phase) {
+    const int half = kCommunityHalf;
+    const int sy = world_.sizeY();
+    auto put = [&](int x, int y, int z, uint8_t type) {
+        if (y > 0 && y < sy - 1) setBlockTracked(x, y, z, type);
+    };
+    // Front/side window columns (corners stay solid quoins).
+    auto windowCol = [](int a) { return a == -4 || a == -2 || a == 2 || a == 4; };
+    if (phase == 0) {
+        // Concrete pad with a sidewalk apron across the front.
+        for (int dz = -half; dz <= half; ++dz) {
+            for (int dx = -half; dx <= half; ++dx) {
+                int x = bx + dx, z = bz + dz;
+                int g = world_.surfaceY(x, z);
+                if (g < 0) g = baseY - 1;
+                for (int y = g + 1; y < baseY; ++y) put(x, y, z, kRock);
+                bool edge = (std::abs(dx) == half || std::abs(dz) == half);
+                put(x, baseY, z, edge ? kStoneDark : kStone);
+            }
+        }
+        for (int dx = -5; dx <= 5; ++dx) put(bx + dx, baseY, bz + half + 1, kPath);
+    } else if (phase == 1) {
+        // Light-stone corner quoins full height + joist bands at each floor.
+        for (int sx = -1; sx <= 1; sx += 2) {
+            for (int sz = -1; sz <= 1; sz += 2) {
+                for (int dy = 1; dy <= 11; ++dy) {
+                    put(bx + sx * half, baseY + dy, bz + sz * half, kKeepStone);
+                }
+            }
+        }
+        for (int band : {4, 8}) {
+            for (int d = -half + 1; d <= half - 1; ++d) {
+                for (int s = -1; s <= 1; s += 2) {
+                    put(bx + d, baseY + band, bz + s * half, kWoodDark);
+                    put(bx + s * half, baseY + band, bz + d, kWoodDark);
+                }
+            }
+        }
+    } else if (phase == 2) {
+        // Brick walls for storeys 1-2 with a doorway and window rows.
+        for (int dz = -half; dz <= half; ++dz) {
+            for (int dx = -half; dx <= half; ++dx) {
+                bool edge = (std::abs(dx) == half || std::abs(dz) == half);
+                if (!edge) continue;
+                if (std::abs(dx) == half && std::abs(dz) == half) continue;
+                bool door = (dz == half && std::abs(dx) <= 1);
+                for (int dy = 1; dy <= 8; ++dy) {
+                    if (door && dy <= 3) continue;
+                    bool window =
+                        (dy == 2 || dy == 3 || dy == 6 || dy == 7) &&
+                        ((dz == half && windowCol(dx)) ||
+                         (dz == -half && (dx == -3 || dx == 3)) ||
+                         (std::abs(dx) == half && windowCol(dz)));
+                    put(bx + dx, baseY + dy, bz + dz, window ? kKeepRoof : kHutRoof);
+                }
+            }
+        }
+    } else if (phase == 3) {
+        // Third storey, flat tar roof, parapet with raised corners, bulkhead.
+        for (int dz = -half; dz <= half; ++dz) {
+            for (int dx = -half; dx <= half; ++dx) {
+                bool edge = (std::abs(dx) == half || std::abs(dz) == half);
+                if (!edge) continue;
+                if (std::abs(dx) == half && std::abs(dz) == half) continue;
+                for (int dy = 9; dy <= 11; ++dy) {
+                    bool window = dy >= 10 &&
+                        ((dz == half && windowCol(dx)) ||
+                         (std::abs(dx) == half && (dz == -2 || dz == 2)));
+                    put(bx + dx, baseY + dy, bz + dz, window ? kKeepRoof : kHutRoof);
+                }
+            }
+        }
+        for (int dz = -half - 1; dz <= half + 1; ++dz) {
+            for (int dx = -half - 1; dx <= half + 1; ++dx) {
+                put(bx + dx, baseY + 12, bz + dz, kStoneDark);
+            }
+        }
+        for (int d = -half - 1; d <= half + 1; ++d) {
+            for (int s = -1; s <= 1; s += 2) {
+                put(bx + d, baseY + 13, bz + s * (half + 1), kKeepStone);
+                put(bx + s * (half + 1), baseY + 13, bz + d, kKeepStone);
+            }
+        }
+        for (int sx = -1; sx <= 1; sx += 2) {
+            for (int sz = -1; sz <= 1; sz += 2) {
+                put(bx + sx * (half + 1), baseY + 14, bz + sz * (half + 1), kKeepStone);
+            }
+        }
+        // Roof-access bulkhead against the back-left parapet.
+        for (int dz = -3; dz <= -1; ++dz) {
+            for (int dx = -3; dx <= -1; ++dx) {
+                bool ring = (dx == -3 || dx == -1 || dz == -3 || dz == -1);
+                if (ring) put(bx + dx, baseY + 13, bz + dz, kStone);
+                put(bx + dx, baseY + 14, bz + dz, kHutRoof);
+            }
+        }
+    } else {
+        // Modern finish: stoop, door, balcony, flower boxes, fire escape,
+        // chimney stacks and a porch lamp.
+        for (int dx = -1; dx <= 1; ++dx) put(bx + dx, baseY, bz + half + 1, kStone);
+        for (int dy = 1; dy <= 3; ++dy) {
+            put(bx - 2, baseY + dy, bz + half, kWoodDark);
+            put(bx + 2, baseY + dy, bz + half, kWoodDark);
+        }
+        for (int dx = -1; dx <= 1; ++dx) {
+            put(bx + dx, baseY + 1, bz + half, kWoodDark);
+            put(bx + dx, baseY + 2, bz + half, kWoodDark);
+            put(bx + dx, baseY + 4, bz + half, kKeepStone); // lintel
+        }
+        put(bx, baseY + 5, bz + half, kEmber); // porch lamp
+        put(bx - 1, baseY + 5, bz + half, kKeepRoof);
+        put(bx + 1, baseY + 5, bz + half, kKeepRoof);
+        // Balcony slab + rail at the second storey.
+        for (int dx = -2; dx <= 2; ++dx) {
+            put(bx + dx, baseY + 5, bz + half + 1, kStone);
+            put(bx + dx, baseY + 6, bz + half + 1, kFence);
+        }
+        // Window flower boxes along the front.
+        for (int dx : {-4, -2, 2, 4}) {
+            put(bx + dx, baseY + 1, bz + half + 1, kFlowerYellow);
+        }
+        // Fire-escape ladder on the east wall.
+        for (int dy = 5; dy <= 8; ++dy) put(bx + half + 1, baseY + dy, bz, kFence);
+        // Chimney stacks with furnace glow.
+        for (int dy = 13; dy <= 15; ++dy) put(bx + 4, baseY + dy, bz - 4, kStone);
+        put(bx + 4, baseY + 16, bz - 4, kEmber);
+        for (int dy = 13; dy <= 14; ++dy) put(bx + 4, baseY + dy, bz + 3, kStoneDark);
+        put(bx + 4, baseY + 15, bz + 3, kEmber);
+    }
+}
+
+// --- Age IV: Castle — curtain walls, gatehouse, corner towers, keep -------
+void Simulation::stampCastle(int bx, int baseY, int bz, int phase) {
+    const int half = kCommunityHalf;
+    const int sy = world_.sizeY();
+    auto put = [&](int x, int y, int z, uint8_t type) {
+        if (y > 0 && y < sy - 1) setBlockTracked(x, y, z, type);
+    };
+    if (phase == 0) {
+        // Solid plinth with raised corner bastion decks.
+        for (int dz = -half; dz <= half; ++dz) {
+            for (int dx = -half; dx <= half; ++dx) {
+                int x = bx + dx, z = bz + dz;
+                int g = world_.surfaceY(x, z);
+                if (g < 0) g = baseY - 1;
+                for (int y = g + 1; y < baseY; ++y) put(x, y, z, kRock);
+                bool edge = (std::abs(dx) == half || std::abs(dz) == half);
+                put(x, baseY, z, edge ? kStoneDark : kKeepStone);
+            }
+        }
+        for (int sx = -1; sx <= 1; sx += 2) {
+            for (int sz = -1; sz <= 1; sz += 2) {
+                for (int dz = -1; dz <= 1; ++dz) {
+                    for (int dx = -1; dx <= 1; ++dx) {
+                        put(bx + sx * 4 + dx, baseY + 1, bz + sz * 4 + dz, kStoneDark);
+                    }
+                }
+            }
+        }
+    } else if (phase == 1) {
+        // Corner tower cores (2x2 on the wall line), gatehouse turrets, and
+        // the curtain-wall walkway ring.
+        for (int sx = -1; sx <= 1; sx += 2) {
+            for (int sz = -1; sz <= 1; sz += 2) {
+                for (int i = 0; i <= 1; ++i) {
+                    for (int j = 0; j <= 1; ++j) {
+                        int tx = sx > 0 ? half - 1 + i : -half + i;
+                        int tz = sz > 0 ? half - 1 + j : -half + j;
+                        for (int dy = 1; dy <= 8; ++dy) {
+                            put(bx + tx, baseY + dy, bz + tz, kKeepStone);
+                        }
+                    }
+                }
+            }
+        }
+        for (int s = -1; s <= 1; s += 2) {
+            for (int i = 0; i <= 1; ++i) {
+                for (int j = 0; j <= 1; ++j) {
+                    int tx = s > 0 ? 2 + i : -3 - i; // flanks the gate
+                    for (int dy = 1; dy <= 7; ++dy) {
+                        put(bx + tx, baseY + dy, bz + half - 1 + j, kKeepStone);
+                    }
+                }
+            }
+        }
+        for (int d = -half; d <= half; ++d) {
+            for (int s = -1; s <= 1; s += 2) {
+                put(bx + d, baseY + 7, bz + s * half, kStoneDark);
+                put(bx + s * half, baseY + 7, bz + d, kStoneDark);
+            }
+        }
+    } else if (phase == 2) {
+        // Curtain walls with gate opening + portcullis, arrow slits, then
+        // crenellations and tower merlons.
+        for (int dz = -half; dz <= half; ++dz) {
+            for (int dx = -half; dx <= half; ++dx) {
+                bool edge = (std::abs(dx) == half || std::abs(dz) == half);
+                if (!edge) continue;
+                bool gate = (dz == half && std::abs(dx) <= 1);
+                for (int dy = 1; dy <= 6; ++dy) {
+                    if (gate && dy <= 3) continue;
+                    put(bx + dx, baseY + dy, bz + dz, kKeepStone);
+                }
+                if (gate) put(bx + dx, baseY + 4, bz + dz, kStoneDark); // portcullis
+                bool slit = ((std::abs(dx) == half &&
+                              (dz == -3 || dz == 0 || dz == 3)) ||
+                             (dz == -half && (dx == -3 || dx == 0 || dx == 3)));
+                if (slit) {
+                    put(bx + dx, baseY + 3, bz + dz, kKeepRoof);
+                    put(bx + dx, baseY + 5, bz + dz, kKeepRoof);
+                }
+            }
+        }
+        // Walkway crenellations (merlon every other cell) + gatehouse cap.
+        for (int d = -half; d <= half; ++d) {
+            for (int s = -1; s <= 1; s += 2) {
+                if ((d & 1) == 0) {
+                    put(bx + d, baseY + 8, bz + s * half, kKeepStone);
+                    put(bx + s * half, baseY + 8, bz + d, kKeepStone);
+                }
+            }
+        }
+        for (int dx = -1; dx <= 1; ++dx) put(bx + dx, baseY + 8, bz + half, kKeepStone);
+        // Corner tower merlon crowns + solid gate-turret caps.
+        for (int sx = -1; sx <= 1; sx += 2) {
+            for (int sz = -1; sz <= 1; sz += 2) {
+                for (int i = 0; i <= 1; ++i) {
+                    for (int j = 0; j <= 1; ++j) {
+                        int tx = sx > 0 ? half - 1 + i : -half + i;
+                        int tz = sz > 0 ? half - 1 + j : -half + j;
+                        put(bx + tx, baseY + 9, bz + tz, kKeepStone);
+                    }
+                }
+            }
+        }
+        for (int s = -1; s <= 1; s += 2) {
+            for (int i = 0; i <= 1; ++i) {
+                for (int j = 0; j <= 1; ++j) {
+                    int tx = s > 0 ? 2 + i : -3 - i;
+                    put(bx + tx, baseY + 8, bz + half - 1 + j, kKeepStone);
+                }
+            }
+        }
+    } else if (phase == 3) {
+        // Central keep: 5x5 walls with a front door and window rows, capped
+        // by a stepped slate roof.
+        for (int dz = -2; dz <= 2; ++dz) {
+            for (int dx = -2; dx <= 2; ++dx) {
+                bool edge = (std::abs(dx) == 2 || std::abs(dz) == 2);
+                if (!edge) continue;
+                bool door = (dz == 2 && std::abs(dx) <= 1);
+                for (int dy = 1; dy <= 9; ++dy) {
+                    if (door && dy <= 3) continue;
+                    bool window = (dy == 5 || dy == 8) &&
+                        ((std::abs(dz) == 2 && std::abs(dx) <= 1) ||
+                         (std::abs(dx) == 2 && std::abs(dz) <= 1));
+                    put(bx + dx, baseY + dy, bz + dz, window ? kKeepRoof : kKeepStone);
+                }
+            }
+        }
+        for (int layer = 0; layer < 3; ++layer) {
+            int lip = 2 - layer; // 2, 1, 0
+            for (int dz = -lip; dz <= lip; ++dz) {
+                for (int dx = -lip; dx <= lip; ++dx) {
+                    put(bx + dx, baseY + 10 + layer, bz + dz, kKeepRoof);
+                }
+            }
+        }
+    } else {
+        // Royal finish: ore finials, gate braziers, banners, keep flag.
+        for (int sx = -1; sx <= 1; sx += 2) {
+            for (int sz = -1; sz <= 1; sz += 2) {
+                int tx = sx > 0 ? half - 1 : -half;
+                int tz = sz > 0 ? half - 1 : -half;
+                put(bx + tx, baseY + 9, bz + tz, kOre);
+            }
+        }
+        for (int s = -1; s <= 1; s += 2) {
+            put(bx + s * 4, baseY + 7, bz + half, kCampfire);
+            put(bx + s * 4, baseY + 8, bz + half, kEmber);
+        }
+        put(bx, baseY + 5, bz + half, kStockBorder); // gatehouse banner
+        for (int dy = 4; dy <= 6; ++dy) {
+            put(bx - 2, baseY + dy, bz + 2, kStockBorder); // keep banners
+            put(bx + 2, baseY + dy, bz + 2, kStockBorder);
+        }
+        put(bx, baseY + 4, bz + 2, kEmber); // glowing keep doorway
+        put(bx, baseY + 13, bz, kWood);     // flag pole
+        put(bx + 1, baseY + 13, bz, kStockBorder);
+        put(bx + 1, baseY + 12, bz, kStockBorder);
+    }
 }
 
 void Simulation::recordHumanDeath(int cause, float x, float z) {
@@ -2104,6 +2783,12 @@ void Simulation::spawnAmbience() {
         clSpeed_[ci] = 4.f + rng_.nextFloat() * 5.f;
         clSeed_[ci] = rng_.nextFloat() * 100.f;
     }
+    // Spread the initial cloud cover across the weather cells so banks form
+    // independently (no RNG draws — the main stream stays untouched).
+    for (int i = 0; i < clCount_; ++i) {
+        clCell_[i] = static_cast<uint8_t>(i % kMaxStormCells);
+        clDark_[i] = 0.f;
+    }
     for (int i = 0; i < 48 && ffCount_ < kMaxFireflies; ++i) {
         float fx = rng_.nextFloat() * sx;
         float fz = rng_.nextFloat() * sz;
@@ -2387,6 +3072,186 @@ void Simulation::updateBirds(float dt) {
                 if (c2 > minY + 2.f) brY_[i] = std::min(brY_[i], c2 - 2.f);
             }
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Weather cells — cloud grouping → rain → storm
+// ---------------------------------------------------------------------------
+
+void Simulation::initWeatherCells() {
+    const float cx = world_.centerX();
+    const float cz = world_.centerZ();
+    const float span = static_cast<float>(std::max(world_.sizeX(), world_.sizeZ()));
+    for (int c = 0; c < kMaxStormCells; ++c) {
+        float ang = static_cast<float>(c) * 2.0944f; // 120° apart
+        wcAng_[c] = ang;
+        wcX_[c] = cx + std::cos(ang) * span * 0.16f;
+        wcZ_[c] = cz + std::sin(ang) * span * 0.16f;
+        wcMoist_[c] = 0.f;
+        wcRainT_[c] = 0.f;
+        wcStorm_[c] = 0.f;
+    }
+    for (int i = 0; i < kMaxClouds; ++i) {
+        clCell_[i] = static_cast<uint8_t>(i % kMaxStormCells);
+        clDark_[i] = 0.f;
+    }
+}
+
+bool Simulation::rainAt(float x, float z) const {
+    if (raining_) return true;
+    const float r2 = kStormRainRadius * kStormRainRadius;
+    for (int c = 0; c < kMaxStormCells; ++c) {
+        if (wcRainT_[c] <= 0.f) continue;
+        if (dist2(x, z, wcX_[c], wcZ_[c]) < r2) return true;
+    }
+    return false;
+}
+
+int Simulation::rainParticleCount() const {
+    int n = 0;
+    for (int i = 0; i < ptCount_; ++i) {
+        if (ptKind_[i] == kVisualRainKind) ++n;
+    }
+    return n;
+}
+
+void Simulation::addRainDrop(float x, float y, float z, float vy, int flavor) {
+    if (ptCount_ >= kMaxParticles) return;
+    int i = ptCount_++;
+    ptX_[i] = x;
+    ptY_[i] = y;
+    ptZ_[i] = z;
+    ptVy_[i] = vy;
+    ptKind_[i] = kVisualRainKind;
+    ptBrush_[i] = flavor; // 1 = raindrop, 2 = lightning streak
+}
+
+void Simulation::updateWeather(float dt) {
+    const float sx = static_cast<float>(world_.sizeX());
+    const float sz = static_cast<float>(world_.sizeZ());
+    const float margin = 72.f;
+    const float massR2 = kStormCloudRadius * kStormCloudRadius;
+
+    // 1) Wander the cell anchors as slow rotating fronts, reflected at the
+    //    map margins so storms always stay over the diorama.
+    for (int c = 0; c < kMaxStormCells; ++c) {
+        wcAng_[c] += dt * 0.045f * ((c & 1) ? -1.f : 1.f);
+        wcX_[c] += std::cos(wcAng_[c]) * 2.4f * dt;
+        wcZ_[c] += std::sin(wcAng_[c]) * 2.4f * dt;
+        if (wcX_[c] < margin) { wcX_[c] = margin; wcAng_[c] = 3.14159265f - wcAng_[c]; }
+        if (wcX_[c] > sx - margin) { wcX_[c] = sx - margin; wcAng_[c] = 3.14159265f - wcAng_[c]; }
+        if (wcZ_[c] < margin) { wcZ_[c] = margin; wcAng_[c] = -wcAng_[c]; }
+        if (wcZ_[c] > sz - margin) { wcZ_[c] = sz - margin; wcAng_[c] = -wcAng_[c]; }
+    }
+
+    // 2) Clustered cloud mass builds moisture; moisture sheds rain; rain over
+    //    a heavy bank escalates into a storm (and vice versa as mass thins).
+    for (int c = 0; c < kMaxStormCells; ++c) {
+        int mass = 0;
+        for (int i = 0; i < clCount_; ++i) {
+            if (dist2(clX_[i], clZ_[i], wcX_[c], wcZ_[c]) < massR2) ++mass;
+        }
+        float target = clampf((mass - 1) * 0.4f, 0.f, 1.f); // 4+ clouds → full
+        if (wcRainT_[c] <= 0.f) {
+            float step = (target > wcMoist_[c]) ? 0.18f * target : -0.08f;
+            wcMoist_[c] = clampf(wcMoist_[c] + step * dt, 0.f, 1.f);
+            if (wcMoist_[c] >= 1.f) {
+                wcRainT_[c] = 26.f + wxRng_.range(0.f, 20.f);
+                wcMoist_[c] = 0.3f;
+            }
+        } else {
+            wcRainT_[c] -= dt;
+            float stormTarget = mass >= 4 ? 1.f : (mass >= 2 ? 0.45f : 0.15f);
+            wcStorm_[c] += (stormTarget - wcStorm_[c]) * std::min(1.f, dt * 0.35f);
+            if (wcRainT_[c] <= 0.f) {
+                wcRainT_[c] = 0.f;
+                wcMoist_[c] = std::min(wcMoist_[c], 0.45f);
+            }
+        }
+    }
+
+    // 3) Per-cloud darkness follows its cell while the cloud is banked close.
+    const float darkR = kStormCloudRadius * 1.5f;
+    const float darkR2 = darkR * darkR;
+    for (int i = 0; i < clCount_; ++i) {
+        int c = clCell_[i] % kMaxStormCells;
+        float d = 0.f;
+        if (dist2(clX_[i], clZ_[i], wcX_[c], wcZ_[c]) < darkR2) {
+            d = wcStorm_[c];
+            if (d < 0.35f && wcRainT_[c] > 0.f) d = 0.35f; // wet grey in rain
+        }
+        clDark_[i] += (d - clDark_[i]) * std::min(1.f, dt * 0.6f);
+    }
+
+    // 4) Shed visual rain under raining cells (and across the map during a
+    //    global god-rain), bounded by the shared weather particle budget.
+    int budget = kMaxRainParticles - rainParticleCount();
+    if (budget > 0) {
+        for (int c = 0; c < kMaxStormCells && budget > 0; ++c) {
+            if (wcRainT_[c] <= 0.f) continue;
+            int want = wcStorm_[c] > 0.6f ? 7 : 4;
+            for (int n = 0; n < want && budget > 0; ++n, --budget) {
+                float rx = wcX_[c] + wxRng_.range(-kStormRainRadius, kStormRainRadius);
+                float rz = wcZ_[c] + wxRng_.range(-kStormRainRadius, kStormRainRadius);
+                int ix = std::max(0, std::min(world_.sizeX() - 1, static_cast<int>(rx)));
+                int iz = std::max(0, std::min(world_.sizeZ() - 1, static_cast<int>(rz)));
+                addRainDrop(rx, world_.walkSurfaceY(ix, iz) + wxRng_.range(30.f, 42.f),
+                            rz, -8.f, 1);
+            }
+        }
+        if (raining_) {
+            for (int n = 0; n < 6 && budget > 0; ++n, --budget) {
+                float rx = wxRng_.range(8.f, sx - 8.f);
+                float rz = wxRng_.range(8.f, sz - 8.f);
+                int ix = std::max(0, std::min(world_.sizeX() - 1, static_cast<int>(rx)));
+                int iz = std::max(0, std::min(world_.sizeZ() - 1, static_cast<int>(rz)));
+                addRainDrop(rx, world_.walkSurfaceY(ix, iz) + wxRng_.range(30.f, 42.f),
+                            rz, -8.f, 1);
+            }
+        }
+    }
+
+    // 5) Lightning: bright streaks torn from the heaviest cloud of a storm.
+    for (int c = 0; c < kMaxStormCells; ++c) {
+        if (wcStorm_[c] < 0.65f || wcRainT_[c] <= 0.f) continue;
+        if (wxRng_.nextFloat() >= dt * 0.4f) continue;
+        float lx = wcX_[c], lz = wcZ_[c], ly = 0.f;
+        float best = -1.f;
+        for (int i = 0; i < clCount_; ++i) {
+            if (dist2(clX_[i], clZ_[i], wcX_[c], wcZ_[c]) < massR2 &&
+                clScale_[i] > best) {
+                best = clScale_[i];
+                lx = clX_[i];
+                lz = clZ_[i];
+                ly = clY_[i];
+            }
+        }
+        if (best < 0.f) {
+            int ix = std::max(0, std::min(world_.sizeX() - 1, static_cast<int>(lx)));
+            int iz = std::max(0, std::min(world_.sizeZ() - 1, static_cast<int>(lz)));
+            ly = world_.walkSurfaceY(ix, iz) + 34.f;
+        }
+        for (int n = 0; n < 5; ++n) {
+            addRainDrop(lx + wxRng_.range(-14.f, 14.f),
+                        ly - wxRng_.range(0.f, 12.f),
+                        lz + wxRng_.range(-14.f, 14.f), -55.f, 2);
+        }
+    }
+
+    // 6) Storm mood: dim the daylight while a storm sits overhead.
+    float sf = 0.f;
+    for (int c = 0; c < kMaxStormCells; ++c) {
+        if (wcStorm_[c] > sf) sf = wcStorm_[c];
+    }
+    if (sf > 0.01f) {
+        ambient_ *= 1.f - 0.24f * sf;
+        lightColorR_ *= 1.f - 0.20f * sf;
+        lightColorG_ *= 1.f - 0.20f * sf;
+        lightColorB_ *= 1.f - 0.12f * sf;
+        skyTintR_ *= 1.f - 0.30f * sf;
+        skyTintG_ *= 1.f - 0.30f * sf;
+        skyTintB_ *= 1.f - 0.22f * sf;
     }
 }
 
@@ -3203,11 +4068,21 @@ void Simulation::updateVillager(int i, float dt, float centerX, float centerZ,
     if (!handled) {
         int buildHouse = -1;
         for (int hi = 0; hi < houseCount_; ++hi) {
-            if (housePhase_[hi] < 5) { buildHouse = hi; break; }
+            // Community buildings stage themselves on their own clock —
+            // villagers only haul materials for dwellings.
+            if (housePhase_[hi] < 5 && houseStyle_[hi] == COMM_NONE) {
+                buildHouse = hi;
+                break;
+            }
         }
-        if (buildHouse < 0 && houseCount_ < kMaxHouses &&
-            houseCount_ * 4 < std::max(1, viCount_)) {
-            if (planNewHouse()) buildHouse = houseCount_ - 1;
+        if (buildHouse < 0 && houseCount_ < kMaxHouses) {
+            int dwellings = 0;
+            for (int hi = 0; hi < houseCount_; ++hi) {
+                if (houseStyle_[hi] == COMM_NONE) ++dwellings;
+            }
+            if (dwellings * 4 < std::max(1, viCount_) && planNewHouse()) {
+                buildHouse = houseCount_ - 1;
+            }
         }
         if (buildHouse >= 0 && buildHouse < houseCount_ &&
             housePhase_[buildHouse] < 5) {
@@ -3622,9 +4497,13 @@ void Simulation::convertGrassToDirt(int gx, int gy, int gz) {
 
 void Simulation::processGrassRegrowth(float dt) {
     if (grassRegrowCount_ <= 0) return;
-    float rate = raining_ ? 2.5f : 1.f;
+    // Wet ground regrows faster: global rain everywhere, cell rain only
+    // under the bank's footprint (checked per queued tile — cheap at cap).
     int i = 0;
     while (i < grassRegrowCount_) {
+        float rate = raining_ ? 2.5f
+                   : (rainAt(static_cast<float>(grX_[i]) + 0.5f,
+                             static_cast<float>(grZ_[i]) + 0.5f) ? 1.7f : 1.f);
         grTimer_[i] -= dt * rate;
         bool remove = false;
         if (grTimer_[i] <= 0.f) {
@@ -3893,7 +4772,7 @@ void Simulation::updateChickenAI(int i, float dt, float centerX, float centerZ, 
 
     hunger = std::max(0.f, hunger - dt * kChickenHungerDecayPerSec);
     thirst = std::max(0.f, thirst - dt * kChickenThirstDecayPerSec);
-    if (raining_) thirst = std::min(100.f, thirst + dt * kRainThirstRestorePerSec);
+    if (rainAt(x, z)) thirst = std::min(100.f, thirst + dt * kRainThirstRestorePerSec);
     if (hunger <= 0.f || thirst <= 0.f) health = std::max(0.f, health - dt * 0.015f);
     age += dt;
     stateTimer -= dt;
@@ -4133,7 +5012,7 @@ void Simulation::updateCowAI(int i, float dt, float centerX, float centerZ, floa
 
     hunger = std::max(0.f, hunger - dt * kCowHungerDecayPerSec);
     thirst = std::max(0.f, thirst - dt * kCowThirstDecayPerSec);
-    if (raining_) thirst = std::min(100.f, thirst + dt * kRainThirstRestorePerSec);
+    if (rainAt(x, z)) thirst = std::min(100.f, thirst + dt * kRainThirstRestorePerSec);
     if (hunger <= 0.f || thirst <= 0.f) health = std::max(0.f, health - dt * 0.012f);
     age += dt;
     stateTimer -= dt;
@@ -4418,7 +5297,7 @@ void Simulation::updatePigAI(int i, float dt, float centerX, float centerZ, floa
 
     hunger = std::max(0.f, hunger - dt * kPigHungerDecayPerSec);
     thirst = std::max(0.f, thirst - dt * kPigThirstDecayPerSec);
-    if (raining_) thirst = std::min(100.f, thirst + dt * kRainThirstRestorePerSec);
+    if (rainAt(x, z)) thirst = std::min(100.f, thirst + dt * kRainThirstRestorePerSec);
     if (hunger <= 0.f || thirst <= 0.f) health = std::max(0.f, health - dt * 0.014f);
     age += dt;
     stateTimer -= dt;
@@ -4776,6 +5655,11 @@ void Simulation::tickOnce(float dt) {
     }
     updateEggs(dt);
     processGrassRegrowth(dt);
+    // Community civic buildings: found any age the settlement has reached
+    // but has no structure for (site scans can fail early and retry here),
+    // then advance the self-driven construction clock.
+    if ((tick_ & 127ULL) == 0ULL) planCommunityBuildings(age_);
+    advanceCommunityBuildings(dt);
     farmMatchmaking();
     processBirths();
     for (int i = 0; i < anCount_; ++i) {
@@ -4866,7 +5750,13 @@ void Simulation::tickOnce(float dt) {
         // (yaw 32°) that reads as right-to-left across the screen.
         clZ_[i] += clSpeed_[i] * dt;
         if (clZ_[i] > sz + 8.f) clZ_[i] = -8.f;
+        // Grouping: each cloud eases toward its weather-cell anchor so
+        // cloud banks form instead of an even sky scrim.
+        int wc = clCell_[i] % kMaxStormCells;
+        clX_[i] += (wcX_[wc] - clX_[i]) * dt * 0.05f;
+        clZ_[i] += (wcZ_[wc] - clZ_[i]) * dt * 0.035f;
     }
+    updateWeather(dt);
     for (int i = 0; i < ffCount_; ++i) {
         ffPhase_[i] += dt * ffSpeed_[i] * 2.2f;
         ffX_[i] += std::sin(ffPhase_[i] * 0.7f) * dt * 0.6f * kObjectRangeScale;

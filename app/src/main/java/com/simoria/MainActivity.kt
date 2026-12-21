@@ -812,7 +812,8 @@ class MainActivity : ComponentActivity() {
                     "cows=${simulation.hudCows} calves=${simulation.hudCalves} " +
                     "births=${simulation.hudCowBirths} mates=${simulation.hudCowMateAttempts}/" +
                     "${simulation.hudCowMateSuccess} g2d=${simulation.hudGrassToDirt} " +
-                    "regrown=${simulation.hudGrassRegrown} flees=${simulation.hudPredatorFlees}"
+                    "regrown=${simulation.hudGrassRegrown} flees=${simulation.hudPredatorFlees} " +
+                    "community=${simulation.hudCommunityDone}/${simulation.hudCommunity}"
                 if (ecoSig != lastEcoSig) {
                     Log.i("ECOLOGY", ecoSig)
                     lastEcoSig = ecoSig

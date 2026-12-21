@@ -168,6 +168,8 @@ class EcosystemSimulation(
     @Volatile private var hudCulledValue = 0
     @Volatile private var hudWaterDriedValue = 0
     @Volatile private var hudRainActiveValue = 0
+    @Volatile private var hudCommunityValue = 0
+    @Volatile private var hudCommunityDoneValue = 0
     @Volatile var lastMirrorApplyMs: Float = 0f; private set
 
     // Rolling profiling bridge for SceneRenderer's existing log line.
@@ -419,6 +421,8 @@ class EcosystemSimulation(
         hudCulledValue = telemetryInt(NativeSim.H_CULLED)
         hudWaterDriedValue = telemetryInt(NativeSim.H_WATER_DRIED)
         hudRainActiveValue = telemetryInt(NativeSim.H_RAIN_ACTIVE)
+        hudCommunityValue = telemetryInt(NativeSim.H_COMMUNITY)
+        hudCommunityDoneValue = telemetryInt(NativeSim.H_COMMUNITY_DONE)
         activeEntityCountValue = frameBuffer.getInt(NativeSim.H_ACTIVE_ENTITIES)
         dirtyChunksMeshedValue = frameBuffer.getInt(NativeSim.H_DIRTY_MESHED)
         dirtyChunksPendingValue = frameBuffer.getInt(NativeSim.H_DIRTY_PENDING)
@@ -930,6 +934,10 @@ class EcosystemSimulation(
     val hudCulled: Int get() = hudCulledValue
     val hudWaterDried: Int get() = hudWaterDriedValue
     val hudRainActive: Int get() = hudRainActiveValue
+    /** Community civic buildings founded (one per settlement age at most). */
+    val hudCommunity: Int get() = hudCommunityValue
+    /** Community buildings whose five staged models are all stamped. */
+    val hudCommunityDone: Int get() = hudCommunityDoneValue
 
     // ------------------------------------------------------------------
     // Save / load (world RLE via mirror + native ecosystem blob)
