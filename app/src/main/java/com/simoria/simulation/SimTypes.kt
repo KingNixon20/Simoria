@@ -172,7 +172,9 @@ object SimTypes {
         var g: Float = 1f,
         var b: Float = 1f,
         var a: Float = 1f,
-        var size: Float = 1f
+        var size: Float = 1f,
+        /** 0 = ordinary cube, 1 = raindrop streak, 2 = lightning streak. */
+        var flavor: Int = 0
     )
 
     class DayTint(

@@ -449,6 +449,9 @@ class MainActivity : ComponentActivity() {
                             perfPresetLabel = perfPreset.label,
                             hudState = hudState,
                             statusHint = statusHint,
+                            statusToast = if (
+                                SystemClock.elapsedRealtime() < statusHintLockedUntil
+                            ) statusHint else null,
                             onSetSimSpeed = { mode ->
                                 applySpeedMode(mode)
                                 synth.playTone(
@@ -619,6 +622,17 @@ class MainActivity : ComponentActivity() {
                                     partials = 2
                                 )
                             },
+                            onSummonStorm = {
+                                // Yank a raincloud to wherever the camera looks.
+                                renderer.requestSummonStormAtView()
+                                statusHint = "RAINCLOUD SUMMONED"
+                                statusHintLockedUntil = SystemClock.elapsedRealtime() + 2_000L
+                                synth.playTone(
+                                    174.6f, durationMs = 340, gain = 0.09f, partials = 3
+                                )
+                            },
+                            rainActive = hudState.rainActive > 0,
+                            stormIntensity = hudState.storm,
                             onSelectElement = { element ->
                                 selectedElement = element
                                 renderer.setCreateElement(element)
@@ -805,6 +819,8 @@ class MainActivity : ComponentActivity() {
                 hudState.predatorFlees = simulation.hudPredatorFlees
                 hudState.deathSerial = simulation.lastDeathSerial
                 hudState.deathCause = simulation.lastDeathCause
+                hudState.rainActive = simulation.hudRainActive
+                hudState.storm = simulation.hudStorm
                 val ecoSig = "chickens=${simulation.hudChickens} chicks=${simulation.hudChicks} " +
                     "eggs=${simulation.hudEggs} laid=${simulation.hudEggsLaid} " +
                     "hatched=${simulation.hudEggsHatched} spoiled=${simulation.hudEggsSpoiled} " +
@@ -813,7 +829,8 @@ class MainActivity : ComponentActivity() {
                     "births=${simulation.hudCowBirths} mates=${simulation.hudCowMateAttempts}/" +
                     "${simulation.hudCowMateSuccess} g2d=${simulation.hudGrassToDirt} " +
                     "regrown=${simulation.hudGrassRegrown} flees=${simulation.hudPredatorFlees} " +
-                    "community=${simulation.hudCommunityDone}/${simulation.hudCommunity}"
+                    "community=${simulation.hudCommunityDone}/${simulation.hudCommunity} " +
+                    "rain=${simulation.hudRainActive} storm=${simulation.hudStorm}"
                 if (ecoSig != lastEcoSig) {
                     Log.i("ECOLOGY", ecoSig)
                     lastEcoSig = ecoSig
@@ -855,7 +872,21 @@ class MainActivity : ComponentActivity() {
                         } else {
                             "Looking for a surface — move the phone slowly"
                         }
+                    } else if (isPlaced && statusHintLockedUntil > 0L &&
+                        SystemClock.elapsedRealtime() > statusHintLockedUntil
+                    ) {
+                        // AR play: transient toast expired — rewrite the hint
+                        // (a state write) so the bar falls back to its line.
+                        statusHintLockedUntil = 0L
+                        statusHint = "PINCH: SCALE · TWIST: ROTATE · TAP: NUDGE"
                     }
+                } else if (statusHintLockedUntil > 0L &&
+                    SystemClock.elapsedRealtime() > statusHintLockedUntil
+                ) {
+                    // Free play: same expiry so toasts like RAINCLOUD SUMMONED
+                    // clear themselves instead of sticking to the hint bar.
+                    statusHintLockedUntil = 0L
+                    statusHint = "Swipe to orbit · Two-finger drag to pan · Pinch to zoom"
                 }
                 updateTerrainLoading()
                 delay(if (terrainLoading) 60 else 250)

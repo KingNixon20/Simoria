@@ -35,6 +35,10 @@ class HudState {
     var deathCause by mutableIntStateOf(0)
     /** Settlement age (1..4) — advanced when humans make a discovery. */
     var age by mutableIntStateOf(1)
+    /** 1 while rain falls anywhere (god-rain or a weather cell). */
+    var rainActive by mutableIntStateOf(0)
+    /** Peak weather-cell storm intensity 0..100. */
+    var storm by mutableIntStateOf(0)
 
     companion object {
         /** Roman age label shared by the HUD telemetry line and the toast. */

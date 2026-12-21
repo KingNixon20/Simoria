@@ -1185,8 +1185,12 @@ void Simulation::updateElementPhysics(float dt) {
     if (dt > 0.f && ptCount_ > 0) {
         int i = 0;
         while (i < ptCount_) {
+            const int kind0 = ptKind_[i];
             ptVy_[i] -= kElementGravity * dt;
-            if (ptVy_[i] < -140.f) ptVy_[i] = -140.f;
+            // Rain falls at a steady readable pace instead of the heavy
+            // element terminal velocity — it must read as weather, not shot.
+            const float terminal = kind0 == kVisualRainKind ? -55.f : -140.f;
+            if (ptVy_[i] < terminal) ptVy_[i] = terminal;
             ptY_[i] += ptVy_[i] * dt;
             int ix = static_cast<int>(std::floor(ptX_[i]));
             int iz = static_cast<int>(std::floor(ptZ_[i]));

@@ -3090,12 +3090,16 @@ void Simulation::initWeatherCells() {
         wcZ_[c] = cz + std::sin(ang) * span * 0.16f;
         wcMoist_[c] = 0.f;
         wcRainT_[c] = 0.f;
+        // Fresh worlds open with a staggered dry spell — sunny skies first,
+        // the first shower arrives after the diorama has settled.
+        wcDryT_[c] = 40.f + static_cast<float>(c) * 25.f;
         wcStorm_[c] = 0.f;
     }
     for (int i = 0; i < kMaxClouds; ++i) {
         clCell_[i] = static_cast<uint8_t>(i % kMaxStormCells);
         clDark_[i] = 0.f;
     }
+    lightningFlash_ = 0.f;
 }
 
 bool Simulation::rainAt(float x, float z) const {
@@ -3128,6 +3132,19 @@ void Simulation::addRainDrop(float x, float y, float z, float vy, int flavor) {
 }
 
 void Simulation::updateWeather(float dt) {
+    if (!weatherEnabled_) {
+        // Bleed every cell dry so the sky clears the moment weather is off
+        // (used by tests that model plain dry-world ecology).
+        for (int c = 0; c < kMaxStormCells; ++c) {
+            wcMoist_[c] = 0.f;
+            wcRainT_[c] = 0.f;
+            wcDryT_[c] = 0.f;
+            wcStorm_[c] = 0.f;
+        }
+        for (int i = 0; i < kMaxClouds; ++i) clDark_[i] = 0.f;
+        lightningFlash_ = 0.f;
+        return;
+    }
     const float sx = static_cast<float>(world_.sizeX());
     const float sz = static_cast<float>(world_.sizeZ());
     const float margin = 72.f;
@@ -3147,6 +3164,9 @@ void Simulation::updateWeather(float dt) {
 
     // 2) Clustered cloud mass builds moisture; moisture sheds rain; rain over
     //    a heavy bank escalates into a storm (and vice versa as mass thins).
+    //    After each shower the cell takes a dry break and the storm bleeds
+    //    off, so weather clears between cells instead of pinning the sky at
+    //    full intensity forever.
     for (int c = 0; c < kMaxStormCells; ++c) {
         int mass = 0;
         for (int i = 0; i < clCount_; ++i) {
@@ -3154,12 +3174,17 @@ void Simulation::updateWeather(float dt) {
         }
         float target = clampf((mass - 1) * 0.4f, 0.f, 1.f); // 4+ clouds → full
         if (wcRainT_[c] <= 0.f) {
-            float step = (target > wcMoist_[c]) ? 0.18f * target : -0.08f;
-            wcMoist_[c] = clampf(wcMoist_[c] + step * dt, 0.f, 1.f);
-            if (wcMoist_[c] >= 1.f) {
-                wcRainT_[c] = 26.f + wxRng_.range(0.f, 20.f);
-                wcMoist_[c] = 0.3f;
+            if (wcDryT_[c] > 0.f) {
+                wcDryT_[c] -= dt;
+            } else {
+                float step = (target > wcMoist_[c]) ? 0.06f * target : -0.08f;
+                wcMoist_[c] = clampf(wcMoist_[c] + step * dt, 0.f, 1.f);
+                if (wcMoist_[c] >= 1.f) {
+                    wcRainT_[c] = 26.f + wxRng_.range(0.f, 20.f);
+                    wcMoist_[c] = 0.3f;
+                }
             }
+            wcStorm_[c] = std::max(0.f, wcStorm_[c] - dt * 0.25f);
         } else {
             wcRainT_[c] -= dt;
             float stormTarget = mass >= 4 ? 1.f : (mass >= 2 ? 0.45f : 0.15f);
@@ -3167,6 +3192,7 @@ void Simulation::updateWeather(float dt) {
             if (wcRainT_[c] <= 0.f) {
                 wcRainT_[c] = 0.f;
                 wcMoist_[c] = std::min(wcMoist_[c], 0.45f);
+                wcDryT_[c] = 90.f + wxRng_.range(0.f, 90.f);
             }
         }
     }
@@ -3237,9 +3263,12 @@ void Simulation::updateWeather(float dt) {
                         ly - wxRng_.range(0.f, 12.f),
                         lz + wxRng_.range(-14.f, 14.f), -55.f, 2);
         }
+        lightningFlash_ = 1.f;
     }
 
-    // 6) Storm mood: dim the daylight while a storm sits overhead.
+    // 6) Storm mood: dim the daylight while a storm sits overhead, then
+    //    punch a decaying white flash through it when a bolt just fired.
+    lightningFlash_ = std::max(0.f, lightningFlash_ - dt * 3.5f);
     float sf = 0.f;
     for (int c = 0; c < kMaxStormCells; ++c) {
         if (wcStorm_[c] > sf) sf = wcStorm_[c];
@@ -3252,6 +3281,16 @@ void Simulation::updateWeather(float dt) {
         skyTintR_ *= 1.f - 0.30f * sf;
         skyTintG_ *= 1.f - 0.30f * sf;
         skyTintB_ *= 1.f - 0.22f * sf;
+    }
+    if (lightningFlash_ > 0.001f) {
+        const float f = lightningFlash_ * lightningFlash_;
+        ambient_ = std::min(1.4f, ambient_ * (1.f + 0.55f * f));
+        lightColorR_ = std::min(1.5f, lightColorR_ * (1.f + 0.70f * f));
+        lightColorG_ = std::min(1.5f, lightColorG_ * (1.f + 0.70f * f));
+        lightColorB_ = std::min(1.5f, lightColorB_ * (1.f + 0.85f * f));
+        skyTintR_ = std::min(1.f, skyTintR_ + 0.45f * f);
+        skyTintG_ = std::min(1.f, skyTintG_ + 0.48f * f);
+        skyTintB_ = std::min(1.f, skyTintB_ + 0.55f * f);
     }
 }
 

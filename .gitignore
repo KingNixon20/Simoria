@@ -25,3 +25,6 @@ captures/
 
 # Debug outputs
 app/release/
+
+# Native lib staged locally for JVM unit tests (assembleDebug output)
+app/src/test/jniLibs/

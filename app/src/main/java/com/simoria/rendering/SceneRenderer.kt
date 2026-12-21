@@ -679,6 +679,18 @@ class SceneRenderer(
         terrainHasStroke = false
     }
 
+    // --- God-hand weather (UI thread → GL thread) -------------------------
+
+    /**
+     * Set from the HUD's RAIN button; the next frame drops a raincloud where
+     * the camera is looking (orbit target / map centre when it misses).
+     */
+    @Volatile private var summonStormPending = false
+
+    fun requestSummonStormAtView() {
+        summonStormPending = true
+    }
+
     /** Create-mode brush size 1..10: deposit footprint, pour rate and spread. */
     fun setBrushSize(level: Int) {
         brushLevel = level.coerceIn(CreateElement.MIN_BRUSH, CreateElement.MAX_BRUSH)
@@ -876,6 +888,11 @@ class SceneRenderer(
         if (ar.isPlaced) {
             processCreateInput(dt)
             processTerrainInput(dt)
+            processSummonStorm()
+        } else {
+            // No island to aim at yet — drop a pre-placement summon instead
+            // of firing it the moment the island is placed.
+            summonStormPending = false
         }
 
         // --- Geometry rebuild ---------------------------------------------
@@ -968,6 +985,7 @@ class SceneRenderer(
 
         processCreateInput(dt)
         processTerrainInput(dt)
+        processSummonStorm()
         consumeTapFree()
         gpuBegin(GPU_ROOM)
         drawRoomBackground(day, amb, preset)
@@ -3765,6 +3783,33 @@ class SceneRenderer(
             terrainStrokeAccum = 0f
             terrainHasStroke = false
         }
+    }
+
+    /**
+     * One-shot god-hand weather: drop a raincloud at the screen centre (the
+     * ground the camera is looking at), falling back to the orbit target and
+     * finally the map centre when the ray only sees open sky.
+     */
+    private fun processSummonStorm() {
+        if (!summonStormPending) return
+        summonStormPending = false
+        val hit = screenToTerrain(viewportW * 0.5f, viewportH * 0.5f)
+        val wx: Float
+        val wz: Float
+        if (hit != null) {
+            wx = hit[0]
+            wz = hit[2]
+        } else {
+            val fc = freeCam
+            if (fc != null) {
+                wx = fc.targetX
+                wz = fc.targetZ
+            } else {
+                wx = sim.world.sizeX * 0.5f
+                wz = sim.world.sizeZ * 0.5f
+            }
+        }
+        sim.summonStorm(wx, wz)
     }
 
     /** Unproject a screen pixel into island-local voxel space (origin + dir). */

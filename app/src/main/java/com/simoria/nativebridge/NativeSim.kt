@@ -21,13 +21,15 @@ object NativeSim {
     const val ANIMALS_OFFSET = 6336
     const val ANIMAL_STRIDE_FLOATS = 12
     const val PARTICLES_OFFSET = 18624
-    const val PARTICLE_STRIDE_FLOATS = 8
-    // Must match sim_types.h: particles trimmed to 1300, then birds, clouds…
-    const val BIRDS_OFFSET = 60224
+    // x,y,z,r,g,b,a,size,flavor — flavor 0 ordinary, 1 raindrop, 2 lightning.
+    const val PARTICLE_STRIDE_FLOATS = 9
+    // Must match sim_types.h: particles trimmed to 1200 (stride grew), then
+    // birds, clouds, campfires, telemetry — each section's offset is derived.
+    const val BIRDS_OFFSET = 61824
     const val BIRD_STRIDE_FLOATS = 7
-    const val CLOUDS_OFFSET = 61568
-    const val CLOUD_STRIDE_FLOATS = 6
-    const val CAMPFIRES_OFFSET = 61952
+    const val CLOUDS_OFFSET = 63168
+    const val CLOUD_STRIDE_FLOATS = 7
+    const val CAMPFIRES_OFFSET = 63616
     const val CAMPFIRE_STRIDE_FLOATS = 3
 
     const val DIRTY_ENTRY_BYTES = 8 + 8192
@@ -83,7 +85,7 @@ object NativeSim {
     const val H_FALLING = 184
     const val H_BIRDS = 188
     // Ecology telemetry block appended after campfires (int32 slots).
-    const val TELEMETRY_OFFSET = 62720
+    const val TELEMETRY_OFFSET = 64384
     const val H_CHICKENS = 0
     const val H_CHICKS = 1
     const val H_EGGS = 2
@@ -108,6 +110,7 @@ object NativeSim {
     const val H_AGE = 21
     const val H_COMMUNITY = 22
     const val H_COMMUNITY_DONE = 23
+    const val H_STORM = 24
 
     // Extended frame section: packed villager carry nibbles + death event.
     const val EXTRA_OFFSET = 64768
@@ -166,6 +169,7 @@ object NativeSim {
     @JvmStatic external fun nativeCull(handle: Long, worldX: Float, worldZ: Float, radius: Float)
     @JvmStatic external fun nativeDryWater(handle: Long, worldX: Float, worldZ: Float, radius: Float)
     @JvmStatic external fun nativeWeather(handle: Long, rain: Boolean, duration: Float)
+    @JvmStatic external fun nativeSummonStorm(handle: Long, worldX: Float, worldZ: Float)
     @JvmStatic external fun nativeGenerateTerrain(handle: Long)
     @JvmStatic external fun nativeTerrainRevision(handle: Long): Int
     @JvmStatic external fun nativeTerrainProgress(handle: Long): Float

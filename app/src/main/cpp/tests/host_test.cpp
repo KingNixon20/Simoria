@@ -319,9 +319,13 @@ int main() {
     }
 
     // 9) Autonomous chicken AI: egg laying, hatching, spoiling, growth/persistence.
+    //    Weather cells are off here: this test measures plain dry-world
+    //    ecology over 3000 s, and passing showers shift the chickens' thirst
+    //    rhythm (and with it their deterministic egg-laying walks).
     {
         auto eco = std::make_unique<Simulation>(42ULL, 256, 64, 256, false);
         eco->setTickHz(10.f);
+        eco->setWeatherEnabled(false);
         for (int z = 60; z <= 200; ++z)
             for (int x = 60; x <= 200; ++x) eco->setBlockImmediate(x, 1, z, kGrass);
         eco->enqueuePlaceObject(ANIMAL_ELEM, 120.f, 120.f, 2.f, CHICKEN);
@@ -451,6 +455,43 @@ int main() {
         gf->reload(*god);
         check(gf->get<int32_t>(kFrameTelemetryOffset + TEL_CULLED * 4) >= 1,
               "god-hand cull removes an animal");
+    }
+
+    // 11b) Summon-storm god hand: a raincloud bank forms over the spot,
+    //      sheds flavored rain streaks, and escalates to storm intensity
+    //      with dark clouds.
+    {
+        auto stormSim = std::make_unique<Simulation>(99ULL, 256, 64, 256, false);
+        for (int z = 60; z <= 200; ++z)
+            for (int x = 60; x <= 200; ++x) stormSim->setBlockImmediate(x, 1, z, kGrass);
+        stormSim->enqueueSummonStorm(128.f, 128.f);
+        stormSim->drainCommands();
+        auto sf = std::make_unique<FrameView>();
+        for (int i = 0; i < 140; ++i) stormSim->advance(0.05f); // 7 sim seconds
+        sf->reload(*stormSim);
+        int rain = sf->get<int32_t>(kFrameTelemetryOffset + TEL_RAIN_ACTIVE * 4);
+        int storm = sf->get<int32_t>(kFrameTelemetryOffset + TEL_STORM * 4);
+        int pCount = sf->get<int32_t>(76);
+        int rainStreaks = 0;
+        for (int i = 0; i < pCount; ++i) {
+            float flavor = sf->get<float>(
+                kFrameParticlesOffset + i * kParticleStride * 4 + 32);
+            if (flavor > 0.5f && flavor < 1.5f) ++rainStreaks;
+        }
+        int clouds = sf->get<int32_t>(80);
+        float maxDark = 0.f;
+        for (int i = 0; i < clouds; ++i) {
+            float d = sf->get<float>(
+                kFrameCloudsOffset + i * kCloudStride * 4 + 24);
+            if (d > maxDark) maxDark = d;
+        }
+        std::printf("storm: rain=%d storm=%d particles=%d rainStreaks=%d "
+                    "clouds=%d maxDark=%.2f\n",
+                    rain, storm, pCount, rainStreaks, clouds, maxDark);
+        check(rain == 1, "summoned storm starts rain");
+        check(storm >= 10, "summoned storm escalates intensity");
+        check(rainStreaks > 0, "rain publishes flavored streak particles");
+        check(maxDark > 0.05f, "banked clouds darken under the storm");
     }
 
     // 12) Population caps: max 30 humans and 20 chickens.

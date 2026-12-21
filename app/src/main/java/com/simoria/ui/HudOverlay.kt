@@ -255,6 +255,16 @@ private val SPR_BOLT = listOf(
     ".AA.....",
     "........"
 )
+private val SPR_RAIN = listOf(
+    "........",
+    "..AAAA..",
+    ".AAAAAA.",
+    "AAAAAAAA",
+    ".AABBAA.",
+    ".AA..AA.",
+    ".AA..AA.",
+    ".AA..AA."
+)
 private val SPR_TERRAIN = listOf(
     "........",
     "...AA...",
@@ -306,7 +316,7 @@ private val SPR_REMOVE = listOf(
     "........"
 )
 
-private enum class HudIcon { CREATE, TERRAIN, PLAY, PAUSE, FAST, NEW, RESET, WATER }
+private enum class HudIcon { CREATE, TERRAIN, PLAY, PAUSE, FAST, NEW, RESET, WATER, RAIN }
 
 /**
  * Retro 16-bit HUD:
@@ -326,6 +336,9 @@ fun HudOverlay(
     perfPresetLabel: String,
     hudState: HudState,
     statusHint: String,
+    /** Transient toast currently locked in (RAINCLOUD SUMMONED, SAVED…);
+     *  shown in the hint bar during play, null when no toast is live. */
+    statusToast: String?,
     onSaveWorld: () -> Unit,
     onCyclePerfPreset: () -> Unit,
     onSetSimSpeed: (SimSpeed) -> Unit,
@@ -343,6 +356,9 @@ fun HudOverlay(
     onCycleWaterQuality: () -> Unit,
     onCreateToggle: () -> Unit,
     onTerrainToggle: () -> Unit,
+    onSummonStorm: () -> Unit,
+    rainActive: Boolean,
+    stormIntensity: Int,
     pauseMenuOpen: Boolean,
     onOpenPauseMenu: () -> Unit,
     onResumeFromPause: () -> Unit,
@@ -426,9 +442,11 @@ fun HudOverlay(
                             "TAP THE TERRAIN TO PLACE ${selectedElement.label}"
                         }
                         terrainMode -> selectedTerrainTool.hint
-                        freeMode -> "DRAG: ORBIT  ·  2-FINGER: PAN  ·  PINCH: ZOOM"
+                        freeMode -> statusToast?.uppercase()
+                            ?: "DRAG: ORBIT  ·  2-FINGER: PAN  ·  PINCH: ZOOM"
                         !isPlaced -> statusHint.uppercase()
-                        else -> "PINCH: SCALE  ·  TWIST: ROTATE  ·  TAP: NUDGE"
+                        else -> statusToast?.uppercase()
+                            ?: "PINCH: SCALE  ·  TWIST: ROTATE  ·  TAP: NUDGE"
                     },
                     color = Cream.copy(alpha = 0.86f),
                     fontSize = 7.5.sp,
@@ -463,6 +481,9 @@ fun HudOverlay(
                 terrainMode = terrainMode,
                 onCreateToggle = onCreateToggle,
                 onTerrainToggle = onTerrainToggle,
+                onSummonStorm = onSummonStorm,
+                rainActive = rainActive,
+                stormIntensity = stormIntensity,
                 waterQualityLabel = waterQualityLabel,
                 onCycleWaterQuality = onCycleWaterQuality,
                 onRegenerate = onRegenerate,
@@ -1005,6 +1026,9 @@ private fun BottomControlBar(
     waterQualityLabel: String,
     onCreateToggle: () -> Unit,
     onTerrainToggle: () -> Unit,
+    onSummonStorm: () -> Unit,
+    rainActive: Boolean,
+    stormIntensity: Int,
     onCycleWaterQuality: () -> Unit,
     onRegenerate: () -> Unit,
     onResetAnchor: () -> Unit
@@ -1040,6 +1064,14 @@ private fun BottomControlBar(
                 tint = Color(0xFF6BC4F5),
                 active = waterQualityLabel != "MED",
                 onClick = onCycleWaterQuality
+            )
+            SquareTileButton(
+                icon = HudIcon.RAIN,
+                // The tile shouts STORM once a cell is really brewing.
+                label = if (stormIntensity >= 40) "STORM" else "RAIN",
+                tint = Color(0xFF8FB8E8),
+                active = rainActive || stormIntensity > 0,
+                onClick = onSummonStorm
             )
             SquareTileButton(
                 icon = HudIcon.NEW,
@@ -1679,5 +1711,6 @@ private fun DrawScope.drawHudIcon(icon: HudIcon, tint: Color) {
         HudIcon.NEW -> drawSprite(SPR_STAR, StarPalette)
         HudIcon.RESET -> drawSprite(SPR_CROSSHAIR, palette)
         HudIcon.WATER -> drawSprite(SPR_WATER, WaterPalette)
+        HudIcon.RAIN -> drawSprite(SPR_RAIN, palette)
     }
 }

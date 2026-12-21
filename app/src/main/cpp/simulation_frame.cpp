@@ -310,7 +310,7 @@ void Simulation::publishFrame() {
     // --- Particles -------------------------------------------------------
     int pCount = 0;
     auto emitParticle = [&](float x, float y, float z, float r, float g, float b,
-                            float a, float size) {
+                            float a, float size, float flavor = 0.f) {
         if (pCount >= kFrameParticleCap) return;
         int o = kFrameParticlesOffset + pCount * kParticleStride * 4;
         putF32(buf, o + 0, x);
@@ -321,9 +321,25 @@ void Simulation::publishFrame() {
         putF32(buf, o + 20, b);
         putF32(buf, o + 24, a);
         putF32(buf, o + 28, size);
+        putF32(buf, o + 32, flavor);
         ++pCount;
     };
     for (int i = 0; i < ptCount_; ++i) {
+        if (ptKind_[i] == kVisualRainKind) {
+            // Weather visuals carry their flavor + a velocity-scaled streak
+            // length so the renderer can draw falling drops and bolts that
+            // bridge the gap between simulation ticks.
+            const bool bolt = ptBrush_[i] == 2;
+            const float fall = std::fabs(ptVy_[i]);
+            if (bolt) {
+                emitParticle(ptX_[i], ptY_[i], ptZ_[i], 1.f, 0.97f, 0.72f, 0.95f,
+                             clampf(fall * 0.10f, 2.5f, 6.f), 2.f);
+            } else {
+                emitParticle(ptX_[i], ptY_[i], ptZ_[i], 0.62f, 0.78f, 0.97f, 0.85f,
+                             clampf(fall * 0.10f, 1.5f, 4.5f), 1.f);
+            }
+            continue;
+        }
         const float* col = ptKind_[i] == SAND ? kSandColor
                             : ptKind_[i] == DIRT ? kDirtColor
                             : ptKind_[i] == GRASS_ELEM ? kGrassColor : kWaterColor;

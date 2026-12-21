@@ -291,7 +291,7 @@ class VoxelEntityRenderer {
         val n = sim.cloudCount
         for (i in 0 until n) {
             val c = sim.cloudAt(i)
-            addCloud(batch, c.x, c.y, c.z, c.scale, c.seed)
+            addCloud(batch, c.x, c.y, c.z, c.scale, c.seed, c.dark)
         }
         return batch.toMesh()
     }
@@ -1288,7 +1288,7 @@ class VoxelEntityRenderer {
     private fun addCloud(
         batch: VoxelMeshBuilder.BoxBatch,
         cx: Float, cy: Float, cz: Float,
-        scale: Float, seed: Float
+        scale: Float, seed: Float, dark: Float
     ) {
         val s = scale * CLOUD_RENDER_BOOST
         val vox = s * 0.16f
@@ -1305,15 +1305,18 @@ class VoxelEntityRenderer {
 
         // Flat cut — lobes sit on a deck, not a bowl.
         val flatY = -0.42f
+        // Storm shading: white cumulus eases toward a slate crown over a
+        // bruised underside as the cell's intensity climbs (dark 0..1).
+        val dk = dark.coerceIn(0f, 1f)
 
         for (iy in 0 until ny) {
             val y = iy / (ny - 1f) * 2f - 1f
             if (y < flatY) continue
             val t = (y - flatY) / (1f - flatY)
             // White crown → soft blue-white mid → cool underside.
-            val cr = 0.90f + 0.10f * t
-            val cg = 0.92f + 0.08f * t
-            val cb = 0.96f + 0.04f * t
+            val cr = mix(0.90f + 0.10f * t, 0.44f - 0.14f * (1f - t), dk)
+            val cg = mix(0.92f + 0.08f * t, 0.46f - 0.14f * (1f - t), dk)
+            val cb = mix(0.96f + 0.04f * t, 0.56f - 0.12f * (1f - t), dk)
             val wy = cy + (iy - (ny - 1f) * 0.5f) * vox
             for (ix in 0 until nx) {
                 val x = ix / (nx - 1f) * 2f - 1f
@@ -1352,6 +1355,8 @@ class VoxelEntityRenderer {
         }
     }
 
+    private fun mix(a: Float, b: Float, t: Float): Float = a + (b - a) * t
+
     private fun ellipsoid(
         x: Float, y: Float, z: Float,
         cx: Float, cy: Float, cz: Float,
@@ -1369,7 +1374,14 @@ class VoxelEntityRenderer {
         scale: Float
     ) {
         val s = p.size * scale
-        batch.addBox(p.x, p.y, p.z, s, s, s, p.r, p.g, p.b, p.a)
+        when (p.flavor) {
+            // Raindrop: a thin falling streak — `size` is the velocity-scaled
+            // length native chose to bridge simulation ticks.
+            1 -> batch.addBox(p.x, p.y, p.z, s * 0.24f, s, s * 0.24f, p.r, p.g, p.b, p.a)
+            // Lightning: a brighter, slightly wider bolt torn from the cloud.
+            2 -> batch.addBox(p.x, p.y, p.z, s * 0.34f, s, s * 0.34f, p.r, p.g, p.b, p.a)
+            else -> batch.addBox(p.x, p.y, p.z, s, s, s, p.r, p.g, p.b, p.a)
+        }
     }
 
     /**

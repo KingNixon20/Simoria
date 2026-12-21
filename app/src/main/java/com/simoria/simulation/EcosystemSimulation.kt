@@ -168,6 +168,7 @@ class EcosystemSimulation(
     @Volatile private var hudCulledValue = 0
     @Volatile private var hudWaterDriedValue = 0
     @Volatile private var hudRainActiveValue = 0
+    @Volatile private var hudStormValue = 0
     @Volatile private var hudCommunityValue = 0
     @Volatile private var hudCommunityDoneValue = 0
     @Volatile var lastMirrorApplyMs: Float = 0f; private set
@@ -421,6 +422,7 @@ class EcosystemSimulation(
         hudCulledValue = telemetryInt(NativeSim.H_CULLED)
         hudWaterDriedValue = telemetryInt(NativeSim.H_WATER_DRIED)
         hudRainActiveValue = telemetryInt(NativeSim.H_RAIN_ACTIVE)
+        hudStormValue = telemetryInt(NativeSim.H_STORM)
         hudCommunityValue = telemetryInt(NativeSim.H_COMMUNITY)
         hudCommunityDoneValue = telemetryInt(NativeSim.H_COMMUNITY_DONE)
         activeEntityCountValue = frameBuffer.getInt(NativeSim.H_ACTIVE_ENTITIES)
@@ -698,6 +700,13 @@ class EcosystemSimulation(
         drainSyncAndPoll()
     }
 
+    /** God-hand: yank a raincloud bank to (worldX, worldZ) and start a storm. */
+    fun summonStorm(worldX: Float, worldZ: Float) {
+        if (destroyed) return
+        NativeSim.nativeSummonStorm(handle, worldX, worldZ)
+        drainSyncAndPoll()
+    }
+
     // ------------------------------------------------------------------
     // Snapshot (GL thread)
     // ------------------------------------------------------------------
@@ -802,6 +811,7 @@ class EcosystemSimulation(
             p.b = frameBuffer.getFloat(off + 20)
             p.a = frameBuffer.getFloat(off + 24)
             p.size = frameBuffer.getFloat(off + 28)
+            p.flavor = frameBuffer.getFloat(off + 32).toInt()
             off += NativeSim.PARTICLE_STRIDE_FLOATS * 4
         }
 
@@ -843,7 +853,9 @@ class EcosystemSimulation(
         var y: Float,
         var scale: Float,
         var speed: Float,
-        var seed: Float
+        var seed: Float,
+        /** 0..1 storm shading — banked rainclouds grey out as intensity rises. */
+        var dark: Float = 0f
     )
 
     val cloudCount: Int
@@ -858,6 +870,7 @@ class EcosystemSimulation(
         c.scale = frameBuffer.getFloat(off + 12)
         c.speed = frameBuffer.getFloat(off + 16)
         c.seed = frameBuffer.getFloat(off + 20)
+        c.dark = frameBuffer.getFloat(off + 24)
         return c
     }
 
@@ -934,6 +947,8 @@ class EcosystemSimulation(
     val hudCulled: Int get() = hudCulledValue
     val hudWaterDried: Int get() = hudWaterDriedValue
     val hudRainActive: Int get() = hudRainActiveValue
+    /** Peak weather-cell storm intensity 0..100 (0 = no storm overhead). */
+    val hudStorm: Int get() = hudStormValue
     /** Community civic buildings founded (one per settlement age at most). */
     val hudCommunity: Int get() = hudCommunityValue
     /** Community buildings whose five staged models are all stamped. */

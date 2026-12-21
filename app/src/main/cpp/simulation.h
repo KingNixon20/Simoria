@@ -225,6 +225,8 @@ public:
     void enqueueWeather(bool rain, float durationSeconds = 120.f);
     // God-hand: yank a cloud bank to (worldX, worldZ) and start a rainstorm.
     void enqueueSummonStorm(float worldX, float worldZ);
+    /** Disable weather-cell rain/storm (clouds keep drifting; sky clears). */
+    void setWeatherEnabled(bool enabled) { weatherEnabled_ = enabled; }
     void setBlockTrackedCmd(int x, int y, int z, int id) { setBlockImmediate(x, y, z, id); }
 
     // --- Render-thread handoff ---------------------------------------------
@@ -692,10 +694,15 @@ private:
     float wcAng_[kMaxStormCells];   // wandering heading (radians)
     float wcMoist_[kMaxStormCells]; // 0..1 moisture before rain starts
     float wcRainT_[kMaxStormCells]; // seconds of rain remaining
+    float wcDryT_[kMaxStormCells];  // dry-break seconds before moisture rebuilds
     float wcStorm_[kMaxStormCells]; // 0..1 storm intensity while raining
     uint8_t clCell_[kMaxClouds];    // weather cell each cloud banks with
     float clDark_[kMaxClouds];      // 0..1 per-cloud storm shading
+    // Decaying 0..1 white-flash punched through ambient/sky/light the tick
+    // a lightning streak tears loose (see updateWeather step 6).
+    float lightningFlash_ = 0.f;
     Rng wxRng_{7};                  // weather-only RNG; never touches rng_
+    bool weatherEnabled_ = true;
     int telScratch_[TEL_SLOT_COUNT];
 
     // Water particles / acorns

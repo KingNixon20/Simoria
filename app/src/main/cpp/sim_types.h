@@ -344,16 +344,19 @@ constexpr int kFrameVersion = 1;
 constexpr int kFrameHeaderBytes = 192;
 constexpr int kFrameVillagerCap = 128;
 constexpr int kFrameAnimalCap = 256;
-// Particles trimmed 1400→1300 to make room for the bird section without
-// shifting the fixed extras/falling tail at 64768+.
-constexpr int kFrameParticleCap = 1300;
+// Particles trimmed 1400→1300 to make room for the bird section, then
+// 1300→1200 when the particle stride grew a visual-flavor word (weather
+// rain/lightning) — the fixed extras/falling tail at 64768+ must not move.
+constexpr int kFrameParticleCap = 1200;
 constexpr int kFrameCloudCap = 16;
 constexpr int kFrameCampfireCap = 64;
 constexpr int kFrameBirdCap = 48;
 
 constexpr int kVillagerStride = 12; // floats
 constexpr int kAnimalStride = 12;   // floats
-constexpr int kParticleStride = 8;  // floats
+// x,y,z,r,g,b,a,size,flavor — flavor 0 = ordinary element/ember particle,
+// 1 = raindrop, 2 = lightning streak (visual-only kinds, see kVisualRainKind).
+constexpr int kParticleStride = 9;  // floats
 // x,y,z,scale,speed,seed,dark — dark0..1 storm shading for grouped clouds.
 constexpr int kCloudStride = 7;     // floats
 constexpr int kCampfireStride = 3;  // floats
@@ -408,6 +411,10 @@ enum TelemetrySlot : int {
 // Extended per-frame section (after telemetry): packed villager carry info
 // (128 ints) and the latest human death event. Fills the 64 KiB frame packet.
 constexpr int kFrameExtrasOffset = 64768;
+// Guards every stride/cap bump above: the mid-packet sections (particles,
+// birds, clouds, campfires, telemetry) must never grow into the extras tail.
+static_assert(kFrameTelemetryOffset + TEL_SLOT_COUNT * 4 <= kFrameExtrasOffset,
+              "frame sections overflow the extras tail");
 constexpr int kFrameCarryOffset = kFrameExtrasOffset;
 constexpr int kFrameDeathSerialOffset = kFrameExtrasOffset + 512;
 constexpr int kFrameDeathCauseOffset = kFrameDeathSerialOffset + 4;
