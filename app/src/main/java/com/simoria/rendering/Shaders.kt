@@ -48,6 +48,8 @@ uniform float uAmbient;
 uniform vec3 uSkyTint;
 uniform vec3 uEmissive;
 uniform float uEmissiveBoost;
+/** 1 = freeze the campfire breathe (clouds); 0 = pulse (default). */
+uniform float uEmitSteady;
 uniform float uAlpha;
 uniform float uTime;
 uniform float uVoxelTerrain;
@@ -235,8 +237,10 @@ void main() {
     float rim = pow(1.0 - max(dot(n, vDir), 0.0), 3.5);
     lit += (uSkyTint * 0.40 + vec3(0.14, 0.18, 0.28)) * rim * 0.14 * uAmbient * (0.35 + 0.65 * shadow);
 
-    // Breathing emissive (campfires)
-    float breathe = 0.82 + 0.18 * sin(uTime * 2.1);
+    // Breathing emissive (campfires). Clouds pass uEmitSteady=1 so their
+    // white lift stays constant instead of pulsing.
+    float pulse = 0.82 + 0.18 * sin(uTime * 2.1);
+    float breathe = mix(pulse, 1.0, clamp(uEmitSteady, 0.0, 1.0));
     vec3 emissive = uEmissive * (uEmissiveBoost * breathe);
 
     vec3 color = lit + emissive;

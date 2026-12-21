@@ -85,7 +85,7 @@ class VoxelEntityRenderer {
 
     // Precomputed animal palettes + proportions per AnimalKind ordinal:
     // DEER, SHEEP, WOLF, FOX, RABBIT, CAMEL, CHICKEN, COW, PIG,
-    // EMBER_LIZARD, SNOW_HARE, MARSH_FROG, EGG.
+    // EMBER_LIZARD, SNOW_HARE, MARSH_FROG, EGG, DRAGON, DRAGON_VOXEL.
     private val animalBody = arrayOf(
         floatArrayOf(0.78f, 0.58f, 0.38f), // DEER
         floatArrayOf(0.94f, 0.92f, 0.86f), // SHEEP
@@ -99,7 +99,9 @@ class VoxelEntityRenderer {
         floatArrayOf(0.80f, 0.34f, 0.16f), // EMBER_LIZARD (charred orange)
         floatArrayOf(0.93f, 0.95f, 0.98f), // SNOW_HARE
         floatArrayOf(0.36f, 0.62f, 0.32f), // MARSH_FROG
-        floatArrayOf(0.96f, 0.93f, 0.84f)  // EGG
+        floatArrayOf(0.96f, 0.93f, 0.84f), // EGG
+        floatArrayOf(0.10f, 0.10f, 0.13f), // DRAGON (low-poly black)
+        floatArrayOf(0.12f, 0.11f, 0.15f)  // DRAGON_VOXEL (micro-voxel black)
     )
     private val animalBodyDark = Array(animalBody.size) { i -> scaleColor(animalBody[i], 0.74f) }
     private val animalLeg = arrayOf(
@@ -115,7 +117,9 @@ class VoxelEntityRenderer {
         floatArrayOf(0.34f, 0.20f, 0.16f), // EMBER_LIZARD legs
         floatArrayOf(0.76f, 0.80f, 0.88f), // SNOW_HARE feet
         floatArrayOf(0.26f, 0.46f, 0.26f), // MARSH_FROG legs
-        floatArrayOf(0.80f, 0.72f, 0.58f)  // EGG shade
+        floatArrayOf(0.80f, 0.72f, 0.58f), // EGG shade
+        floatArrayOf(0.16f, 0.15f, 0.18f), // DRAGON claws
+        floatArrayOf(0.17f, 0.16f, 0.19f)  // DRAGON_VOXEL claws
     )
     private val animalHead = arrayOf(
         floatArrayOf(0.75f, 0.58f, 0.38f),
@@ -130,16 +134,18 @@ class VoxelEntityRenderer {
         floatArrayOf(0.96f, 0.54f, 0.20f), // EMBER_LIZARD head
         floatArrayOf(0.98f, 0.99f, 1.00f), // SNOW_HARE head
         floatArrayOf(0.48f, 0.74f, 0.38f), // MARSH_FROG head
-        floatArrayOf(0.98f, 0.95f, 0.88f)  // EGG shell
+        floatArrayOf(0.98f, 0.95f, 0.88f), // EGG shell
+        floatArrayOf(0.14f, 0.13f, 0.17f), // DRAGON head
+        floatArrayOf(0.15f, 0.14f, 0.18f)  // DRAGON_VOXEL head
     )
 
     // Fine-unit proportions (multiplied by FINE_UNIT * species scale * growth).
-    private val anBodyLen = floatArrayOf(3.6f, 3.4f, 3.8f, 2.8f, 2.0f, 4.8f, 1.8f, 4.8f, 3.5f, 4.4f, 2.2f, 2.0f, 1.0f)
-    private val anBodyH = floatArrayOf(1.7f, 2.0f, 1.6f, 1.3f, 1.2f, 1.8f, 1.4f, 2.1f, 1.8f, 1.0f, 1.3f, 1.1f, 1.3f)
-    private val anBodyW = floatArrayOf(1.3f, 1.6f, 1.4f, 1.2f, 1.2f, 1.5f, 1.4f, 1.7f, 1.6f, 1.35f, 1.2f, 1.65f, 1.0f)
-    private val anLegH = floatArrayOf(2.2f, 1.2f, 1.8f, 1.2f, 0.8f, 3.0f, 1.0f, 1.8f, 1.0f, 0.55f, 0.9f, 0.55f, 0f)
-    private val anNeck = floatArrayOf(1.2f, 0.45f, 0.65f, 0.45f, 0.25f, 1.8f, 0.55f, 0.65f, 0.45f, 0.45f, 0.25f, 0.18f, 0f)
-    private val animalScale = floatArrayOf(1.15f, 1.05f, 1.05f, 0.95f, 0.85f, 1.10f, 1.15f, 1.20f, 1.00f, 0.95f, 0.85f, 0.82f, 0.72f)
+    private val anBodyLen = floatArrayOf(3.6f, 3.4f, 3.8f, 2.8f, 2.0f, 4.8f, 1.8f, 4.8f, 3.5f, 4.4f, 2.2f, 2.0f, 1.0f, 5.6f, 5.6f)
+    private val anBodyH = floatArrayOf(1.7f, 2.0f, 1.6f, 1.3f, 1.2f, 1.8f, 1.4f, 2.1f, 1.8f, 1.0f, 1.3f, 1.1f, 1.3f, 2.0f, 2.0f)
+    private val anBodyW = floatArrayOf(1.3f, 1.6f, 1.4f, 1.2f, 1.2f, 1.5f, 1.4f, 1.7f, 1.6f, 1.35f, 1.2f, 1.65f, 1.0f, 1.8f, 1.8f)
+    private val anLegH = floatArrayOf(2.2f, 1.2f, 1.8f, 1.2f, 0.8f, 3.0f, 1.0f, 1.8f, 1.0f, 0.55f, 0.9f, 0.55f, 0f, 1.9f, 1.9f)
+    private val anNeck = floatArrayOf(1.2f, 0.45f, 0.65f, 0.45f, 0.25f, 1.8f, 0.55f, 0.65f, 0.45f, 0.45f, 0.25f, 0.18f, 0f, 1.4f, 1.4f)
+    private val animalScale = floatArrayOf(1.15f, 1.05f, 1.05f, 0.95f, 0.85f, 1.10f, 1.15f, 1.20f, 1.00f, 0.95f, 0.85f, 0.82f, 0.72f, 1.45f, 1.45f)
 
     // Reused box batches — avoid a ~250 KB FloatArray allocation per rebuild.
     private val entityBatch = VoxelMeshBuilder.BoxBatch(256)
@@ -475,6 +481,14 @@ class VoxelEntityRenderer {
         }
         if (a.kind == AnimalKind.PIG) {
             addPig(ctx, body, bodyDark, leg, head, a)
+            return
+        }
+        if (a.kind == AnimalKind.DRAGON) {
+            addDragon(ctx, body, bodyDark, leg, head, a)
+            return
+        }
+        if (a.kind == AnimalKind.DRAGON_VOXEL) {
+            addDragonVoxel(ctx, body, bodyDark, leg, head, a)
             return
         }
 
@@ -1013,6 +1027,247 @@ class VoxelEntityRenderer {
         put(-0.15f, bodyMidY + 0.88f, backZ - 0.88f, 0.26f, 0.22f, 0.26f, leg)
     }
 
+    /**
+     * Low-poly black dragon: few large boxes, clean fantasy silhouette —
+     * long body, arched neck, horned head, membrane wings, clawed legs,
+     * tapering tail. Ember eyes and underbelly accents.
+     */
+    private fun addDragon(
+        ctx: AnimalPartCtx,
+        body: FloatArray,
+        bodyDark: FloatArray,
+        leg: FloatArray,
+        head: FloatArray,
+        a: AnimalSnapshot
+    ) {
+        fun put(
+            ox: Float, oy: Float, oz: Float,
+            sx: Float, sy: Float, sz: Float,
+            color: FloatArray
+        ) = ctx.put(ox, oy, oz, sx, sy, sz, color)
+
+        val belly = floatArrayOf(0.18f, 0.17f, 0.22f)
+        val wing = floatArrayOf(0.08f, 0.08f, 0.11f)
+        val wingRib = floatArrayOf(0.14f, 0.13f, 0.17f)
+        val horn = floatArrayOf(0.55f, 0.50f, 0.42f)
+        val stride = if (a.moving) sin(a.hopPhase) * 0.55f else 0f
+
+        val len = 5.6f
+        val bh = 2.0f
+        val bw = 1.7f
+        val legH = 1.9f
+        val bodyBase = legH
+        val bodyMidY = bodyBase + bh * 0.5f
+        val bodyTopY = bodyBase + bh
+        val frontZ = len * 0.5f
+        val backZ = -len * 0.5f
+        val legX = bw * 0.42f
+        val legZ = frontZ - 0.9f
+
+        // --- Legs: stocky, clawed ----------------------------------------
+        for (li in 0..3) {
+            val sxi = if (li and 1 == 0) -1f else 1f
+            val szi = if (li < 2) -1f else 1f
+            val phase = ((li and 1) xor (li ushr 1)) * 2 - 1
+            val zOff = stride * phase * 0.45f
+            val lx = sxi * legX
+            val lz = szi * legZ + zOff * 0.4f
+            put(lx, bodyBase - legH * 0.30f, lz, 0.78f, legH * 0.60f, 0.82f, leg)
+            put(lx, bodyBase - legH * 0.78f, lz + zOff * 0.35f, 0.62f, legH * 0.48f, 0.68f, leg)
+            // Clawed foot.
+            put(lx, 0.16f, lz + zOff * 0.55f + 0.12f, 0.70f, 0.32f, 0.95f, darkColor)
+            put(lx - 0.18f, 0.12f, lz + zOff * 0.55f + 0.42f, 0.18f, 0.16f, 0.36f, horn)
+            put(lx + 0.18f, 0.12f, lz + zOff * 0.55f + 0.42f, 0.18f, 0.16f, 0.36f, horn)
+        }
+
+        // --- Body: long barrel + shoulder mass ---------------------------
+        put(0f, bodyMidY, 0.15f, bw, bh, len, body)
+        put(0f, bodyBase - 0.08f, 0.10f, bw * 0.90f, 0.42f, len * 0.94f, belly)
+        put(0f, bodyTopY + 0.18f, frontZ - 1.1f, bw * 0.85f, 0.50f, 1.5f, body)
+        // Dorsal ridge spikes.
+        for (i in 0 until 5) {
+            val sz = frontZ - 0.6f - i * 0.9f
+            put(0f, bodyTopY + 0.42f + (if (i == 0) 0.15f else 0f), sz, 0.22f, 0.48f, 0.34f, wingRib)
+        }
+
+        // --- Wings: membrane + leading rib, folded slightly back ---------
+        for (side in intArrayOf(-1, 1)) {
+            val sx = side * (bw * 0.5f + 0.15f)
+            // Upper membrane panel.
+            put(sx + side * 0.85f, bodyTopY + 0.85f, -0.35f, 1.70f, 0.14f, 2.40f, wing)
+            // Lower membrane panel (angled down-back via offset).
+            put(sx + side * 1.05f, bodyTopY + 0.35f, -0.85f, 1.55f, 0.14f, 2.10f, wing)
+            // Leading-edge rib + finger bones.
+            put(sx + side * 0.25f, bodyTopY + 0.95f, 0.55f, 0.28f, 0.28f, 1.70f, wingRib)
+            put(sx + side * 1.55f, bodyTopY + 0.95f, -0.20f, 0.22f, 0.22f, 2.20f, wingRib)
+            put(sx + side * 1.70f, bodyTopY + 0.55f, -1.10f, 0.20f, 0.20f, 1.40f, wingRib)
+            // Wing claw at the wrist.
+            put(sx + side * 0.55f, bodyTopY + 1.25f, 1.15f, 0.20f, 0.36f, 0.22f, horn)
+        }
+
+        // --- Neck: arched stack to the head ------------------------------
+        val neckSteps = 4
+        for (i in 0 until neckSteps) {
+            val t = i / (neckSteps - 1f)
+            put(
+                0f,
+                bodyTopY + 0.35f + t * 1.15f,
+                frontZ + 0.15f + t * 1.05f,
+                bw * 0.55f - t * 0.12f,
+                0.72f,
+                0.85f,
+                body
+            )
+        }
+        val headY = bodyTopY + 1.85f
+        val headZ = frontZ + 1.85f
+        // Skull + brow.
+        put(0f, headY, headZ, 1.35f, 1.15f, 1.55f, head)
+        put(0f, headY + 0.45f, headZ + 0.25f, 1.15f, 0.40f, 1.10f, body)
+        // Snout.
+        put(0f, headY - 0.22f, headZ + 1.05f, 0.95f, 0.70f, 1.10f, head)
+        put(0f, headY - 0.48f, headZ + 1.55f, 0.70f, 0.35f, 0.45f, bodyDark)
+        // Ember eyes.
+        put(-0.52f, headY + 0.22f, headZ + 0.70f, 0.22f, 0.20f, 0.18f, emberColor)
+        put(0.52f, headY + 0.22f, headZ + 0.70f, 0.22f, 0.20f, 0.18f, emberColor)
+        // Horns swept back.
+        put(-0.42f, headY + 0.78f, headZ - 0.35f, 0.26f, 0.72f, 0.28f, horn)
+        put(0.42f, headY + 0.78f, headZ - 0.35f, 0.26f, 0.72f, 0.28f, horn)
+        put(-0.42f, headY + 1.05f, headZ - 0.75f, 0.22f, 0.40f, 0.45f, horn)
+        put(0.42f, headY + 1.05f, headZ - 0.75f, 0.22f, 0.40f, 0.45f, horn)
+        // Jaw underbite tusks.
+        put(-0.30f, headY - 0.55f, headZ + 1.35f, 0.14f, 0.28f, 0.16f, horn)
+        put(0.30f, headY - 0.55f, headZ + 1.35f, 0.14f, 0.28f, 0.16f, horn)
+
+        // --- Tail: tapering segments + spade tip -------------------------
+        put(0f, bodyMidY + 0.15f, backZ - 0.55f, 0.95f, 0.85f, 1.30f, body)
+        put(0f, bodyMidY + 0.10f, backZ - 1.55f, 0.70f, 0.65f, 1.10f, body)
+        put(0f, bodyMidY + 0.05f, backZ - 2.40f, 0.48f, 0.48f, 0.90f, bodyDark)
+        put(0f, bodyMidY + 0.05f, backZ - 3.10f, 0.60f, 0.35f, 0.70f, wing)
+        put(0f, bodyMidY + 0.40f, backZ - 3.15f, 0.35f, 0.55f, 0.45f, horn)
+    }
+
+    /**
+     * Micro-voxel black dragon: same silhouette carved from a dense unit
+     * lattice (ellipsoid union) so it matches the cloud/terrain voxel look.
+     * Slightly larger cells than the cloud so the form still reads at range.
+     */
+    private fun addDragonVoxel(
+        ctx: AnimalPartCtx,
+        body: FloatArray,
+        bodyDark: FloatArray,
+        leg: FloatArray,
+        head: FloatArray,
+        a: AnimalSnapshot
+    ) {
+        fun put(
+            ox: Float, oy: Float, oz: Float,
+            sx: Float, sy: Float, sz: Float,
+            color: FloatArray
+        ) = ctx.put(ox, oy, oz, sx, sy, sz, color)
+
+        val wingCol = floatArrayOf(0.07f, 0.07f, 0.10f)
+        val bellyCol = floatArrayOf(0.17f, 0.16f, 0.21f)
+
+        // Local lattice space: body along Z, origin at ground centre.
+        // Cell size matches grid spacing so the dragon reads as solid voxels.
+        val nx = 13
+        val ny = 9
+        val nz = 22
+        val spanX = 3.6f
+        val spanY = 4.6f
+        val spanZ = 11.5f
+        val voxX = spanX / (nx - 1)
+        val voxY = spanY / (ny - 1)
+        val voxZ = spanZ / (nz - 1)
+        val stride = if (a.moving) sin(a.hopPhase) * 0.55f else 0f
+        // Legs animate as solid columns offset in Z.
+        val legZOff = stride * 0.45f
+
+        fun ell(
+            x: Float, y: Float, z: Float,
+            cx: Float, cy: Float, cz: Float,
+            rx: Float, ry: Float, rz: Float
+        ): Boolean {
+            val dx = (x - cx) / rx
+            val dy = (y - cy) / ry
+            val dz = (z - cz) / rz
+            return dx * dx + dy * dy + dz * dz <= 1f
+        }
+
+        // Map lattice coords to local body space (y up from ground).
+        val bodyY = 1.9f   // barrel centre height
+        val bodyZ = 0.2f   // barrel centre along Z
+
+        for (iy in 0 until ny) {
+            val ly = (iy / (ny - 1f)) * spanY   // 0 .. spanY local Y
+            for (ix in 0 until nx) {
+                val lx = (ix / (nx - 1f) - 0.5f) * spanX  // ±spanX/2
+                for (iz in 0 until nz) {
+                    val lz = (iz / (nz - 1f) - 0.5f) * spanZ  // ±spanZ/2
+                    val y = ly - bodyY  // centred on barrel
+                    val z = lz - bodyZ
+
+                    // --- Body parts (centred ellipsoid union) ------------
+                    val inBody = ell(lx, y, z, 0f, 0f, 0f, 1.0f, 0.95f, 2.6f)
+                    val inChest = ell(lx, y, z, 0f, 0.15f, 1.6f, 0.95f, 1.05f, 1.3f)
+                    // Arched neck rising forward.
+                    val inNeck = ell(lx, y, z, 0f, 0.85f, 3.2f, 0.55f, 1.35f, 0.85f)
+                    // Head + snout.
+                    val inHead = ell(lx, y, z, 0f, 1.70f, 4.35f, 0.70f, 0.70f, 0.85f)
+                    val inSnout = ell(lx, y, z, 0f, 1.45f, 5.15f, 0.48f, 0.42f, 0.70f)
+                    // Tail taper (three shrinking lobes).
+                    val inTail0 = ell(lx, y, z, 0f, -0.10f, -3.3f, 0.65f, 0.60f, 1.4f)
+                    val inTail1 = ell(lx, y, z, 0f, -0.15f, -4.7f, 0.42f, 0.40f, 1.1f)
+                    val inTail2 = ell(lx, y, z, 0f, -0.15f, -5.7f, 0.55f, 0.30f, 0.70f) // spade
+                    // Wings: flat membrane slabs angled out from shoulders.
+                    val wingY = y - 0.85f
+                    val wingX = kotlin.math.abs(lx) - 1.9f
+                    val inWing = wingX > -0.4f && wingY in -0.15f..0.55f &&
+                        lz in -1.8f..1.6f &&
+                        wingX < 1.55f - kotlin.math.abs(lz + 0.1f) * 0.28f
+                    // Four legs as vertical capsules under the body.
+                    val legY = ly  // 0..~1.9 from ground
+                    val inLeg = legY < 1.95f &&
+                        ((kotlin.math.abs(lx - 0.72f) < 0.38f && kotlin.math.abs(lz - 1.55f - legZOff) < 0.42f) ||
+                         (kotlin.math.abs(lx + 0.72f) < 0.38f && kotlin.math.abs(lz - 1.55f + legZOff) < 0.42f) ||
+                         (kotlin.math.abs(lx - 0.72f) < 0.36f && kotlin.math.abs(lz + 1.70f + legZOff) < 0.40f) ||
+                         (kotlin.math.abs(lx + 0.72f) < 0.36f && kotlin.math.abs(lz + 1.70f - legZOff) < 0.40f))
+                    // Dorsal spikes along the spine.
+                    val inSpike = kotlin.math.abs(lx) < 0.18f &&
+                        y > 0.75f && y < 1.45f &&
+                        lz > -2.4f && lz < 1.8f &&
+                        ((lz * 3.7f).toInt() and 1) == 0
+
+                    if (!inBody && !inChest && !inNeck && !inHead && !inSnout &&
+                        !inTail0 && !inTail1 && !inTail2 && !inWing && !inLeg && !inSpike
+                    ) continue
+
+                    // Colour: near-black body, slightly lifted wings, ember eyes.
+                    val isEye = inHead && kotlin.math.abs(lx) > 0.30f &&
+                        ly > 3.45f && ly < 3.85f && lz > 4.15f && lz < 4.65f
+                    val isWing = inWing && !inBody && !inChest
+                    val isBelly = inBody && y < -0.35f
+                    val c = when {
+                        isEye -> emberColor
+                        isWing -> wingCol
+                        isBelly -> bellyCol
+                        inSnout || inHead -> head
+                        inLeg -> leg
+                        else -> body
+                    }
+                    // Voxel-scale AO: slightly darker low cells.
+                    val shade = 0.82f + 0.18f * (ly / spanY)
+                    put(
+                        lx * 0.95f, ly, lz * 0.92f,
+                        voxX, voxY, voxZ,
+                        floatArrayOf(c[0] * shade, c[1] * shade, c[2] * shade)
+                    )
+                }
+            }
+        }
+    }
+
     /** Small flame body sitting on top of a campfire block. */
     private fun addCampfireGlow(batch: VoxelMeshBuilder.BoxBatch, x: Float, y: Float, z: Float) {
         val cx = x + 0.5f
@@ -1023,10 +1278,12 @@ class VoxelEntityRenderer {
     }
 
     /**
-     * Stylized micro-voxel cloud: flat base, fat stepped lobes, stretched
-     * along the sim's drift axis (Z) so it reads as a long cartoon cloud
-     * rather than a round puffball. [scale] is the sim's cloud size;
-     * [CLOUD_RENDER_BOOST] is a mild draw-time nudge for older saves.
+     * Micro-voxel cumulus: a dense lattice of unit cubes sampled from a
+     * union of ellipsoids — flat deck, fat central cauliflower, nose/tail
+     * and shoulder bumps — so the silhouette stays blocky-cute but reads
+     * as stacked cotton. Palette is white on the crown down to a cool
+     * light underside; draw-time emissive lift keeps them from greying
+     * out under the lean scene ambient.
      */
     private fun addCloud(
         batch: VoxelMeshBuilder.BoxBatch,
@@ -1034,24 +1291,28 @@ class VoxelEntityRenderer {
         scale: Float, seed: Float
     ) {
         val s = scale * CLOUD_RENDER_BOOST
-        val vox = s * 0.20f
-        // Slim across wind (X), short in height (Y), long along travel (Z).
-        val nx = 7
-        val ny = 5
-        val nz = 13
-        // Classic flat cut — lobes sit on an invisible deck, not a bowl.
-        val flatY = -0.40f
-        val offTopX = 0.12f * sin(seed * 1.7f)
-        val offTopZ = 0.22f * cos(seed * 2.3f)
-        val offSide = 0.10f * sin(seed * 0.9f)
+        val vox = s * 0.16f
+        // Lattice extents: long along drift (Z), moderate X, short Y.
+        val nx = 11
+        val ny = 7
+        val nz = 17
+
+        // Per-cloud lean so a flock never looks stamped.
+        val j = seed * 12.9898f
+        val ox = sin(j) * 0.14f
+        val oz = cos(j * 1.37f) * 0.18f
+        val lean = sin(j * 0.7f) * 0.10f
+
+        // Flat cut — lobes sit on a deck, not a bowl.
+        val flatY = -0.42f
 
         for (iy in 0 until ny) {
             val y = iy / (ny - 1f) * 2f - 1f
             if (y < flatY) continue
             val t = (y - flatY) / (1f - flatY)
-            // Soft cool underside → warm lit crown.
-            val cr = 0.84f + 0.15f * t
-            val cg = 0.88f + 0.11f * t
+            // White crown → soft blue-white mid → cool underside.
+            val cr = 0.90f + 0.10f * t
+            val cg = 0.92f + 0.08f * t
             val cb = 0.96f + 0.04f * t
             val wy = cy + (iy - (ny - 1f) * 0.5f) * vox
             for (ix in 0 until nx) {
@@ -1059,43 +1320,33 @@ class VoxelEntityRenderer {
                 val wx = cx + (ix - (nx - 1f) * 0.5f) * vox
                 for (iz in 0 until nz) {
                     val z = iz / (nz - 1f) * 2f - 1f
-                    // Long low keel along the drift axis (Z).
-                    val inBase = ellipsoid(x, y, z, 0f, -0.18f, 0f, 0.70f, 0.48f, 1.08f)
-                    // Primary crown, stretched in Z, plus a trailing bump.
-                    val inTop = ellipsoid(
+                    // Wide flat keel along the drift axis.
+                    val inBase = ellipsoid(x, y, z, 0f, -0.22f, 0f, 0.78f, 0.42f, 1.05f)
+                    // Fat central cauliflower — the main puff.
+                    val inCrown = ellipsoid(
                         x, y, z,
-                        offTopX - 0.08f, 0.28f, offTopZ - 0.18f,
-                        0.46f, 0.58f, 0.72f
+                        ox, 0.30f, oz,
+                        0.52f, 0.62f, 0.68f
                     )
-                    val inTop2 = ellipsoid(
+                    // Secondary crown lobe offset for a stacked-cotton top.
+                    val inCrown2 = ellipsoid(
                         x, y, z,
-                        offTopX + 0.14f, 0.18f, offTopZ + 0.42f,
-                        0.40f, 0.48f, 0.58f
+                        ox + lean * 0.5f, 0.48f, oz - 0.16f,
+                        0.40f, 0.48f, 0.52f
                     )
-                    // Nose / tail lobes stretch the silhouette end-to-end.
-                    val inNose = ellipsoid(
-                        x, y, z,
-                        offSide * 0.5f, -0.12f, 0.78f,
-                        0.38f, 0.36f, 0.48f
-                    )
-                    val inTail = ellipsoid(
-                        x, y, z,
-                        -offSide * 0.5f, -0.10f, -0.78f,
-                        0.40f, 0.34f, 0.52f
-                    )
-                    // Small shoulder bumps break the keel's straight edge.
-                    val inShoulder = ellipsoid(
-                        x, y, z,
-                        0.42f + offSide, 0.02f, 0.10f,
-                        0.32f, 0.38f, 0.50f
-                    ) || ellipsoid(
-                        x, y, z,
-                        -0.42f - offSide, 0.00f, -0.08f,
-                        0.32f, 0.36f, 0.52f
-                    )
-                    if (!inBase && !inTop && !inTop2 && !inNose && !inTail && !inShoulder) continue
+                    // Nose / tail stretch the silhouette end-to-end.
+                    val inNose = ellipsoid(x, y, z, ox * 0.5f, -0.10f, 0.80f, 0.40f, 0.36f, 0.50f)
+                    val inTail = ellipsoid(x, y, z, -ox * 0.4f, -0.12f, -0.78f, 0.42f, 0.34f, 0.54f)
+                    // Shoulder bumps break the keel into cauliflower lobes.
+                    val inShoulderL = ellipsoid(x, y, z, -0.55f - lean, 0.06f, 0.12f, 0.34f, 0.40f, 0.48f)
+                    val inShoulderR = ellipsoid(x, y, z, 0.55f + lean, 0.08f, -0.08f, 0.36f, 0.42f, 0.50f)
+                    // Small cap puffs on the very top.
+                    val inCap = ellipsoid(x, y, z, ox * 0.3f, 0.72f, oz * 0.4f, 0.30f, 0.32f, 0.36f)
+                    if (!inBase && !inCrown && !inCrown2 && !inNose &&
+                        !inTail && !inShoulderL && !inShoulderR && !inCap
+                    ) continue
                     val wz = cz + (iz - (nz - 1f) * 0.5f) * vox
-                    batch.addBox(wx, wy, wz, vox, vox, vox, cr, cg, cb, 0.80f, 1f)
+                    batch.addBox(wx, wy, wz, vox, vox, vox, cr, cg, cb, 0.96f, 1f)
                 }
             }
         }

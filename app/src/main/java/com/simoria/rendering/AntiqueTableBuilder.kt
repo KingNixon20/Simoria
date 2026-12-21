@@ -9,7 +9,7 @@ import com.simoria.world.VoxelMeshBuilder
  * (x: 0..sizeX, z: 0..sizeZ, y: 0 = terrain base) so it shares the island
  * model matrix in both AR and free-orbit modes. All proportions are derived
  * from the map span, so the table always wraps the map edges regardless of
- * world size. In free mode 1 render unit = 1.7 / span voxels, which puts the
+ * world size. In free mode 1 render unit = 3.4 / span voxels, which puts the
  * leg bottoms exactly on the living-room floor at y = -0.75.
  */
 object AntiqueTableBuilder {
@@ -43,7 +43,7 @@ object AntiqueTableBuilder {
     private val WOOD_FOOT = floatArrayOf(0.19f, 0.125f, 0.075f)
 
     /** Free-mode render size of the map span (matches FREE_ISLAND_SIZE). */
-    private const val RENDER_SPAN = 1.7f
+    private const val RENDER_SPAN = 3.4f
 
     /**
      * The generated map carries a [VoxelTerrainGenerator.BEDROCK_LIFT]-layer

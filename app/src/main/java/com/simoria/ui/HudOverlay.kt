@@ -1462,6 +1462,12 @@ private fun farmAnimalPalette(kind: AnimalKind): Map<Char, Color> = when (kind) 
     AnimalKind.MARSH_FROG -> mapOf(
         'A' to Color(0xFF5FA84E), 'B' to Color(0xFF3E7A38), 'T' to Color(0xFF2C4E28)
     )
+    AnimalKind.DRAGON -> mapOf(
+        'A' to Color(0xFF1A1A22), 'B' to Color(0xFF2A2A36), 'T' to Color(0xFFFF9440)
+    )
+    AnimalKind.DRAGON_VOXEL -> mapOf(
+        'A' to Color(0xFF1E1E28), 'B' to Color(0xFF2E2E3A), 'T' to Color(0xFFFFA050)
+    )
     else -> AnimalPalette
 }
 

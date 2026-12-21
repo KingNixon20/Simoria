@@ -64,15 +64,15 @@ class SceneRenderer(
 
         /**
          * Physical longest-axis size of the island in meters at userScale = 1.
-         * Default userScale is 0.5 → ~0.42 m tabletop, camera never inside the mesh.
+         * Default userScale is 0.5 → ~0.85 m tabletop, camera never inside the mesh.
          */
-        const val ISLAND_PHYSICAL_SIZE = 0.85f
+        const val ISLAND_PHYSICAL_SIZE = 1.7f
 
         /** How far the diorama sits above the detected table (meters). */
         const val ISLAND_FLOAT_HEIGHT = 0.004f
 
         /** Island span in free-camera world units (NON-AR mode). */
-        const val FREE_ISLAND_SIZE = 1.7f
+        const val FREE_ISLAND_SIZE = 3.4f
 
         /**
          * Orbit pivot hover above the terrain surface, in voxels. Low props
@@ -1871,6 +1871,7 @@ class SceneRenderer(
         prog.setFloat("uWaterPass", 0f)
         prog.setVec3("uEmissive", 0f, 0f, 0f)
         prog.setFloat("uEmissiveBoost", 0f)
+        prog.setFloat("uEmitSteady", 0f)
         prog.setFloat("uVoxelTerrain", 1f)
         prog.setFloat("uUseWoodTex", 0f)
         prog.setInt("uWoodTex", 1)
@@ -1949,17 +1950,25 @@ class SceneRenderer(
         val em = entityMesh
         if (em != null && em.draw()) drawCallsThisFrame++
 
-        // 3) Soft semi-transparent clouds before water, no shadow lookup.
-        //    Depth writes are off so overlapping puffs blend smoothly.
-        prog.setFloat("uAlpha", 0.96f)
-        prog.setVec3("uEmissive", 0f, 0f, 0f)
-        prog.setFloat("uEmissiveBoost", 0f)
+        // 3) Puffy white clouds before water, no shadow lookup.
+        //    Depth writes are off so overlapping lobes blend smoothly.
+        //    Steady white emissive lift keeps them cotton-bright under the
+        //    lean scene ambient (no campfire pulse).
+        prog.setFloat("uAlpha", 0.98f)
+        prog.setVec3("uEmissive", 0.42f, 0.43f, 0.46f)
+        prog.setFloat("uEmissiveBoost", 1f)
+        prog.setFloat("uEmitSteady", 1f)
         prog.setFloat("uHasShadow", 0f)
         prog.setFloat("uShadowStrength", 0f)
         GLES30.glDepthMask(false)
         val cm = cloudMesh
         if (cm != null && cm.draw()) drawCallsThisFrame++
         GLES30.glDepthMask(true)
+        // Restore defaults for any later scene-program use this frame.
+        prog.setFloat("uEmitSteady", 0f)
+        prog.setVec3("uEmissive", 0f, 0f, 0f)
+        prog.setFloat("uEmissiveBoost", 0f)
+        prog.setFloat("uAlpha", 1f)
 
         // 4) Transparent water last via its own lightweight mobile shader.
         //    Water never casts shadows (excluded from the shadow pass), does
@@ -3331,8 +3340,8 @@ class SceneRenderer(
         }
 
         // Clouds drift on the sim tick, not per rendered frame: refresh their
-        // voxel lattice at the entity cadence but never faster than 10 Hz —
-        // ~100 boxes × 16 clouds is the slow bucket's dominant cost.
+        // puff-lobe mesh at the entity cadence but never faster than 10 Hz —
+        // ~28 boxes × 16 clouds is the slow bucket's dominant cost.
         cloudFrame = (cloudFrame + 1) and 1
         val nowCloud = SystemClock.elapsedRealtimeNanos()
         val cloudDue = !sim.isPaused && cloudFrame == 0 &&

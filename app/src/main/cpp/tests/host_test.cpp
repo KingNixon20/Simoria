@@ -412,6 +412,22 @@ int main() {
         check(regrown >= 1, "rooted dirt regrew into grass");
     }
 
+    // 10c) Black dragons (low-poly + micro-voxel) place and survive.
+    {
+        auto drags = std::make_unique<Simulation>(88ULL, 256, 64, 256, false);
+        for (int z = 80; z <= 180; ++z)
+            for (int x = 80; x <= 180; ++x) drags->setBlockImmediate(x, 1, z, kGrass);
+        drags->enqueuePlaceObject(ANIMAL_ELEM, 120.f, 120.f, 2.f, DRAGON);
+        drags->enqueuePlaceObject(ANIMAL_ELEM, 130.f, 120.f, 2.f, DRAGON_VOXEL);
+        drags->drainCommands();
+        auto df = std::make_unique<FrameView>();
+        for (int i = 0; i < 200; ++i) drags->advance(0.05f);
+        df->reload(*drags);
+        int animals = df->get<int32_t>(72);
+        std::printf("dragons: animals=%d\n", animals);
+        check(animals >= 2, "both dragon variants spawned");
+    }
+
     // 11) Predator flee reaction + god-hand weather/cull hooks.
     {
         auto god = std::make_unique<Simulation>(7ULL, 256, 64, 256, false);

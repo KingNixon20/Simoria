@@ -149,7 +149,7 @@ class FreeCameraController {
         val near = (d * NEAR_FRAC).coerceIn(MIN_NEAR, MAX_NEAR)
         // Keep the far plane beyond the whole diorama even at close-up zoom so
         // nearby ground and the far side of the island never clip away.
-        val far = (d * 10f).coerceIn(5f, 60f)
+        val far = (d * 10f).coerceIn(8f, 120f)
         Matrix.perspectiveM(out, 0, FOV_DEG, a, near, far)
     }
 
@@ -197,11 +197,13 @@ class FreeCameraController {
         /** Elevated 3/4 tabletop framing: ~34° pitch, centred on the island. */
         private const val DEFAULT_YAW = 32f
         private const val DEFAULT_PITCH = 34f
-        private const val DEFAULT_DISTANCE = 3.35f
+        // Scaled with FREE_ISLAND_SIZE (3.4): pull back far enough to frame
+        // the doubled diorama at the same 3/4 angle.
+        private const val DEFAULT_DISTANCE = 6.7f
 
         /** Ultra close-up floor: ~0.02 render units (a few dozen micro-voxels). */
         const val MIN_DISTANCE = 0.02f
-        const val MAX_DISTANCE = 16f
+        const val MAX_DISTANCE = 32f
 
         private const val MIN_PITCH = -70f
         private const val MAX_PITCH = 78f
@@ -213,12 +215,12 @@ class FreeCameraController {
         private const val PAN_SENS = 0.00055f
 
         /** Keep the pan target within the island footprint plus a small margin. */
-        private const val MAX_PAN = 1.0f
+        private const val MAX_PAN = 2.0f
 
         /** Near plane as a fraction of the arm (see projectionMatrix). */
         private const val NEAR_FRAC = 0.02f
         private const val MIN_NEAR = 0.0005f
-        private const val MAX_NEAR = 0.05f
+        private const val MAX_NEAR = 0.08f
 
         /** Spring-arm stand-off: comfortably wider than the near plane. */
         private const val SKIN_SCALE = 1.25f

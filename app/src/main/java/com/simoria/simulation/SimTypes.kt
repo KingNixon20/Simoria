@@ -66,14 +66,19 @@ object SimTypes {
         SNOW_HARE("HARE", false, true, 0f, 0f, 0f, 0f, 0f),
         MARSH_FROG("FROG", false, true, 0f, 0f, 0f, 0f, 0f),
         // Snapshot-only visual kind for persistent egg entities.
-        EGG("EGG", false, true, 0f, 0f, 0f, 0f, 0f);
+        EGG("EGG", false, true, 0f, 0f, 0f, 0f, 0f),
+        // Black dragons: apex predators, no breeding (same bucket as wolves).
+        DRAGON("DRAGON", false, false, 0f, 0f, 0f, 0f, 0f),
+        DRAGON_VOXEL("DRGN-VX", false, false, 0f, 0f, 0f, 0f, 0f);
 
         companion object {
             /** Farm species offered in the create-mode animal sub-palette. */
             val farmAnimals: List<AnimalKind> = listOf(SHEEP, COW, PIG, CHICKEN)
             /** Wild biome fauna offered alongside the farm species. */
             val biomeAnimals: List<AnimalKind> = listOf(EMBER_LIZARD, SNOW_HARE, MARSH_FROG)
-            val placeableAnimals: List<AnimalKind> = farmAnimals + biomeAnimals
+            /** Black dragon variants (low-poly + micro-voxel). */
+            val dragonAnimals: List<AnimalKind> = listOf(DRAGON, DRAGON_VOXEL)
+            val placeableAnimals: List<AnimalKind> = farmAnimals + biomeAnimals + dragonAnimals
         }
     }
 

@@ -2767,9 +2767,11 @@ void Simulation::updateAnimal(int i, float dt, float centerX, float centerZ,
         else if (kind == MARSH_FROG) baseSpeed = 38.4f;
         else if (kind == CAMEL) baseSpeed = 36.f;
         else if (kind == CHICKEN) baseSpeed = 30.f;
+        else if (kind == DRAGON || kind == DRAGON_VOXEL) baseSpeed = 48.f;
         else baseSpeed = isHerb ? 45.6f : 38.4f;
     } else if (state == HUNT) {
-        baseSpeed = 37.2f;
+        if (kind == DRAGON || kind == DRAGON_VOXEL) baseSpeed = 42.f;
+        else baseSpeed = 37.2f;
     } else if (state == GRAZE) {
         baseSpeed = 8.4f;
     } else if (state == REST) {
@@ -2782,6 +2784,7 @@ void Simulation::updateAnimal(int i, float dt, float centerX, float centerZ,
         else if (kind == CAMEL) baseSpeed = 12.6f;
         else if (kind == CHICKEN) baseSpeed = 12.f;
         else if (kind == COW) baseSpeed = 13.8f;
+        else if (kind == DRAGON || kind == DRAGON_VOXEL) baseSpeed = 18.f;
         else baseSpeed = isHerb ? 16.2f : 20.4f;
     }
     float speed = info.isFarm ? baseSpeed * (0.55f + 0.45f * growth) : baseSpeed;

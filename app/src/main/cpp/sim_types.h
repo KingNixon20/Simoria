@@ -191,7 +191,9 @@ enum AnimalKind : int {
     SNOW_HARE = 10,   // Frozen Reach fauna
     MARSH_FROG = 11,  // Mire fauna
     EGG = 12, // snapshot-only render kind for persistent egg entities
-    ANIMAL_KIND_COUNT = 13
+    DRAGON = 13,      // low-poly black dragon
+    DRAGON_VOXEL = 14, // micro-voxel black dragon
+    ANIMAL_KIND_COUNT = 15
 };
 
 enum AnimalState : int { GRAZE = 0, WANDER_A = 1, FLEE = 2, HUNT = 3, REST = 4,
@@ -254,6 +256,9 @@ inline const AnimalKindInfo& animalKindInfo(int k) {
         {false, true,  0.f,  0.f,  0.f,  0.f,  0.f},    // SNOW_HARE
         {false, true,  0.f,  0.f,  0.f,  0.f,  0.f},    // MARSH_FROG
         {false, true,  0.f,  0.f,   0.f,  0.f,  0.f},   // EGG (visual only)
+        // Dragons: apex predators, no breeding — same AI bucket as wolves.
+        {false, false, 0.f,  0.f,  0.f,  0.f,  0.f},    // DRAGON
+        {false, false, 0.f,  0.f,  0.f,  0.f,  0.f},    // DRAGON_VOXEL
     };
     if (k < 0 || k >= ANIMAL_KIND_COUNT) return kTable[DEER];
     return kTable[k];
