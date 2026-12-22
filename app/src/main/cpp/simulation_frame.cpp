@@ -1264,6 +1264,14 @@ void Simulation::importState(const uint8_t* data, size_t len) {
         if (houseCount_ > 0) age_ = 2;
         if (age_ < 3 && totalStoredOre() > 0) age_ = 3;
         if (age_ < 4 && barnCount_ > 0) age_ = 4;
+        // Ages V/VI infer the same way the live triggers fire — only when
+        // the saved counters genuinely meet the milestone (never invent a
+        // civic age the settlement can't justify).
+        if (age_ < 5 && livingVillagerCount() >= 12) age_ = 5;
+        if (age_ < 6 && barnCount_ >= 1 && spileCount_ >= 8 &&
+            livingVillagerCount() >= 16) {
+            age_ = 6;
+        }
         for (int i = 0; i < houseCount_; ++i) houseLevel_[i] = 2;
     }
 

@@ -1485,6 +1485,12 @@ private fun farmAnimalPalette(kind: AnimalKind): Map<Char, Color> = when (kind) 
     AnimalKind.CHICKEN -> mapOf(
         'A' to Color(0xFFF6EFD8), 'B' to Color(0xFFE0D2A8), 'T' to Color(0xFFE08A32)
     )
+    AnimalKind.DUCK -> mapOf(
+        'A' to Color(0xFF8FA394), 'B' to Color(0xFF2E6B4A), 'T' to Color(0xFFF0B028)
+    )
+    AnimalKind.GOAT -> mapOf(
+        'A' to Color(0xFFDED4BD), 'B' to Color(0xFFB8AC90), 'T' to Color(0xFF6B5B45)
+    )
     AnimalKind.EMBER_LIZARD -> mapOf(
         'A' to Color(0xFFD85A28), 'B' to Color(0xFF8C3A1C), 'T' to Color(0xFF3A2420)
     )

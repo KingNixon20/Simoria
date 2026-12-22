@@ -854,7 +854,7 @@ class MainActivity : ComponentActivity() {
                 hudState.level = simulation.hudLevel
                 hudState.age = simulation.hudAge
                 val ageNow = simulation.hudAge
-                if (lastAge in 1..3 && ageNow > lastAge) {
+                if (lastAge in 1..5 && ageNow > lastAge) {
                     Log.i(TAG, "AGE ${HudState.romanAge(ageNow)} discovered: ${HudState.ageDiscovery(ageNow)}")
                     statusHint = "AGE ${HudState.romanAge(ageNow)} · ${HudState.ageDiscovery(ageNow)}"
                     statusHintLockedUntil = SystemClock.elapsedRealtime() + 2_400L

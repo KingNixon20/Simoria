@@ -23,7 +23,13 @@ object SimTypes {
         FLEE,
         GATHER_ROCK,
         GATHER_ORE,
-        BUILD_HOUSE
+        BUILD_HOUSE,
+        /** Age II unlock: tending a worn-pasture regrow plot. */
+        TEND_FIELD,
+        /** Age II unlock: fetching food for an under-filled house pantry. */
+        STOCK_PANTRY,
+        /** Age V unlock: mining stone to ring the settlement with fences. */
+        FENCE
     }
 
     /**
@@ -69,11 +75,15 @@ object SimTypes {
         EGG("EGG", false, true, 0f, 0f, 0f, 0f, 0f),
         // Black dragons: apex predators, no breeding (same bucket as wolves).
         DRAGON("DRAGON", false, false, 0f, 0f, 0f, 0f, 0f),
-        DRAGON_VOXEL("DRGN-VX", false, false, 0f, 0f, 0f, 0f, 0f);
+        DRAGON_VOXEL("DRGN-VX", false, false, 0f, 0f, 0f, 0f, 0f),
+        // Pond farm bird: swims, dabbles, ducklings via the farm clock.
+        DUCK("DUCK", true, true, 150f, 3000f, 14f, 420f, 95f),
+        // Sure-footed hill browser: climbs to high ground, kids via farm clock.
+        GOAT("GOAT", true, true, 200f, 3600f, 16f, 480f, 110f);
 
         companion object {
             /** Farm species offered in the create-mode animal sub-palette. */
-            val farmAnimals: List<AnimalKind> = listOf(SHEEP, COW, PIG, CHICKEN)
+            val farmAnimals: List<AnimalKind> = listOf(SHEEP, COW, PIG, CHICKEN, DUCK, GOAT)
             /** Wild biome fauna offered alongside the farm species. */
             val biomeAnimals: List<AnimalKind> = listOf(EMBER_LIZARD, SNOW_HARE, MARSH_FROG)
             /** Black dragon variants (low-poly + micro-voxel). */

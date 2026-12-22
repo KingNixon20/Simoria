@@ -528,6 +528,13 @@ void Simulation::generateTerrainApply(
     communityAccum_ = 0.f;
     mateWeekTicks_ = 0;
     mateCheckedWeek_ = false;
+    feastActive_ = false;
+    feastClaimId_ = -1;
+    watchId_ = -1;
+    fenceNext_ = 0;
+    fenceDone_ = false;
+    processionT_ = 0.f;
+    watchBeaconLit_ = false;
     mateCheckCount_ = 0;
     houseScanCooldown_ = 0;
     birthCount_ = 0;
@@ -636,6 +643,13 @@ void Simulation::resetLocked(uint64_t seed, int sx, int sy, int sz, int waterLev
     communityAccum_ = 0.f;
     mateWeekTicks_ = 0;
     mateCheckedWeek_ = false;
+    feastActive_ = false;
+    feastClaimId_ = -1;
+    watchId_ = -1;
+    fenceNext_ = 0;
+    fenceDone_ = false;
+    processionT_ = 0.f;
+    watchBeaconLit_ = false;
     mateCheckCount_ = 0;
     houseScanCooldown_ = 0;
     birthCount_ = 0;
@@ -683,10 +697,14 @@ void Simulation::resetLocked(uint64_t seed, int sx, int sy, int sz, int waterLev
     if (!chickenGrid_) chickenGrid_.reset(new SpatialGrid(48.f));
     if (!cowGrid_) cowGrid_.reset(new SpatialGrid(64.f));
     if (!pigGrid_) pigGrid_.reset(new SpatialGrid(56.f));
+    if (!duckGrid_) duckGrid_.reset(new SpatialGrid(52.f));
+    if (!goatGrid_) goatGrid_.reset(new SpatialGrid(56.f));
     if (!eggGrid_) eggGrid_.reset(new SpatialGrid(48.f));
     chickenGrid_->configure(sx, sz, 48.f);
     cowGrid_->configure(sx, sz, 64.f);
     pigGrid_->configure(sx, sz, 56.f);
+    duckGrid_->configure(sx, sz, 52.f);
+    goatGrid_->configure(sx, sz, 56.f);
     eggGrid_->configure(sx, sz, 48.f);
     for (int k = 0; k < ANIMAL_KIND_COUNT; ++k) {
         herdCX_[k] = 0.f;
@@ -931,7 +949,12 @@ void Simulation::processCommands() {
                     awardXp(20);
                 } else if (element == ANIMAL_ELEM) {
                     int kind = c.i1;
-                    if (kind < 0 || kind >= EGG) kind = rng_.nextInt(EGG);
+                    // Every real kind is placeable (dragons and the farm
+                    // additions live past EGG); EGG is snapshot-only and an
+                    // out-of-range id falls back to a random fauna kind.
+                    if (kind < 0 || kind >= ANIMAL_KIND_COUNT || kind == EGG) {
+                        kind = rng_.nextInt(EGG);
+                    }
                     if (kind == CHICKEN && livingKindCount(CHICKEN) >= kMaxChickens) break;
                     int id = nextAnimalId_++;
                     int by = std::max(1, world_.surfaceY(ix, iz) + 1);

@@ -94,6 +94,11 @@ constexpr float kPigThirstDecayPerSec = 0.24f;
 constexpr float kPigGestationSeconds = 14.f;
 constexpr float kPigMateCooldownSeconds = 900.f; // 15 wall-clock minutes
 constexpr float kPigRootBonus = 32.f;            // truffle find while rooting
+// Ducks: nibble often at shallow ponds; goats: hardy browsers, drink rarely.
+constexpr float kDuckHungerDecayPerSec = 0.30f;
+constexpr float kDuckThirstDecayPerSec = 0.28f;
+constexpr float kGoatHungerDecayPerSec = 0.24f;
+constexpr float kGoatThirstDecayPerSec = 0.18f;
 constexpr float kAnimalDrinkRatePerSec = 18.f;
 constexpr float kRainThirstRestorePerSec = 4.f;
 constexpr float kGrassRegrowSeconds = 45.f;
@@ -102,11 +107,14 @@ constexpr float kGrassRegrowNearWaterSeconds = 20.f;
 // --- Human survival / persistent economy tuning -----------------------------
 constexpr int kMaxStockpiles = 32;
 constexpr int kMaxBarns = 8;
-constexpr int kMaxHouses = 8;
+// Houses host dwellings AND community buildings (one civic per age) — 6 ages
+// need room for 6 civic structures plus the dwellings the population grows.
+constexpr int kMaxHouses = 12;
 // Settlement ages (one house model per age). Ages advance when humans make
-// a discovery: 1 Dawn (start) → 2 first house → 3 first ore → 4 first barn.
+// a discovery: 1 Dawn (start) → 2 first house → 3 first ore → 4 first barn
+// → 5 population 12 → 6 a barn, 8 stockpiles, population 16.
 // Append entries here (and a model row in buildHousePhase) to add more.
-constexpr int kAgeCount = 4;
+constexpr int kAgeCount = 6;
 constexpr int kHouseFoodCapacity = 40;
 constexpr int kHouseHalf = 4;        // house footprint ±4 => 9x9
 // Community buildings get a grander footprint than dwellings (±6 => 13x13)
@@ -322,6 +330,8 @@ private:
     void updateChickenAI(int i, float dt, float centerX, float centerZ, float worldBounds);
     void updateCowAI(int i, float dt, float centerX, float centerZ, float worldBounds);
     void updatePigAI(int i, float dt, float centerX, float centerZ, float worldBounds);
+    void updateDuckAI(int i, float dt, float centerX, float centerZ, float worldBounds);
+    void updateGoatAI(int i, float dt, float centerX, float centerZ, float worldBounds);
     void updateVillager(int i, float dt, float centerX, float centerZ, float worldBounds);
     void moveVillagerBehavior(int i, float dt, float centerX, float centerZ, float worldBounds);
     void moveAnimalMovement(int i, float dt, float centerX, float centerZ, float worldBounds);
@@ -353,6 +363,15 @@ private:
     int findPigHerdTarget(int selfIdx, float x, float z, float homeX, float homeZ,
                           float homeRange, float& tx, float& tz, Rng& rng) const;
     int findPigMatePartner(int selfIdx, float x, float z, float& px, float& pz) const;
+    // Duck flock target: drifts toward the pond when [preferWater] is set,
+    // otherwise loafs on open grass near the flock/home.
+    int findDuckHerdTarget(int selfIdx, float x, float z, float homeX, float homeZ,
+                           float homeRange, bool preferWater, float& tx, float& tz,
+                           Rng& rng) const;
+    // Goat herd target: biased to the highest ground it can find — kids and
+    // adults climb toward rocky overlooks instead of flat pasture.
+    int findGoatHerdTarget(int selfIdx, float x, float z, float homeX, float homeZ,
+                           float homeRange, float& tx, float& tz, Rng& rng) const;
 
     // Trees / flora
     int treeTrunkHeight(int style, int stage) const;
@@ -409,6 +428,8 @@ private:
     void stampMarketHall(int bx, int baseY, int bz, int phase);
     void stampTownhouse(int bx, int baseY, int bz, int phase);
     void stampCastle(int bx, int baseY, int bz, int phase);
+    void stampGuildHall(int bx, int baseY, int bz, int phase);
+    void stampCityHall(int bx, int baseY, int bz, int phase);
     // Settlement age progression (one house model per age).
     void discoverAge(int age);
     void applyAgeUpgrades();
@@ -689,6 +710,16 @@ private:
     int waterDriedCount_ = 0;
     bool raining_ = false;
     float rainTimer_ = 0.f;
+    // Age IV village life: weekly feast claim + nightly watch duty.
+    bool feastActive_ = false;  // feast called; awaiting a claimant
+    int feastClaimId_ = -1;     // villager id running the feast (-1 none)
+    int watchId_ = -1;          // villager id on night watch (-1 none)
+    int fenceNext_ = 0;         // next perimeter post slot (Age V fencing)
+    bool fenceDone_ = false;    // the whole perimeter ring is posted
+    // Age VI festival: seconds left in the village-wide civic procession,
+    // plus a one-time watch beacon the first night watchman lights.
+    float processionT_ = 0.f;
+    bool watchBeaconLit_ = false;
     // Weather-cell state (cloud grouping / rain / storm), one anchor per cell.
     float wcX_[kMaxStormCells], wcZ_[kMaxStormCells];
     float wcAng_[kMaxStormCells];   // wandering heading (radians)
@@ -772,6 +803,8 @@ private:
     std::unique_ptr<SpatialGrid> chickenGrid_;
     std::unique_ptr<SpatialGrid> cowGrid_;
     std::unique_ptr<SpatialGrid> pigGrid_;
+    std::unique_ptr<SpatialGrid> duckGrid_;
+    std::unique_ptr<SpatialGrid> goatGrid_;
     std::unique_ptr<SpatialGrid> eggGrid_;
     float herdCX_[ANIMAL_KIND_COUNT];
     float herdCZ_[ANIMAL_KIND_COUNT];

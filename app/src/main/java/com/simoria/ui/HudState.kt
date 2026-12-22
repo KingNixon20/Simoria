@@ -46,6 +46,8 @@ class HudState {
             2 -> "II"
             3 -> "III"
             4 -> "IV"
+            5 -> "V"
+            6 -> "VI"
             else -> "I"
         }
 
@@ -54,6 +56,8 @@ class HudState {
             2 -> "houses upgrade to level 2"
             3 -> "ore fittings unlocked"
             4 -> "twin-chimney halls unlocked"
+            5 -> "guild charter — fences and granaries"
+            6 -> "a bustling city rises"
             else -> "a new age dawns"
         }
     }

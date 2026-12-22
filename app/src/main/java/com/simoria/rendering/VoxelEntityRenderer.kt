@@ -85,7 +85,8 @@ class VoxelEntityRenderer {
 
     // Precomputed animal palettes + proportions per AnimalKind ordinal:
     // DEER, SHEEP, WOLF, FOX, RABBIT, CAMEL, CHICKEN, COW, PIG,
-    // EMBER_LIZARD, SNOW_HARE, MARSH_FROG, EGG, DRAGON, DRAGON_VOXEL.
+    // EMBER_LIZARD, SNOW_HARE, MARSH_FROG, EGG, DRAGON, DRAGON_VOXEL,
+    // DUCK, GOAT.
     private val animalBody = arrayOf(
         floatArrayOf(0.78f, 0.58f, 0.38f), // DEER
         floatArrayOf(0.94f, 0.92f, 0.86f), // SHEEP
@@ -101,7 +102,9 @@ class VoxelEntityRenderer {
         floatArrayOf(0.36f, 0.62f, 0.32f), // MARSH_FROG
         floatArrayOf(0.96f, 0.93f, 0.84f), // EGG
         floatArrayOf(0.10f, 0.10f, 0.13f), // DRAGON (low-poly black)
-        floatArrayOf(0.12f, 0.11f, 0.15f)  // DRAGON_VOXEL (micro-voxel black)
+        floatArrayOf(0.12f, 0.11f, 0.15f), // DRAGON_VOXEL (micro-voxel black)
+        floatArrayOf(0.56f, 0.58f, 0.60f), // DUCK (mallard drake body)
+        floatArrayOf(0.87f, 0.83f, 0.74f)  // GOAT (cream coat)
     )
     private val animalBodyDark = Array(animalBody.size) { i -> scaleColor(animalBody[i], 0.74f) }
     private val animalLeg = arrayOf(
@@ -119,7 +122,9 @@ class VoxelEntityRenderer {
         floatArrayOf(0.26f, 0.46f, 0.26f), // MARSH_FROG legs
         floatArrayOf(0.80f, 0.72f, 0.58f), // EGG shade
         floatArrayOf(0.16f, 0.15f, 0.18f), // DRAGON claws
-        floatArrayOf(0.17f, 0.16f, 0.19f)  // DRAGON_VOXEL claws
+        floatArrayOf(0.17f, 0.16f, 0.19f), // DRAGON_VOXEL claws
+        floatArrayOf(0.94f, 0.62f, 0.16f), // DUCK webbed feet
+        floatArrayOf(0.42f, 0.36f, 0.28f)  // GOAT hooves
     )
     private val animalHead = arrayOf(
         floatArrayOf(0.75f, 0.58f, 0.38f),
@@ -136,16 +141,33 @@ class VoxelEntityRenderer {
         floatArrayOf(0.48f, 0.74f, 0.38f), // MARSH_FROG head
         floatArrayOf(0.98f, 0.95f, 0.88f), // EGG shell
         floatArrayOf(0.14f, 0.13f, 0.17f), // DRAGON head
-        floatArrayOf(0.15f, 0.14f, 0.18f)  // DRAGON_VOXEL head
+        floatArrayOf(0.15f, 0.14f, 0.18f), // DRAGON_VOXEL head
+        floatArrayOf(0.13f, 0.42f, 0.28f), // DUCK glossy green drake head
+        floatArrayOf(0.84f, 0.79f, 0.69f)  // GOAT head
     )
 
     // Fine-unit proportions (multiplied by FINE_UNIT * species scale * growth).
-    private val anBodyLen = floatArrayOf(3.6f, 3.4f, 3.8f, 2.8f, 2.0f, 4.8f, 1.8f, 4.8f, 3.5f, 4.4f, 2.2f, 2.0f, 1.0f, 5.6f, 5.6f)
-    private val anBodyH = floatArrayOf(1.7f, 2.0f, 1.6f, 1.3f, 1.2f, 1.8f, 1.4f, 2.1f, 1.8f, 1.0f, 1.3f, 1.1f, 1.3f, 2.0f, 2.0f)
-    private val anBodyW = floatArrayOf(1.3f, 1.6f, 1.4f, 1.2f, 1.2f, 1.5f, 1.4f, 1.7f, 1.6f, 1.35f, 1.2f, 1.65f, 1.0f, 1.8f, 1.8f)
-    private val anLegH = floatArrayOf(2.2f, 1.2f, 1.8f, 1.2f, 0.8f, 3.0f, 1.0f, 1.8f, 1.0f, 0.55f, 0.9f, 0.55f, 0f, 1.9f, 1.9f)
-    private val anNeck = floatArrayOf(1.2f, 0.45f, 0.65f, 0.45f, 0.25f, 1.8f, 0.55f, 0.65f, 0.45f, 0.45f, 0.25f, 0.18f, 0f, 1.4f, 1.4f)
-    private val animalScale = floatArrayOf(1.15f, 1.05f, 1.05f, 0.95f, 0.85f, 1.10f, 1.15f, 1.20f, 1.00f, 0.95f, 0.85f, 0.82f, 0.72f, 1.45f, 1.45f)
+    private val anBodyLen = floatArrayOf(3.6f, 3.4f, 3.8f, 2.8f, 2.0f, 4.8f, 1.8f, 4.8f, 3.5f, 4.4f, 2.2f, 2.0f, 1.0f, 5.6f, 5.6f, 2.6f, 3.3f)
+    private val anBodyH = floatArrayOf(1.7f, 2.0f, 1.6f, 1.3f, 1.2f, 1.8f, 1.4f, 2.1f, 1.8f, 1.0f, 1.3f, 1.1f, 1.3f, 2.0f, 2.0f, 1.4f, 1.75f)
+    private val anBodyW = floatArrayOf(1.3f, 1.6f, 1.4f, 1.2f, 1.2f, 1.5f, 1.4f, 1.7f, 1.6f, 1.35f, 1.2f, 1.65f, 1.0f, 1.8f, 1.8f, 1.5f, 1.45f)
+    private val anLegH = floatArrayOf(2.2f, 1.2f, 1.8f, 1.2f, 0.8f, 3.0f, 1.0f, 1.8f, 1.0f, 0.55f, 0.9f, 0.55f, 0f, 1.9f, 1.9f, 0.7f, 1.7f)
+    private val anNeck = floatArrayOf(1.2f, 0.45f, 0.65f, 0.45f, 0.25f, 1.8f, 0.55f, 0.65f, 0.45f, 0.45f, 0.25f, 0.18f, 0f, 1.4f, 1.4f, 0.35f, 0.5f)
+    private val animalScale = floatArrayOf(1.15f, 1.05f, 1.05f, 0.95f, 0.85f, 1.10f, 1.15f, 1.20f, 1.00f, 0.95f, 0.85f, 0.82f, 0.72f, 1.45f, 1.45f, 0.92f, 1.05f)
+
+    // Duckling / kid growth palettes: mallard ducklings are fluff-yellow with
+    // a juvenile blend on the way to drake grey-green; goat kids keep the
+    // cream coat but gain brown spots while small.
+    private val ducklingBody = floatArrayOf(0.97f, 0.85f, 0.40f)
+    private val ducklingBodyDark = scaleColor(ducklingBody, 0.76f)
+    private val ducklingHeadC = floatArrayOf(0.99f, 0.89f, 0.48f)
+    private val duckJuvenileBody = floatArrayOf(0.72f, 0.70f, 0.50f)
+    private val duckJuvenileBodyDark = scaleColor(duckJuvenileBody, 0.74f)
+    private val duckJuvenileHeadC = floatArrayOf(0.55f, 0.65f, 0.44f)
+    private val kidSpotC = floatArrayOf(0.55f, 0.44f, 0.32f)
+    private val goatFleeceC = floatArrayOf(0.93f, 0.91f, 0.86f)
+    private val duckBillC = floatArrayOf(0.96f, 0.72f, 0.20f)
+    private val duckSpeculumC = floatArrayOf(0.22f, 0.34f, 0.64f)
+    private val duckBreastC = floatArrayOf(0.48f, 0.26f, 0.18f)
 
     // Reused box batches — avoid a ~250 KB FloatArray allocation per rebuild.
     private val entityBatch = VoxelMeshBuilder.BoxBatch(256)
@@ -481,6 +503,14 @@ class VoxelEntityRenderer {
         }
         if (a.kind == AnimalKind.PIG) {
             addPig(ctx, body, bodyDark, leg, head, a)
+            return
+        }
+        if (a.kind == AnimalKind.DUCK) {
+            addDuck(ctx, body, bodyDark, leg, head, a)
+            return
+        }
+        if (a.kind == AnimalKind.GOAT) {
+            addGoat(ctx, body, bodyDark, leg, head, a)
             return
         }
         if (a.kind == AnimalKind.DRAGON) {
@@ -1025,6 +1055,239 @@ class VoxelEntityRenderer {
         put(0.20f, bodyMidY + 0.78f, backZ - 0.55f, 0.28f, 0.24f, 0.34f, leg)
         put(0.05f, bodyMidY + 0.95f, backZ - 0.72f, 0.30f, 0.22f, 0.28f, leg)
         put(-0.15f, bodyMidY + 0.88f, backZ - 0.88f, 0.26f, 0.22f, 0.26f, leg)
+    }
+
+    /**
+     * Mallard drake: plump low-slung body, folded wings with a blue
+     * speculum bar, upturned wedge tail, glossy green head with a white
+     * neck ring, and a flat orange bill on webbed feet. Ducklings fluff
+     * into big-headed yellow balls on stubby legs — growth morphs the
+     * proportions and blends the palette through a juvenile stage.
+     */
+    private fun addDuck(
+        ctx: AnimalPartCtx,
+        body: FloatArray,
+        bodyDark: FloatArray,
+        leg: FloatArray,
+        head: FloatArray,
+        a: AnimalSnapshot
+    ) {
+        fun put(
+            ox: Float, oy: Float, oz: Float,
+            sx: Float, sy: Float, sz: Float,
+            color: FloatArray
+        ) = ctx.put(ox, oy, oz, sx, sy, sz, color)
+
+        val g = a.growth.coerceIn(0.45f, 1f)
+        // baby: 1 at hatch → 0 at adulthood (growth runs 0.45 → 1).
+        val baby = 1f - ((g - 0.45f) / 0.55f).coerceIn(0f, 1f)
+        val stride = if (a.moving) sin(a.hopPhase) * 0.30f else 0f
+
+        // Morphing proportions: ducklings are rounder, shorter-legged and
+        // big-headed; the drake's wedge tail only grows in with age.
+        val legH = 0.66f - baby * 0.34f
+        val len = 2.55f - baby * 0.60f
+        val bh = 1.35f - baby * 0.22f
+        val bw = 1.55f - baby * 0.20f
+        val headS = 0.92f + baby * 0.55f
+        val bodyBase = legH
+        val bodyMidY = bodyBase + bh * 0.5f
+        val bodyTopY = bodyBase + bh
+        val frontZ = len * 0.5f
+        val backZ = -len * 0.5f
+
+        // Palette stages: drake → juvenile grey-yellow → duckling fluff.
+        val bodyC = when {
+            baby >= 0.66f -> ducklingBody
+            baby >= 0.33f -> duckJuvenileBody
+            else -> body
+        }
+        val bodyDC = when {
+            baby >= 0.66f -> ducklingBodyDark
+            baby >= 0.33f -> duckJuvenileBodyDark
+            else -> bodyDark
+        }
+        val headC = when {
+            baby >= 0.66f -> ducklingHeadC
+            baby >= 0.33f -> duckJuvenileHeadC
+            else -> head
+        }
+
+        // --- Legs + webbed feet ------------------------------------------
+        for (si in 0..1) {
+            val sx = if (si == 0) -0.30f else 0.30f
+            val z = if (si == 0) stride else -stride
+            put(sx, legH * 0.5f, z, 0.16f, legH, 0.16f, leg)
+            put(sx, 0.055f, z + 0.14f, 0.36f, 0.10f, 0.54f, leg)
+        }
+
+        // --- Body: plump oval with soft belly ----------------------------
+        put(0f, bodyMidY, -0.05f, bw, bh, len, bodyC)
+        put(0f, bodyBase + bh * 0.16f, 0.10f, bw * 0.90f, bh * 0.45f, len * 0.78f, bodyDC)
+        if (baby < 0.33f) {
+            // Drake's chestnut breast — fades as the duckling grows.
+            put(0f, bodyMidY + 0.10f, frontZ - 0.45f, bw * 0.78f, bh * 0.62f, 0.60f, duckBreastC)
+            // White neck ring.
+            put(0f, bodyTopY + 0.10f, frontZ - 0.15f, bw * 0.62f, 0.26f, 0.42f, whiteColor)
+        }
+
+        // --- Folded wings + speculum bar ---------------------------------
+        for (s in intArrayOf(-1, 1)) {
+            put(s * bw * 0.52f, bodyMidY + 0.12f, -0.15f, 0.16f, bh * 0.78f, len * 0.60f, bodyDC)
+            if (baby < 0.5f) {
+                put(
+                    s * bw * 0.55f, bodyMidY + 0.02f, -0.45f,
+                    0.14f, bh * 0.34f, len * 0.30f, duckSpeculumC
+                )
+            }
+        }
+
+        // --- Upturned wedge tail (adults; ducklings keep a nub) ----------
+        val tailLen = 0.75f * (1f - baby * 0.85f)
+        if (tailLen > 0.14f) {
+            put(0f, bodyTopY - 0.10f, backZ - tailLen * 0.35f, bw * 0.55f, 0.34f, tailLen, bodyC)
+            if (baby < 0.33f) {
+                put(
+                    0f, bodyTopY + 0.14f, backZ - tailLen * 0.85f,
+                    bw * 0.34f, 0.26f, tailLen * 0.55f, whiteColor
+                )
+            }
+        } else {
+            put(0f, bodyTopY - 0.15f, backZ - 0.18f, 0.42f, 0.30f, 0.40f, bodyC)
+        }
+
+        // --- Neck + head --------------------------------------------------
+        val neckY = bodyTopY + 0.28f + baby * 0.10f
+        put(0f, neckY, frontZ - 0.10f, 0.62f * headS, 0.62f, 0.60f, bodyC)
+        val headY = bodyTopY + 0.62f * headS
+        val headZ = frontZ + 0.42f * headS
+        put(0f, headY, headZ, 1.00f * headS, 0.94f * headS, 1.02f * headS, headC)
+
+        // Flat bill (nubby on ducklings).
+        val billW = 0.64f * headS * (1f - baby * 0.25f)
+        val billL = 0.56f * headS * (1f - baby * 0.35f)
+        put(0f, headY - 0.16f * headS, headZ + 0.58f * headS, billW, 0.22f * headS, billL, duckBillC)
+
+        // Eyes (proportionally bigger on ducklings).
+        val eyeS = 0.13f + baby * 0.05f
+        put(-0.36f * headS, headY + 0.16f * headS, headZ + 0.34f * headS,
+            eyeS, eyeS * 1.1f, eyeS * 0.8f, eyeColor)
+        put(0.36f * headS, headY + 0.16f * headS, headZ + 0.34f * headS,
+            eyeS, eyeS * 1.1f, eyeS * 0.8f, eyeColor)
+    }
+
+    /**
+     * Goat: sturdy cream coat under a shaggy fleece topline, short swept-back
+     * horns, floppy ears, chin beard and dark hooves. Kids carry brown spots
+     * and bud horns while small — growth morphs legs, head and gear in.
+     */
+    private fun addGoat(
+        ctx: AnimalPartCtx,
+        body: FloatArray,
+        bodyDark: FloatArray,
+        leg: FloatArray,
+        head: FloatArray,
+        a: AnimalSnapshot
+    ) {
+        fun put(
+            ox: Float, oy: Float, oz: Float,
+            sx: Float, sy: Float, sz: Float,
+            color: FloatArray
+        ) = ctx.put(ox, oy, oz, sx, sy, sz, color)
+
+        val g = a.growth.coerceIn(0.45f, 1f)
+        // baby: 1 at birth → 0 at adulthood (growth runs 0.45 → 1).
+        val baby = 1f - ((g - 0.45f) / 0.55f).coerceIn(0f, 1f)
+        val stride = if (a.moving) sin(a.hopPhase) * 0.40f else 0f
+
+        // Morphing proportions: kids are leggy-stubborn — short legs, big
+        // head, no beard and only horn buds until they grow up.
+        val legH = 1.75f - baby * 0.60f
+        val len = 3.30f - baby * 0.55f
+        val bh = 1.75f - baby * 0.28f
+        val bw = 1.45f - baby * 0.12f
+        val headS = 0.95f + baby * 0.42f
+        val bodyBase = legH
+        val bodyMidY = bodyBase + bh * 0.5f
+        val bodyTopY = bodyBase + bh
+        val frontZ = len * 0.5f
+        val backZ = -len * 0.5f
+        val legX = (bw * 0.5f) - 0.26f
+        val legZ = frontZ - 0.62f
+
+        // --- Legs: upper, shin, dark hoof (diagonal stride) --------------
+        for (li in 0..3) {
+            val sxi = if (li and 1 == 0) -1f else 1f
+            val szi = if (li < 2) -1f else 1f
+            val phase = ((li and 1) xor (li ushr 1)) * 2 - 1
+            val zOff = stride * phase * 0.5f
+            val lx = sxi * legX
+            val lz = szi * legZ + zOff * 0.5f
+            put(lx, bodyBase - legH * 0.25f, lz, 0.56f, legH * 0.52f, 0.62f, body)
+            put(lx, bodyBase - legH * 0.74f, lz + zOff * 0.35f, 0.44f, legH * 0.46f, 0.50f, leg)
+            put(lx, 0.14f, lz + zOff * 0.55f + 0.05f, 0.50f, 0.28f, 0.58f, darkColor)
+        }
+
+        // --- Body: barrel + shaggy fleece topline ------------------------
+        put(0f, bodyMidY, 0f, bw, bh, len, body)
+        put(0f, bodyBase - 0.08f, 0f, bw * 0.90f, 0.34f, len * 0.92f, bodyDark)
+        put(0f, bodyTopY + 0.16f, -0.10f, bw * 1.06f, 0.42f, len * 0.94f, goatFleeceC)
+        if (baby > 0.45f) {
+            // Kid spots — the giveaway baby markings.
+            put(bw * 0.46f, bodyMidY + 0.25f, 0.40f, 0.22f, bh * 0.55f, 0.85f, kidSpotC)
+            put(-bw * 0.46f, bodyMidY - 0.10f, -0.55f, 0.22f, bh * 0.50f, 0.95f, kidSpotC)
+            put(0.30f, bodyTopY + 0.34f, -0.30f, 0.75f, 0.20f, 0.80f, kidSpotC)
+        } else {
+            // Adult dorsal stripe down the fleece.
+            put(0f, bodyTopY + 0.34f, -0.15f, bw * 0.34f, 0.18f, len * 0.72f, bodyDark)
+        }
+
+        // --- Neck + head --------------------------------------------------
+        put(0f, bodyTopY + 0.42f, frontZ - 0.05f, bw * 0.62f, 0.95f, 0.80f, body)
+        val headY = bodyTopY + 0.60f * headS + 0.34f
+        val headZ = frontZ + 0.55f * headS
+        put(0f, headY, headZ, 1.15f * headS, 1.05f * headS, 1.30f * headS, head)
+        // Muzzle + nostrils.
+        put(0f, headY - 0.24f * headS, headZ + 0.78f * headS,
+            0.72f * headS, 0.55f * headS, 0.55f * headS, bodyDark)
+        put(-0.18f * headS, headY - 0.18f * headS, headZ + 1.02f * headS,
+            0.10f, 0.12f, 0.10f, darkColor)
+        put(0.18f * headS, headY - 0.18f * headS, headZ + 1.02f * headS,
+            0.10f, 0.12f, 0.10f, darkColor)
+        // Eyes.
+        put(-0.44f * headS, headY + 0.22f * headS, headZ + 0.42f * headS,
+            0.17f, 0.19f, 0.13f, eyeColor)
+        put(0.44f * headS, headY + 0.22f * headS, headZ + 0.42f * headS,
+            0.17f, 0.19f, 0.13f, eyeColor)
+        // Floppy ears out to the sides.
+        put(-0.78f * headS, headY + 0.16f * headS, headZ - 0.10f,
+            0.55f * headS, 0.26f, 0.44f, bodyDark)
+        put(0.78f * headS, headY + 0.16f * headS, headZ - 0.10f,
+            0.55f * headS, 0.26f, 0.44f, bodyDark)
+        // Chin beard — grown-ups only.
+        if (baby < 0.5f) {
+            put(0f, headY - 0.66f * headS, headZ + 0.52f * headS,
+                0.30f, 0.55f, 0.30f, bodyDark)
+        }
+        // Horns: swept-back pairs for adults, stubby buds for kids, none
+        // for newborns.
+        if (baby < 0.33f) {
+            for (s in intArrayOf(-1, 1)) {
+                put(s * 0.38f * headS, headY + 0.62f * headS, headZ - 0.15f,
+                    0.24f, 0.62f, 0.24f, hornColor)
+                put(s * 0.50f * headS, headY + 1.00f * headS, headZ - 0.48f,
+                    0.26f, 0.24f, 0.78f, hornColor)
+            }
+        } else if (baby < 0.66f) {
+            for (s in intArrayOf(-1, 1)) {
+                put(s * 0.34f * headS, headY + 0.56f * headS, headZ - 0.10f,
+                    0.18f, 0.30f, 0.18f, hornColor)
+            }
+        }
+
+        // --- Short upturned tail -----------------------------------------
+        put(0f, bodyTopY + 0.10f, backZ - 0.30f, 0.30f, 0.42f, 0.55f, body)
+        put(0f, bodyTopY + 0.32f, backZ - 0.55f, 0.24f, 0.24f, 0.30f, bodyDark)
     }
 
     /**

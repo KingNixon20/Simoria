@@ -193,7 +193,9 @@ enum AnimalKind : int {
     EGG = 12, // snapshot-only render kind for persistent egg entities
     DRAGON = 13,      // low-poly black dragon
     DRAGON_VOXEL = 14, // micro-voxel black dragon
-    ANIMAL_KIND_COUNT = 15
+    DUCK = 15,        // pond farm bird (swims, dabbles, ducklings)
+    GOAT = 16,        // sure-footed hill browser (climbs to high ground)
+    ANIMAL_KIND_COUNT = 17
 };
 
 enum AnimalState : int { GRAZE = 0, WANDER_A = 1, FLEE = 2, HUNT = 3, REST = 4,
@@ -213,7 +215,15 @@ enum HumanState : int {
     H_FLEE = 7,
     H_GATHER_ROCK = 8,
     H_GATHER_ORE = 9,
-    H_BUILD_HOUSE = 10
+    H_BUILD_HOUSE = 10,
+    // Age II unlock: stand by a worn-pasture regrow plot and coax it back.
+    H_TEND_FIELD = 11,
+    // Age II unlock: provision an under-filled house pantry from the yards
+    // or a berry bush (two-leg errand: fetch, then deliver).
+    H_STOCK_PANTRY = 12,
+    // Age V unlock: mine stone by day and stamp the settlement's
+    // perimeter fence, one lap at a time.
+    H_FENCE = 13
 };
 enum ResourceKind : int { BERRY = 0, CROP = 1, TREE = 2, WOOD = 3, ROCK = 4, ORE = 5 };
 enum CreateElement : int {
@@ -232,7 +242,9 @@ enum CommunityStyle : int {
     COMM_DINING_HALL = 1,  // Age I  — timber great hall with trestle tables
     COMM_MARKET_HALL = 2,  // Age II — stone arcade market with stall goods
     COMM_TOWNHOUSE = 3,    // Age III — brick multistory townhouse
-    COMM_CASTLE = 4        // Age IV — walled castle with keep
+    COMM_CASTLE = 4,       // Age IV — walled castle with keep
+    COMM_GUILD_HALL = 5,   // Age V  — guild hall with charter dais
+    COMM_CITY_HALL = 6     // Age VI — city hall on a plaza with clock tower
 };
 
 struct AnimalKindInfo {
@@ -269,6 +281,11 @@ inline const AnimalKindInfo& animalKindInfo(int k) {
         // Dragons: apex predators, no breeding — same AI bucket as wolves.
         {false, false, 0.f,  0.f,  0.f,  0.f,  0.f},    // DRAGON
         {false, false, 0.f,  0.f,  0.f,  0.f,  0.f},    // DRAGON_VOXEL
+        // Ducks: fast-ish to mature, mate on the generic farm clock (their
+        // dedicated AI only ticks gestation); pond range keeps them near water.
+        {true,  true,  150.f, 3000.f, 14.f, 420.f, 95.f},  // DUCK
+        // Goats: hardy browsers that live long and climb to high ground.
+        {true,  true,  200.f, 3600.f, 16.f, 480.f, 110.f}, // GOAT
     };
     if (k < 0 || k >= ANIMAL_KIND_COUNT) return kTable[DEER];
     return kTable[k];

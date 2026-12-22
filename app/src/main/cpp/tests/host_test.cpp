@@ -300,14 +300,23 @@ int main() {
         int mateChecks = ef.get<int32_t>(176);
         int stockpiles = ef.get<int32_t>(180);
         int age = ef.get<int32_t>(kFrameTelemetryOffset + TEL_AGE * 4);
-        std::printf("economy: humans=%d storedWood=%d barns=%d stockpiles=%d mateChecks=%d age=%d\n",
-                    humans, storedWood, barns, stockpiles, mateChecks, age);
+        int pantryBest = 0;
+        for (int h = 0; h < econ.houseTotal(); ++h) {
+            if (econ.houseStage(h) >= 5 && econ.houseFoodStored(h) > pantryBest) {
+                pantryBest = econ.houseFoodStored(h);
+            }
+        }
+        std::printf("economy: humans=%d storedWood=%d barns=%d stockpiles=%d "
+                    "mateChecks=%d age=%d pantry=%d\n",
+                    humans, storedWood, barns, stockpiles, mateChecks, age,
+                    pantryBest);
         check(humans >= 2, "humans survive needs loop");
         check(storedWood > 0, "wood persisted in storage");
         check(barns >= 1, "barn constructed from saved wood");
-        check(barns < 1 || age >= 4, "first barn discovered the final age");
+        check(barns < 1 || age >= 4, "first barn discovered age IV or beyond");
         check(stockpiles >= 3, "ground stockpiles created near camp");
         check(mateChecks >= 1, "weekly mating check ran");
+        check(pantryBest > 0, "age II stocking moves yard food into a pantry");
         std::vector<uint8_t> eblob = econ.exportState();
         Simulation econ2(7ULL, 512, 96, 512, false);
         econ2.importState(eblob.data(), eblob.size());
@@ -842,6 +851,28 @@ int main() {
         check(reloaded->communityTotal() == houseSim.communityTotal(),
               "community buildings survive a save round trip");
 
+        // The age tail is a plain int32 — patch it to 6 to exercise the
+        // extended ladder's clamp and the per-tick civic retry that grows
+        // the missing Age V/VI buildings.
+        {
+            std::vector<uint8_t> v6 = hblob;
+            int32_t six = 6;
+            std::memcpy(v6.data() + v6.size() - static_cast<size_t>(8 * houses + 4),
+                        &six, 4);
+            auto citySim = std::make_unique<Simulation>(13ULL, 512, 96, 512, false);
+            citySim->importState(v6.data(), v6.size());
+            int commBefore = citySim->communityTotal();
+            for (int i = 0; i < 800; ++i) citySim->advance(0.05f); // tick&127 retries
+            std::printf("age6 patch: age=%d community=%d/%d\n",
+                        citySim->settlementAge(), citySim->communityTotal(),
+                        citySim->communityCompleted());
+            check(citySim->settlementAge() == 6, "age 6 survives a save round trip");
+            check(citySim->communityTotal() >= commBefore,
+                  "age 6 world keeps its civic buildings");
+            check(citySim->communityTotal() >= commBefore + 1,
+                  "age 6 save grows the missing civic structures");
+        }
+
         // … and a blob written before the age existed (age + level + style
         // tails stripped) still infers the age from what the village has and
         // backfills the civic buildings it never recorded.
@@ -918,6 +949,200 @@ int main() {
         check(platters > 0, "trestle tables carry platters inside the hall");
         check(comm.communityTotal() == 1 && comm.communityCompleted() == 1,
               "telemetry counts match the finished community building");
+    }
+
+    // 17) New farm animals: ducks and goats spawn as adults, breed on the
+    //     generic farm clock (baby → adult growth), and survive the run.
+    {
+        auto be = std::make_unique<Simulation>(777ULL, 256, 64, 256, false);
+        be->setTickHz(10.f);
+        for (int z = 60; z <= 200; ++z)
+            for (int x = 60; x <= 200; ++x) be->setBlockImmediate(x, 1, z, kGrass);
+        be->enqueueSpawnElement(WATER_ELEM, 150.f, 100.f, 2.f, 1.f, 6); // pond
+        be->enqueuePlaceObject(ANIMAL_ELEM, 120.f, 120.f, 2.f, DUCK);
+        be->enqueuePlaceObject(ANIMAL_ELEM, 126.f, 120.f, 2.f, DUCK);
+        be->enqueuePlaceObject(ANIMAL_ELEM, 120.f, 132.f, 2.f, GOAT);
+        be->enqueuePlaceObject(ANIMAL_ELEM, 126.f, 132.f, 2.f, GOAT);
+        be->drainCommands();
+
+        auto bf = std::make_unique<FrameView>();
+        auto countKind = [&](int kind) {
+            bf->reload(*be);
+            int n = bf->get<int32_t>(72);
+            int found = 0;
+            for (int i = 0; i < n; ++i) {
+                int off = kFrameAnimalsOffset + i * kAnimalStride * 4;
+                if (bf->get<int32_t>(off + 4) == kind) ++found;
+            }
+            return found;
+        };
+        auto juvenileKind = [&](int kind) {
+            bf->reload(*be);
+            int n = bf->get<int32_t>(72);
+            for (int i = 0; i < n; ++i) {
+                int off = kFrameAnimalsOffset + i * kAnimalStride * 4;
+                if (bf->get<int32_t>(off + 4) != kind) continue;
+                if (bf->get<float>(off + 44) < 0.999f) return true;
+            }
+            return false;
+        };
+
+        int ducks0 = countKind(DUCK);
+        int goats0 = countKind(GOAT);
+        std::printf("new animals: ducks=%d goats=%d (spawned)\n", ducks0, goats0);
+        check(ducks0 == 2, "two adult ducks spawn from the creature menu kind");
+        check(goats0 == 2, "two adult goats spawn from the creature menu kind");
+
+        // Gestation (14 s / 16 s on the farm clock) → babies inside a minute.
+        for (int i = 0; i < 1200; ++i) be->advance(0.05f); // 60 sim seconds
+        bool duckKid = juvenileKind(DUCK);
+        bool goatKid = juvenileKind(GOAT);
+        std::printf("new animals: t=60s duckKid=%d goatKid=%d ducks=%d goats=%d\n",
+                    duckKid, goatKid, countKind(DUCK), countKind(GOAT));
+        check(duckKid, "ducklings hatched from the generic farm clock");
+        check(goatKid, "goat kids hatched from the generic farm clock");
+
+        // Grow up: maturity 150 s (duck) / 200 s (goat) — everyone adult
+        // by t=300 s, still alive past the babies' whole childhood.
+        for (int i = 0; i < 4800; ++i) be->advance(0.05f); // +240 s
+        int ducks1 = countKind(DUCK);
+        int goats1 = countKind(GOAT);
+        bool duckTeen = juvenileKind(DUCK);
+        bool goatTeen = juvenileKind(GOAT);
+        std::printf("new animals: t=300s ducks=%d goats=%d teens=%d/%d\n",
+                    ducks1, goats1, duckTeen, goatTeen);
+        check(ducks1 >= 2, "duck flock survives the whole run");
+        check(goats1 >= 2, "goat herd survives the whole run");
+        check(!duckTeen, "ducklings matured into adult ducks");
+        check(!goatTeen, "goat kids matured into adult goats");
+    }
+
+    // 18) Age V borough: a population of 12 founds the age, the guild hall
+    // is founded, and villagers quarry stone to ring the settlement with
+    // perimeter posts. Generated terrain provides the rock outcrops.
+    {
+        auto v5 = std::make_unique<Simulation>(9001ULL, 512, 96, 512, false);
+        v5->enqueueGenerateTerrain();
+        v5->drainCommands();
+        for (int i = 0; i < 4; ++i) v5->advance(0.05f);
+        // Stomp a flat civic plain around the camp: the Age V site scan
+        // needs level ground for the guild hall, while the hills outside
+        // the plain keep the rock outcrops the fence quarrying needs.
+        for (int z = 110; z <= 300; ++z) {
+            for (int x = 110; x <= 300; ++x) {
+                for (int y = 8; y < 96; ++y) {
+                    v5->setBlockImmediate(x, y, z, kAir);
+                }
+            }
+        }
+        for (int i = 0; i < 12; ++i) {
+            v5->enqueuePlaceObject(HUMAN, 200.f + (i % 4) * 10.f,
+                                   200.f + (i / 4) * 10.f, 2.f, -1);
+        }
+        v5->enqueueSpawnElement(WATER_ELEM, 300.f, 240.f, 10.f, 1.f, 5);
+        for (int i = 0; i < 6; ++i) v5->enqueueInteract(360.f + i * 6.f, 360.f);
+        v5->drainCommands();
+        auto vf = std::make_unique<FrameView>();
+        for (int i = 0; i < 30000; ++i) v5->advance(0.05f); // 1500 s
+        vf->reload(*v5);
+        int age = vf->get<int32_t>(kFrameTelemetryOffset + TEL_AGE * 4);
+        int comm = vf->get<int32_t>(kFrameTelemetryOffset + TEL_COMMUNITY * 4);
+        int guild = 0;
+        for (int i = 0; i < v5->houseTotal(); ++i) {
+            if (v5->houseStyleAt(i) == COMM_GUILD_HALL) ++guild;
+        }
+        // Perimeter posts sit on a 96u circle about the map centre; decode
+        // chunk records to world coords and count kStockBorder blocks in
+        // that annulus (stockyard borders cluster near camp, far inside).
+        long ring = 0;
+        {
+            std::vector<uint8_t> rec(8 + kChunkVolume);
+            const int chunksX = (512 + kChunkX - 1) / kChunkX;
+            const int chunksZ = (512 + kChunkZ - 1) / kChunkZ;
+            const float cxc = 255.5f, czc = 255.5f;
+            int totalChunks = v5->terrainChunkCount();
+            for (int ord = 0; ord < totalChunks; ++ord) {
+                if (v5->downloadTerrainChunks(rec.data(), ord, 1) != 1) break;
+                int cx = ord % chunksX;
+                int cz = (ord / chunksX) % chunksZ;
+                for (int idx = 0; idx < kChunkVolume; ++idx) {
+                    if (rec[8 + idx] != kStockBorder) continue;
+                    int lx = idx & (kChunkX - 1);
+                    int lz = (idx >> kChunkXShift) & (kChunkZ - 1);
+                    float wx = static_cast<float>(cx * kChunkX + lx);
+                    float wz = static_cast<float>(cz * kChunkZ + lz);
+                    float dx = wx - cxc, dz = wz - czc;
+                    float d = std::sqrt(dx * dx + dz * dz);
+                    if (d >= 88.f && d <= 104.f) ++ring;
+                }
+            }
+        }
+        std::printf("age5: age=%d community=%d guild=%d ringPosts=%ld\n",
+                    age, comm, guild, ring);
+        check(age >= 5, "population 12 founds the borough (Age V)");
+        check(guild >= 1, "Age V founded its guild hall civic building");
+        check(comm >= 4, "the settlement keeps most of its civic buildings");
+        check(ring > 0, "villagers quarry stone to ring the settlement");
+        std::vector<uint8_t> v5blob = v5->exportState();
+        auto v5back = std::make_unique<Simulation>(33ULL, 512, 96, 512, false);
+        v5back->importState(v5blob.data(), v5blob.size());
+        check(v5back->settlementAge() >= 5, "age 5 survives a save round trip");
+    }
+
+    // 19) Age VI city: sixteen people across three camps (a barn, eight
+    // ground stockpiles) found the age, the city hall rises, and the save
+    // keeps it. Same flat-plain recipe as the Age V test — hills outside
+    // keep the quarry stones.
+    {
+        auto v6 = std::make_unique<Simulation>(4242ULL, 512, 96, 512, false);
+        v6->enqueueGenerateTerrain();
+        v6->drainCommands();
+        for (int i = 0; i < 4; ++i) v6->advance(0.05f);
+        for (int z = 110; z <= 300; ++z) {
+            for (int x = 110; x <= 300; ++x) {
+                for (int y = 8; y < 96; ++y) v6->setBlockImmediate(x, y, z, kAir);
+            }
+        }
+        // Three camps more than 14u apart — each founds its own stockpile
+        // triplet (3 × 3 = 9 ground stockpiles, past the age gate of 8).
+        for (int i = 0; i < 6; ++i) {
+            v6->enqueuePlaceObject(HUMAN, 170.f + (i % 3) * 8.f,
+                                   170.f + (i / 3) * 8.f, 2.f, -1);
+        }
+        for (int i = 0; i < 6; ++i) {
+            v6->enqueuePlaceObject(HUMAN, 240.f + (i % 3) * 8.f,
+                                   170.f + (i / 3) * 8.f, 2.f, -1);
+        }
+        for (int i = 0; i < 4; ++i) {
+            v6->enqueuePlaceObject(HUMAN, 205.f + (i % 3) * 8.f, 240.f, 2.f, -1);
+        }
+        v6->enqueueSpawnElement(WATER_ELEM, 300.f, 270.f, 10.f, 1.f, 5);
+        for (int i = 0; i < 6; ++i) {
+            v6->enqueuePlaceObject(SAPLING, 190.f + (i % 3) * 14.f,
+                                   200.f + (i / 3) * 14.f, 2.f, -1);
+        }
+        for (int i = 0; i < 6; ++i) v6->enqueueInteract(360.f + i * 6.f, 360.f);
+        v6->drainCommands();
+        auto vf6 = std::make_unique<FrameView>();
+        for (int i = 0; i < 14000; ++i) v6->advance(0.05f); // 700 s
+        vf6->reload(*v6);
+        int age6 = vf6->get<int32_t>(kFrameTelemetryOffset + TEL_AGE * 4);
+        int comm6 = vf6->get<int32_t>(kFrameTelemetryOffset + TEL_COMMUNITY * 4);
+        int city = 0;
+        for (int i = 0; i < v6->houseTotal(); ++i) {
+            if (v6->houseStyleAt(i) == COMM_CITY_HALL) ++city;
+        }
+        int barns6 = vf6->get<int32_t>(168);
+        int spiles6 = vf6->get<int32_t>(180);
+        std::printf("age6: age=%d community=%d city=%d barns=%d spiles=%d\n",
+                    age6, comm6, city, barns6, spiles6);
+        check(age6 >= 6, "barn + 8 stockpiles + 16 people founds Age VI");
+        check(city >= 1, "Age VI founded its city hall civic building");
+        check(comm6 >= 5, "the city keeps its civic buildings");
+        std::vector<uint8_t> v6blob = v6->exportState();
+        auto v6back = std::make_unique<Simulation>(44ULL, 512, 96, 512, false);
+        v6back->importState(v6blob.data(), v6blob.size());
+        check(v6back->settlementAge() >= 6, "age 6 survives a save round trip");
     }
 
     if (failures == 0) {

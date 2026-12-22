@@ -10,23 +10,29 @@ constexpr int kStageTrunk[6] = {4, 12, 22, 36, 54, 74};
 constexpr float kStageSeconds[5] = {4.f, 6.f, 8.f, 12.f, 16.f};
 // Per-age house build costs [level-1][phase]. Age 1 is a cheap first hut so
 // the opening discovery stays reachable; later ages trade up in stone and ore.
-constexpr int kHouseReqWood[4][5] = {
+constexpr int kHouseReqWood[6][5] = {
     {0,  8, 16, 22,  0},   // L1 Dawn hut
     {0, 14, 30, 46, 54},   // L2 Settlement (original cost table)
     {0, 16, 34, 50, 58},   // L3 Forge
     {0, 18, 38, 56, 64},   // L4 Legacy hall
+    {0, 22, 44, 64, 74},   // L5 Borough manor
+    {0, 26, 50, 72, 84},   // L6 City hall residence
 };
-constexpr int kHouseReqRock[4][5] = {
+constexpr int kHouseReqRock[6][5] = {
     {6,  6,  6,  6,  0},
     {10, 10, 10, 10, 16},
     {12, 12, 14, 14, 20},
     {14, 14, 16, 16, 24},
+    {16, 16, 18, 18, 28},
+    {18, 18, 20, 20, 32},
 };
-constexpr int kHouseReqOre[4][5] = {
+constexpr int kHouseReqOre[6][5] = {
     {0, 0, 0, 0,  0},
     {0, 0, 0, 0,  6},
     {0, 0, 0, 4, 10},
     {0, 0, 4, 8, 14},
+    {0, 0, 4, 10, 18},
+    {0, 4, 6, 12, 22},
 };
 
 // --- Community buildings ---------------------------------------------------
@@ -54,7 +60,7 @@ struct HouseModel {
     bool oreInlay;      // ore corner inlays (+ ore roof cap)
     bool secondChimney; // twin chimneys on the Legacy hall
 };
-constexpr HouseModel kHouseModels[4] = {
+constexpr HouseModel kHouseModels[6] = {
     // L1 Dawn: humble plank hut, low roof, no ornament.
     {kHutWall, kHutRoof, kWoodDark, kWoodDark, 4, 3, false, false, false, false},
     // L2 Settlement: the original detailed house (timber frame, chimney).
@@ -63,6 +69,10 @@ constexpr HouseModel kHouseModels[4] = {
     {kKeepStone, kKeepRoof, kWoodDark, kKeepStone, 5, 7, true, true, true, false},
     // L4 Legacy hall: tall stone keep, ore trim + roof cap, twin chimneys.
     {kKeepStone, kKeepRoof, kOre, kKeepStone, 6, 8, true, true, true, true},
+    // L5 Borough manor: dark-stone walls, sandstone dressings, taller still.
+    {kStoneDark, kKeepRoof, kSandstone, kKeepStone, 7, 9, true, true, true, true},
+    // L6 City residence: ore-crowned keep, the grandest of the row.
+    {kKeepStone, kKeepRoof, kOre, kOre, 8, 10, true, true, true, true},
 };
 static_assert(sizeof(kHouseModels) / sizeof(kHouseModels[0]) == kAgeCount,
               "one house model per settlement age");
@@ -1888,6 +1898,8 @@ void Simulation::buildCommunityPhase(int hIdx) {
         case COMM_MARKET_HALL: stampMarketHall(bx, baseY, bz, phase); break;
         case COMM_TOWNHOUSE:   stampTownhouse(bx, baseY, bz, phase);   break;
         case COMM_CASTLE:      stampCastle(bx, baseY, bz, phase);      break;
+        case COMM_GUILD_HALL:  stampGuildHall(bx, baseY, bz, phase);   break;
+        case COMM_CITY_HALL:   stampCityHall(bx, baseY, bz, phase);    break;
         default: return;
     }
     awardXp(40);
@@ -2442,6 +2454,283 @@ void Simulation::stampCastle(int bx, int baseY, int bz, int phase) {
         put(bx, baseY + 13, bz, kWood);     // flag pole
         put(bx + 1, baseY + 13, bz, kStockBorder);
         put(bx + 1, baseY + 12, bz, kStockBorder);
+    }
+}
+
+// --- Age V: Guild Hall — half-timbered guild house with charter dais ------
+void Simulation::stampGuildHall(int bx, int baseY, int bz, int phase) {
+    const int half = kCommunityHalf;
+    const int wallH = 6;
+    const int sy = world_.sizeY();
+    auto put = [&](int x, int y, int z, uint8_t type) {
+        if (y > 0 && y < sy - 1) setBlockTracked(x, y, z, type);
+    };
+    if (phase == 0) {
+        // Stone pad, dark-timber floor, front step.
+        for (int dz = -half; dz <= half; ++dz) {
+            for (int dx = -half; dx <= half; ++dx) {
+                int x = bx + dx, z = bz + dz;
+                int g = world_.surfaceY(x, z);
+                if (g < 0) g = baseY - 1;
+                for (int y = g + 1; y < baseY; ++y) put(x, y, z, kRock);
+                bool edge = (std::abs(dx) == half || std::abs(dz) == half);
+                put(x, baseY, z, edge ? kStoneDark : kWoodDark);
+            }
+        }
+        for (int dx = -2; dx <= 2; ++dx) put(bx + dx, baseY, bz + half + 1, kKeepStone);
+    } else if (phase == 1) {
+        // Heavy corner posts + mid posts, ring beam, cross ties.
+        static constexpr int kPosts[12][2] = {
+            {-half, -half}, {half, -half}, {-half, half}, {half, half},
+            {-half, 0}, {half, 0}, {0, -half}, {0, half},
+            {-3, -half}, {3, -half}, {-3, half}, {3, half}
+        };
+        for (int p = 0; p < 12; ++p) {
+            for (int dy = 1; dy <= wallH; ++dy) {
+                put(bx + kPosts[p][0], baseY + dy, bz + kPosts[p][1], kWoodDark);
+            }
+        }
+        for (int d = -half; d <= half; ++d) {
+            put(bx + d, baseY + wallH, bz - half, kWoodDark);
+            put(bx + d, baseY + wallH, bz + half, kWoodDark);
+            put(bx - half, baseY + wallH, bz + d, kWoodDark);
+            put(bx + half, baseY + wallH, bz + d, kWoodDark);
+        }
+        for (int t = -3; t <= 3; t += 3) {
+            for (int d = -half + 1; d < half; ++d) {
+                put(bx + d, baseY + wallH, bz + t, kWood);
+            }
+        }
+    } else if (phase == 2) {
+        // Half-timbered walls (plank infill between the dark frame), the
+        // guild charter dais at the back, and long meeting tables.
+        for (int dz = -half; dz <= half; ++dz) {
+            for (int dx = -half; dx <= half; ++dx) {
+                bool edge = (std::abs(dx) == half || std::abs(dz) == half);
+                if (!edge) continue;
+                bool corner = (std::abs(dx) == half && std::abs(dz) == half);
+                if (corner) continue;
+                bool doorway = (dz == half && dx >= -2 && dx <= 2);
+                bool window = (std::abs(dx) == half && std::abs(dz) == 3) ||
+                              (dz == -half && std::abs(dx) == 3);
+                bool frame = (dx == -3 || dx == 3 || dz == -3 || dz == 3) &&
+                             std::abs(dx) < half && std::abs(dz) < half;
+                for (int dy = 1; dy <= wallH - 1; ++dy) {
+                    if (doorway && dy <= 4) continue;
+                    uint8_t mat = kHutWall;
+                    if (frame && dy > 1) mat = kWoodDark;
+                    if (window && (dy == 2 || dy == 3)) mat = kKeepRoof;
+                    put(bx + dx, baseY + dy, bz + dz, mat);
+                }
+            }
+        }
+        // Charter dais: raised stone platform with the guild seal.
+        for (int dx = -3; dx <= 3; ++dx) {
+            for (int dz = -half + 1; dz <= -half + 3; ++dz) {
+                put(bx + dx, baseY + 1, bz + dz, kKeepStone);
+            }
+        }
+        put(bx, baseY + 2, bz - half + 2, kOre); // guild seal
+        put(bx - 3, baseY + 2, bz - half + 2, kStockBorder);
+        put(bx + 3, baseY + 2, bz - half + 2, kStockBorder);
+        // Two long meeting tables with benches.
+        for (int t = -3; t <= 3; ++t) {
+            put(bx - 3, baseY + 1, bz + t + 1, kWoodDark);
+            put(bx + 3, baseY + 1, bz + t + 1, kWoodDark);
+            put(bx - 5, baseY + 1, bz + t + 1, kHutWall);
+            put(bx + 5, baseY + 1, bz + t + 1, kHutWall);
+        }
+        for (int t = -2; t <= 2; t += 2) {
+            put(bx - 3, baseY + 2, bz + t + 1, kStockFood);
+            put(bx + 3, baseY + 2, bz + t + 1, kStockFood);
+        }
+    } else if (phase == 3) {
+        // Slate gable roof: prism stepping in along X, ridge along Z.
+        const int roofBase = baseY + wallH + 1;
+        for (int layer = 0; layer < 4; ++layer) {
+            int lip = half + 1 - layer * 2;
+            for (int dz = -half - 1; dz <= half + 1; ++dz) {
+                for (int dx = -lip; dx <= lip; ++dx) {
+                    bool edge = (std::abs(dx) == lip);
+                    uint8_t mat = (edge && layer == 0) ? kStoneDark : kKeepRoof;
+                    put(bx + dx, roofBase + layer, bz + dz, mat);
+                }
+            }
+        }
+        for (int dz = -half - 1; dz <= half + 1; ++dz) {
+            put(bx, roofBase + 4, bz + dz, kKeepRoof);
+        }
+        for (int layer = 0; layer < 4; ++layer) {
+            int lip = half + 1 - layer * 2;
+            int y = roofBase + layer;
+            for (int end = -1; end <= 1; end += 2) {
+                for (int dx = -lip; dx <= lip; ++dx) {
+                    uint8_t mat = (layer == 0 && std::abs(dx) == lip)
+                                      ? kStoneDark : kHutWall;
+                    if (layer >= 1 && layer <= 2 && dx == 0) mat = kKeepRoof;
+                    put(bx + dx, y, bz + end * half, mat);
+                }
+            }
+        }
+    } else {
+        // Finish: door surround, guild banner, chimney, lanterns.
+        for (int dy = 1; dy <= 4; ++dy) {
+            put(bx - 3, baseY + dy, bz + half, kWoodDark);
+            put(bx + 3, baseY + dy, bz + half, kWoodDark);
+        }
+        for (int dx = -3; dx <= 3; ++dx) put(bx + dx, baseY + 5, bz + half, kWoodDark);
+        for (int dx = -4; dx <= 4; ++dx) put(bx + dx, baseY + 6, bz + half + 1, kKeepRoof);
+        const int chTop = wallH + 8;
+        for (int dy = wallH; dy <= chTop; ++dy) {
+            put(bx - 3, baseY + dy, bz - 3, dy == chTop ? kStoneDark : kKeepStone);
+        }
+        put(bx - 3, baseY + chTop + 1, bz - 3, kEmber);
+        put(bx, baseY + 6, bz + half + 1, kStockBorder); // guild banner
+        put(bx, baseY + 5, bz + half + 1, kStockBorder);
+        put(bx - 4, baseY + 4, bz + half, kEmber);       // door lanterns
+        put(bx + 4, baseY + 4, bz + half, kEmber);
+    }
+}
+
+// --- Age VI: City Hall — plaza civic building with clock-tower cupola ------
+void Simulation::stampCityHall(int bx, int baseY, int bz, int phase) {
+    const int half = kCommunityHalf;
+    const int wallH = 7;
+    const int sy = world_.sizeY();
+    auto put = [&](int x, int y, int z, uint8_t type) {
+        if (y > 0 && y < sy - 1) setBlockTracked(x, y, z, type);
+    };
+    if (phase == 0) {
+        // Broad plaza apron: paved centre, stone rim, front steps.
+        for (int dz = -half - 1; dz <= half + 1; ++dz) {
+            for (int dx = -half - 1; dx <= half + 1; ++dx) {
+                int x = bx + dx, z = bz + dz;
+                int g = world_.surfaceY(x, z);
+                if (g < 0) g = baseY - 1;
+                for (int y = g + 1; y < baseY; ++y) put(x, y, z, kRock);
+                bool outer = (std::abs(dx) == half + 1 || std::abs(dz) == half + 1);
+                bool edge = (std::abs(dx) == half || std::abs(dz) == half);
+                put(x, baseY, z, outer ? kStoneDark : (edge ? kStone : kPlaza));
+            }
+        }
+        for (int dx = -3; dx <= 3; ++dx) put(bx + dx, baseY, bz + half + 2, kKeepStone);
+    } else if (phase == 1) {
+        // Stone pilasters at corners and midpoints, ring beam on top.
+        static constexpr int kPiers[8][2] = {
+            {-half, -half}, {half, -half}, {-half, half}, {half, half},
+            {0, -half}, {0, half}, {-half, 0}, {half, 0}
+        };
+        for (int p = 0; p < 8; ++p) {
+            for (int dy = 1; dy <= wallH; ++dy) {
+                put(bx + kPiers[p][0], baseY + dy, bz + kPiers[p][1], kKeepStone);
+            }
+        }
+        for (int d = -half; d <= half; ++d) {
+            put(bx + d, baseY + wallH, bz - half, kStoneDark);
+            put(bx + d, baseY + wallH, bz + half, kStoneDark);
+            put(bx - half, baseY + wallH, bz + d, kStoneDark);
+            put(bx + half, baseY + wallH, bz + d, kStoneDark);
+        }
+        for (int t = -3; t <= 3; t += 3) {
+            for (int d = -half + 1; d < half; ++d) {
+                put(bx + d, baseY + wallH, bz + t, kKeepStone);
+            }
+        }
+    } else if (phase == 2) {
+        // Keep-stone walls, tall windows, arched doorway; interior dais and
+        // counters for the civic business of a city.
+        for (int dz = -half; dz <= half; ++dz) {
+            for (int dx = -half; dx <= half; ++dx) {
+                bool edge = (std::abs(dx) == half || std::abs(dz) == half);
+                if (!edge) continue;
+                bool corner = (std::abs(dx) == half && std::abs(dz) == half);
+                if (corner) continue;
+                bool doorway = (dz == half && dx >= -2 && dx <= 2);
+                bool window = (std::abs(dx) == half && std::abs(dz) == 3) ||
+                              (dz == -half && std::abs(dx) == 3);
+                for (int dy = 1; dy <= wallH - 1; ++dy) {
+                    if (doorway && dy <= 5) continue;
+                    uint8_t mat = kKeepStone;
+                    if (window && (dy == 2 || dy == 3 || dy == 4)) mat = kKeepRoof;
+                    if (dy == wallH - 1) mat = kStoneDark;
+                    put(bx + dx, baseY + dy, bz + dz, mat);
+                }
+            }
+        }
+        // Civic dais + service counters.
+        for (int dx = -4; dx <= 4; ++dx) {
+            for (int dz = -half + 1; dz <= -half + 2; ++dz) {
+                put(bx + dx, baseY + 1, bz + dz, kStoneDark);
+            }
+        }
+        put(bx, baseY + 2, bz - half + 1, kOre); // city seal
+        for (int dx = -4; dx <= 4; dx += 2) {
+            put(bx + dx, baseY + 1, bz - 2, kStockpile);
+            put(bx + dx, baseY + 2, bz - 2, kStockFood);
+        }
+    } else if (phase == 3) {
+        // Tiered keep roof + central clock-tower stack rising from the ridge.
+        const int roofBase = baseY + wallH + 1;
+        for (int layer = 0; layer < 4; ++layer) {
+            int lip = half + 1 - layer * 2;
+            for (int dz = -half - 1; dz <= half + 1; ++dz) {
+                for (int dx = -lip; dx <= lip; ++dx) {
+                    bool edge = (std::abs(dx) == lip);
+                    uint8_t mat = (edge && layer == 0) ? kOre : kKeepRoof;
+                    put(bx + dx, roofBase + layer, bz + dz, mat);
+                }
+            }
+        }
+        for (int dz = -3; dz <= 3; ++dz) {
+            put(bx, roofBase + 4, bz + dz, kKeepRoof);
+        }
+        // Clock tower: 3×3 keep-stone shaft with ore cornice.
+        for (int dy = 5; dy <= 9; ++dy) {
+            for (int dx = -1; dx <= 1; ++dx) {
+                for (int dz = -1; dz <= 1; ++dz) {
+                    bool shell = (dx == 0 || dz == 0 || dy == 9);
+                    if (!shell) continue;
+                    put(bx + dx, roofBase + dy, bz + dz, kKeepStone);
+                }
+            }
+        }
+        for (int dx = -1; dx <= 1; ++dx) {
+            for (int dz = -1; dz <= 1; ++dz) {
+                put(bx + dx, roofBase + 10, bz + dz, kOre); // cornice
+            }
+        }
+        // Gable faces over the end walls.
+        for (int layer = 0; layer < 4; ++layer) {
+            int lip = half + 1 - layer * 2;
+            int y = roofBase + layer;
+            for (int end = -1; end <= 1; end += 2) {
+                for (int dx = -lip; dx <= lip; ++dx) {
+                    uint8_t mat = (layer == 0 && std::abs(dx) == lip)
+                                      ? kOre : kKeepStone;
+                    put(bx + dx, y, bz + end * half, mat);
+                }
+            }
+        }
+    } else {
+        // Finish: clock face, spire, plaza braziers, door lanterns.
+        const int roofBase = baseY + wallH + 1;
+        put(bx, roofBase + 8, bz + 2, kStockBorder); // clock face
+        put(bx, roofBase + 7, bz + 2, kStockBorder);
+        put(bx, roofBase + 11, bz, kKeepRoof);       // spire
+        put(bx, roofBase + 12, bz, kStockBorder);    // pennant
+        for (int dy = 1; dy <= 5; ++dy) {
+            put(bx - 3, baseY + dy, bz + half, kStoneDark);
+            put(bx + 3, baseY + dy, bz + half, kStoneDark);
+        }
+        for (int dx = -3; dx <= 3; ++dx) put(bx + dx, baseY + 6, bz + half, kOre);
+        // Plaza braziers on stone posts at the front corners of the apron.
+        for (int s = -1; s <= 1; s += 2) {
+            put(bx + s * 8, baseY + 1, bz + half + 1, kKeepStone);
+            put(bx + s * 8, baseY + 2, bz + half + 1, kKeepStone);
+            put(bx + s * 8, baseY + 3, bz + half + 1, kEmber);
+        }
+        put(bx - 4, baseY + 4, bz + half, kEmber); // door lanterns
+        put(bx + 4, baseY + 4, bz + half, kEmber);
     }
 }
 
@@ -3450,6 +3739,8 @@ void Simulation::rebuildSpatialGrids() {
     chickenGrid_->clear();
     cowGrid_->clear();
     pigGrid_->clear();
+    duckGrid_->clear();
+    goatGrid_->clear();
     eggGrid_->clear();
     for (int k = 0; k < ANIMAL_KIND_COUNT; ++k) {
         herdCX_[k] = 0.f; herdCZ_[k] = 0.f; herdCount_[k] = 0;
@@ -3481,6 +3772,8 @@ void Simulation::rebuildSpatialGrids() {
         if (kind == CHICKEN) chickenGrid_->add(anX_[i], anZ_[i], i);
         else if (kind == COW) cowGrid_->add(anX_[i], anZ_[i], i);
         else if (kind == PIG) pigGrid_->add(anX_[i], anZ_[i], i);
+        else if (kind == DUCK) duckGrid_->add(anX_[i], anZ_[i], i);
+        else if (kind == GOAT) goatGrid_->add(anX_[i], anZ_[i], i);
         herdCX_[kind] += anX_[i];
         herdCZ_[kind] += anZ_[i];
         herdCount_[kind]++;
@@ -3776,7 +4069,12 @@ void Simulation::updateVillager(int i, float dt, float centerX, float centerZ,
     stateTimer -= dt;
     if (gatherTimer > 0.f) gatherTimer -= dt;
 
-    bool predatorsNearby = predatorGrid_.anyWithin(x, z, 20.f * kObjectRangeScale);
+    // Age VI sentinel: while a watchman is on duty the whole village's
+    // alarm rings wider (120u -> 160u) so people scatter before danger
+    // lands. Daytime or no watch keeps the normal radius.
+    float detectR = 20.f * kObjectRangeScale;
+    if (age_ >= 6 && watchId_ >= 0) detectR *= 4.f / 3.f;
+    bool predatorsNearby = predatorGrid_.anyWithin(x, z, detectR);
     auto carryTotal = [&]() {
         return carryWood + carryApple + carryMeat + carryRock + carryOre;
     };
@@ -3961,12 +4259,82 @@ void Simulation::updateVillager(int i, float dt, float centerX, float centerZ,
         }
     }
 
+    // 2.5) REST (Age III): wounded villagers go home and recover before
+    // taking up any more work (drink, eat and fleeing still preempt).
+    if (!handled && age_ >= 3 && health < 70.f &&
+        hunger >= kHungerCritical && thirst >= kThirstCritical) {
+        state = H_ROAM;
+        handled = true;
+        targetX = homeX;
+        targetZ = homeZ;
+        if (reached(x, z, targetX, targetZ, 3.5f)) {
+            health = std::min(100.f, health + dt * 0.9f);
+            energy = std::min(1.f, energy + dt * 0.06f);
+        }
+    }
+
+    // 2.8) PROCESSION (Age VI): while the festival runs, every adult walks
+    // to the nearest completed civic building and gathers there — the
+    // village-wide flag is set on the weekly clock (XP burst paid there).
+    if (!handled && age_ >= 6 && processionT_ > 0.f) {
+        int ci = -1;
+        float bestCD = 3.4e38f;
+        for (int h = 0; h < houseCount_; ++h) {
+            if (houseStyle_[h] == COMM_NONE || housePhase_[h] < 5) continue;
+            float d = dist2(x, z, houseX_[h] + 0.5f, houseZ_[h] + 0.5f);
+            if (d < bestCD) { bestCD = d; ci = h; }
+        }
+        if (ci >= 0) {
+            state = H_ROAM;
+            handled = true;
+            targetX = houseX_[ci] + 0.5f;
+            targetZ = houseZ_[ci] + 0.5f;
+            targetId = 3000 + ci;
+        } else {
+            processionT_ = 0.f; // no completed civic building — cancel
+        }
+    }
+
+    // 2.6) NIGHT REST (Age IV): after dark, housed villagers sleep at
+    // home and recharge — the village keeps night hours for the watch.
+    // Survivors' needs and fleeing still preempt; once charged (>= 0.95)
+    // they may resume work for the rest of the night.
+    if (!handled && age_ >= 4 && nightFactor(timeOfDay_) > 0.45f &&
+        viHouse_[i] >= 0 && viHouse_[i] < houseCount_ &&
+        housePhase_[viHouse_[i]] >= 5 && watchId_ != myId &&
+        energy < 0.95f) {
+        state = H_ROAM;
+        handled = true;
+        targetX = homeX;
+        targetZ = homeZ;
+        if (reached(x, z, targetX, targetZ, 3.5f)) {
+            energy = std::min(1.f, energy + dt * 0.06f);
+        }
+    }
+
+    // 2.7) WATCH (Age IV): the on-duty watchman patrols the settlement
+    // centre all night instead of working or sleeping (duty set in
+    // tickOnce; released there at dawn or when he runs out of juice).
+    if (!handled && age_ >= 4 && nightFactor(timeOfDay_) > 0.45f &&
+        watchId_ == myId) {
+        bool freshPatrol = state != H_ROAM;
+        state = H_ROAM;
+        handled = true;
+        if (freshPatrol || !moving || reached(x, z, targetX, targetZ, 0.7f) ||
+            stateTimer <= 0.f) {
+            pickWander(rng, centerX, centerZ, 16.f, 0.30f, 0.90f,
+                       targetX, targetZ);
+            stateTimer = 2.5f + rng.nextFloat() * 3.f;
+        }
+    }
+
     // 3) DEPOSIT_RESOURCES: haul full/surplus carry to Barn then stockpile.
     if (!handled) {
         // Humans mid-run to a house keep their load: diverting them back to a
         // stockpile whenever the village wood reserve is full starves house
-        // construction of the wood they just picked up.
-        bool houseBound = state == H_BUILD_HOUSE;
+        // construction of the wood they just picked up. Fence posts keep
+        // their quarried stone for the perimeter the same way.
+        bool houseBound = state == H_BUILD_HOUSE || state == H_FENCE;
         bool carryFull = carryTotal() >= kCarryCapacity;
         bool carrySurplus = ((carryApple + carryMeat) > 0 && hunger >= kHungerSatisfied) ||
                             (carryWood > 0 && totalStoredWood() >= kWoodReserveTarget);
@@ -4015,7 +4383,12 @@ void Simulation::updateVillager(int i, float dt, float centerX, float centerZ,
                            (carryRock > 0 && totalStoredRock() > 0) ||
                            (carryOre > 0 && totalStoredOre() > 0) ||
                            ((carryApple + carryMeat) > 0 && hunger >= kHungerSatisfied);
-            if (!handled && findFreeStorage(x, z, surplus, sb, si, stx, stz)) {
+            // Age IV barn-first: once a barn stands, wood surplus fills the
+            // roomy barn (cap 120) before the fenced yards; other surplus
+            // still prefers the yards.
+            bool preferStock = surplus && !(age_ >= 4 && barnCount_ > 0 &&
+                                            carryWood > 0);
+            if (!handled && findFreeStorage(x, z, preferStock, sb, si, stx, stz)) {
                 state = H_DEPOSIT;
                 handled = true;
                 targetX = stx;
@@ -4233,6 +4606,20 @@ void Simulation::updateVillager(int i, float dt, float centerX, float centerZ,
                         treeGrid_.count() > 0;
         if (needWood) {
             int ri = treeGrid_.nearest(x, z, 3.4e38f);
+            if (age_ >= 3) {
+                // Forge-age efficiency: prefer sheltered trees near the
+                // settlement (short hauls) over whatever lies closest to a
+                // villager who has wandered out to the far treeline.
+                int near = -1;
+                float bestD = 3.4e38f;
+                treeGrid_.forEachWithin(centerX, centerZ, 40.f,
+                                        [&](float tx, float tz, int idx) {
+                    if (idx < 0 || idx >= reCount_ || !reAlive_[idx]) return;
+                    float d = dist2(x, z, reX_[idx], reZ_[idx]);
+                    if (d < bestD) { bestD = d; near = idx; }
+                });
+                if (near >= 0) ri = near;
+            }
             if (ri >= 0 && ri < reCount_ && reAlive_[ri]) {
                 state = H_GATHER_WOOD;
                 handled = true;
@@ -4257,6 +4644,158 @@ void Simulation::updateVillager(int i, float dt, float centerX, float centerZ,
                             targetZ = stz;
                             targetId = sb ? (kMaxStockpiles + si) : si;
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    // 5b) STOCK_PANTRY (Age II): provision an under-filled house pantry —
+    // load four food (yard surplus first, else harvest a berry bush) and
+    // deliver them. Survival still preempts: EAT takes the load if the
+    // villager starves mid-errand. Daylight only — nights belong to the
+    // roam/rest/watch block.
+    if (!handled && age_ >= 2 && hunger >= 60.f &&
+        nightFactor(timeOfDay_) < 0.45f &&
+        (carryApple + carryMeat == 0 || state == H_STOCK_PANTRY)) {
+        if (carryApple + carryMeat >= 4) {
+            // Leg B: deliver the full load to the neediest pantry.
+            int hi = -1;
+            float bestHD = 3.4e38f;
+            for (int h = 0; h < houseCount_; ++h) {
+                if (housePhase_[h] < 5) continue;
+                if (houseFood_[h] >= kHouseFoodCapacity) continue;
+                float d = dist2(x, z, houseX_[h] + 0.5f, houseZ_[h] + 0.5f);
+                if (d < bestHD) { bestHD = d; hi = h; }
+            }
+            if (hi >= 0) {
+                state = H_STOCK_PANTRY;
+                handled = true;
+                targetX = houseX_[hi] + 0.5f;
+                targetZ = houseZ_[hi] + 0.5f;
+                targetId = 3000 + hi;
+                if (reached(x, z, targetX, targetZ, 4.5f)) {
+                    int room = kHouseFoodCapacity - houseFood_[hi];
+                    int take = std::min(room, carryApple + carryMeat);
+                    int ta = std::min(carryApple, take);
+                    carryApple -= ta;
+                    carryMeat -= (take - ta);
+                    houseFood_[hi] += take;
+                    if (carryTotal() == 0) state = H_ROAM;
+                }
+            } else {
+                state = H_ROAM; // pantries all full — let deposit re-home it
+            }
+        } else {
+            // Leg A: fill the carry to four — yard surplus, else berries.
+            bool pantryLow = false;
+            for (int h = 0; h < houseCount_ && !pantryLow; ++h) {
+                pantryLow = housePhase_[h] >= 5 &&
+                            houseFood_[h] < kHouseFoodCapacity / 2;
+            }
+            bool loading = state == H_STOCK_PANTRY;
+            if (pantryLow || loading) {
+                bool sb = false;
+                int si = -1;
+                float stx = 0.f, stz = 0.f;
+                bool yardFood = findFoodStorage(x, z, sb, si, stx, stz) &&
+                                (sb ? barnFood_[si] : spileFood_[si]) >= 8;
+                if (yardFood && !loading) {
+                    state = H_STOCK_PANTRY;
+                    handled = true;
+                    targetX = stx;
+                    targetZ = stz;
+                    targetId = sb ? (kMaxStockpiles + si) : si;
+                    if (reached(x, z, targetX, targetZ, 4.5f)) {
+                        carryApple += 4;
+                        if (sb) barnFood_[si] -= 4;
+                        else spileFood_[si] -= 4;
+                    }
+                } else {
+                    int ri = foodGrid_.count() > 0
+                                 ? foodGrid_.nearest(x, z, 3.4e38f) : -1;
+                    if (ri >= 0 && ri < reCount_ && reAlive_[ri]) {
+                        state = H_STOCK_PANTRY;
+                        handled = true;
+                        targetX = reX_[ri];
+                        targetZ = reZ_[ri];
+                        targetId = ri;
+                        if (reached(x, z, targetX, targetZ, 13.2f) &&
+                            gatherTimer <= 0.f && carryApple + carryMeat < 4) {
+                            harvestResource(ri, reKind_[ri], x, z);
+                            ++carryApple;
+                            gatherTimer = 0.8f;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 5c) TEND_FIELD (Age II): while fed with no hauling work, walk out to
+    // a registered regrow plot inside the home range and triple its clock
+    // for a short stint (worn pasture recovers visibly faster). Uses
+    // gatherTimer as the between-stints cooldown so villagers still roam,
+    // mate and rest normally. Daylight only.
+    if (!handled && age_ >= 2 && hunger >= 55.f && gatherTimer <= 0.f &&
+        nightFactor(timeOfDay_) < 0.45f && grassRegrowCount_ > 0) {
+        int gj = -1;
+        float bestD = (state == H_TEND_FIELD) ? 10.f * 10.f : 44.f * 44.f;
+        for (int g = 0; g < grassRegrowCount_; ++g) {
+            float d = dist2(x, z, grX_[g] + 0.5f, grZ_[g] + 0.5f);
+            if (d < bestD) { bestD = d; gj = g; }
+        }
+        if (gj >= 0 || state == H_TEND_FIELD) {
+            bool wasTending = state == H_TEND_FIELD;
+            state = H_TEND_FIELD;
+            handled = true;
+            if (!wasTending) stateTimer = 8.f;
+            if (gj >= 0) {
+                targetX = grX_[gj] + 0.5f;
+                targetZ = grZ_[gj] + 0.5f;
+            }
+            if (reached(x, z, targetX, targetZ, 4.5f)) {
+                for (int g = 0; g < grassRegrowCount_; ++g) {
+                    if (dist2(x, z, grX_[g] + 0.5f, grZ_[g] + 0.5f) < 6.f * 6.f) {
+                        grTimer_[g] -= dt * 3.f;
+                    }
+                }
+                hunger = std::min(100.f, hunger + dt * 1.2f);
+            }
+            if (stateTimer <= 0.f) {
+                state = H_ROAM;
+                stateTimer = 3.f;
+                gatherTimer = 7.f;
+            }
+        }
+    }
+
+    // 5d) BANK_ORE (Age III): keep a working ore reserve flowing without
+    // waiting for a house order — mine a node and hand the load straight
+    // to H_DEPOSIT's continuation. Daylight only.
+    if (!handled && age_ >= 3 && carryTotal() == 0 && hunger >= 50.f &&
+        nightFactor(timeOfDay_) < 0.45f && totalStoredOre() < 8) {
+        int ri = findNearestRockNode(x, z, ORE);
+        if (ri >= 0) {
+            state = H_GATHER_ORE;
+            handled = true;
+            targetX = reX_[ri];
+            targetZ = reZ_[ri];
+            targetId = ri;
+            if (reached(x, z, targetX, targetZ, 16.f) &&
+                gatherTimer <= 0.f && carryTotal() < kCarryCapacity) {
+                harvestResource(ri, ORE, x, z);
+                if (carryTotal() < kCarryCapacity) ++carryOre;
+                gatherTimer = 1.25f;
+                if (carryOre > 0) {
+                    bool sb = false;
+                    int si = -1;
+                    float stx = 0.f, stz = 0.f;
+                    if (findFreeStorage(x, z, false, sb, si, stx, stz)) {
+                        state = H_DEPOSIT;
+                        targetX = stx;
+                        targetZ = stz;
+                        targetId = sb ? (kMaxStockpiles + si) : si;
                     }
                 }
             }
@@ -4315,6 +4854,124 @@ void Simulation::updateVillager(int i, float dt, float centerX, float centerZ,
         }
     }
 
+    // 6.5) FEAST (Age IV): one adult answers the weekly call, walks to the
+    // dining hall and eats from its pantry (+15 village XP).
+    if (!handled && feastActive_ && age_ >= 4 &&
+        (feastClaimId_ < 0 || feastClaimId_ == myId)) {
+        int hi = -1;
+        float bestHD = 3.4e38f;
+        for (int h = 0; h < houseCount_; ++h) {
+            if (houseStyle_[h] != COMM_DINING_HALL || housePhase_[h] < 5) continue;
+            float d = dist2(x, z, houseX_[h] + 0.5f, houseZ_[h] + 0.5f);
+            if (d < bestHD) { bestHD = d; hi = h; }
+        }
+        if (hi >= 0) {
+            if (feastClaimId_ < 0) feastClaimId_ = myId;
+            state = H_ROAM;
+            handled = true;
+            targetX = houseX_[hi] + 0.5f;
+            targetZ = houseZ_[hi] + 0.5f;
+            targetId = 3000 + hi;
+            if (reached(x, z, targetX, targetZ, 5.0f)) {
+                // Eat from the hall's own pantry first, else any larder.
+                if (houseFood_[hi] > 0) {
+                    --houseFood_[hi];
+                } else {
+                    bool sb = false;
+                    int si = -1;
+                    float stx = 0.f, stz = 0.f;
+                    if (findFoodStorage(x, z, sb, si, stx, stz)) {
+                        storageTakeFood(sb, si);
+                    }
+                }
+                hunger = std::min(100.f, hunger + kHumanEatAppleRestore);
+                awardXp(15);
+                feastActive_ = false;
+                feastClaimId_ = -1;
+            }
+        } else {
+            feastActive_ = false; // no hall after all — cancel the call
+        }
+    }
+
+    // 6.6) FENCE (Age V): ring the settlement with stone posts. By day a
+    // villager quarries up to four rocks and stamps the next open slot of
+    // a 28-post perimeter circle; stored rock is never touched, so house
+    // hauling keeps its reserves. Sits after mate/feast so courtship and
+    // celebrations keep priority over this long-running chore.
+    if (!handled && age_ >= 5 && hunger >= 55.f &&
+        nightFactor(timeOfDay_) < 0.45f && !fenceDone_ &&
+        (carryRock > 0 || state == H_FENCE ||
+         (carryRock == 0 && state != H_FENCE &&
+          findNearestRockNode(x, z, ROCK) >= 0))) {
+        state = H_FENCE;
+        handled = true;
+        if (carryRock > 0) {
+            // Leg B: stamp the load at the next open perimeter slot.
+            const int kSlots = 28;
+            const float fenceR = clampf(worldBounds * 0.42f, 42.f, 96.f);
+            bool found = false;
+            for (int t = 0; t < kSlots; ++t) {
+                int n = fenceNext_ % kSlots;
+                float ang = static_cast<float>(n) * (6.2831855f / kSlots);
+                int px = static_cast<int>(
+                    std::floor(centerX + std::cos(ang) * fenceR));
+                int pz = static_cast<int>(
+                    std::floor(centerZ + std::sin(ang) * fenceR));
+                if (px < 2 || pz < 2 || px >= world_.sizeX() - 2 ||
+                    pz >= world_.sizeZ() - 2 || isWaterColumn(px, pz)) {
+                    fenceNext_ = n + 1; // unbuildable slot — skip it
+                    continue;
+                }
+                int g = world_.surfaceY(px, pz);
+                if (g < 0 || g + 1 >= world_.sizeY() - 1) {
+                    fenceNext_ = n + 1;
+                    continue;
+                }
+                uint8_t at = world_.getBlockId(px, g + 1, pz);
+                if (at == kStockBorder) {
+                    fenceNext_ = n + 1; // already posted
+                    continue;
+                }
+                if (at != kAir) {
+                    fenceNext_ = n + 1; // slot occupied — skip
+                    continue;
+                }
+                found = true;
+                targetX = px + 0.5f;
+                targetZ = pz + 0.5f;
+                targetId = -1;
+                if (reached(x, z, targetX, targetZ, 3.0f)) {
+                    setBlockTracked(px, g + 1, pz, kStockBorder);
+                    --carryRock;
+                    fenceNext_ = n + 1;
+                }
+                break;
+            }
+            if (!found) {
+                // Every slot posted (or blocked) — the ring is complete.
+                fenceDone_ = true;
+                state = H_ROAM;
+            }
+        } else {
+            // Leg A: quarry up to four rocks from the nearest node.
+            int ri = findNearestRockNode(x, z, ROCK);
+            if (ri >= 0) {
+                targetX = reX_[ri];
+                targetZ = reZ_[ri];
+                targetId = ri;
+                if (reached(x, z, targetX, targetZ, 16.f) &&
+                    gatherTimer <= 0.f && carryRock < 4) {
+                    harvestResource(ri, ROCK, x, z);
+                    if (carryRock < 4) ++carryRock;
+                    gatherTimer = 1.25f;
+                }
+            } else {
+                state = H_ROAM; // no stone left to quarry
+            }
+        }
+    }
+
     // 7) ROAM: fallback wander around the settlement / rest at home.
     if (!handled) {
         state = H_ROAM;
@@ -4325,6 +4982,10 @@ void Simulation::updateVillager(int i, float dt, float centerX, float centerZ,
         if (restAtHome) {
             targetX = homeX;
             targetZ = homeZ;
+            // Bed rest rebuilds energy — the Age IV watch needs the charge.
+            if (reached(x, z, targetX, targetZ, 3.5f)) {
+                energy = std::min(1.f, energy + dt * 0.05f);
+            }
         } else if (!moving || reached(x, z, targetX, targetZ, 0.7f) || stateTimer <= 0.f) {
             if (housed) {
                 pickWander(rng, homeX, homeZ, 30.f, 0.10f, 0.80f, targetX, targetZ);
@@ -4341,7 +5002,8 @@ void Simulation::updateVillager(int i, float dt, float centerX, float centerZ,
     else if (state == H_DRINK || state == H_EAT || state == H_DEPOSIT ||
              state == H_BUILD_BARN || state == H_BUILD_HOUSE ||
              state == H_GATHER_WOOD || state == H_GATHER_ROCK ||
-             state == H_GATHER_ORE) speed = 17.5f;
+             state == H_GATHER_ORE || state == H_TEND_FIELD ||
+             state == H_STOCK_PANTRY || state == H_FENCE) speed = 17.5f;
     else if (state == H_MATE) speed = 10.0f;
     else speed = 12.8f;
     float dx = targetX - x, dz = targetZ - z;
@@ -4793,6 +5455,81 @@ int Simulation::findPigMatePartner(int selfIdx, float x, float z, float& px, flo
         if (d < bestD) { bestD = d; best = idx; px = nx; pz = nz; }
     });
     return best;
+}
+
+int Simulation::findDuckHerdTarget(int selfIdx, float x, float z, float homeX, float homeZ,
+                                   float homeRange, bool preferWater, float& tx, float& tz,
+                                   Rng& rng) const {
+    float sumX = x, sumZ = z;
+    int count = 1;
+    duckGrid_->forEachWithin(x, z, 30.f, [&](float nx, float nz, int idx) {
+        if (idx == selfIdx || idx < 0 || idx >= anCount_) return;
+        if (anKind_[idx] != DUCK || anHealth_[idx] <= 0.f) return;
+        sumX += nx; sumZ += nz;
+        ++count;
+    });
+    float baseX = count > 1 ? sumX / static_cast<float>(count) : homeX;
+    float baseZ = count > 1 ? sumZ / static_cast<float>(count) : homeZ;
+    if (dist2(baseX, baseZ, homeX, homeZ) > homeRange * homeRange) {
+        baseX = homeX; baseZ = homeZ;
+    }
+    int sx = world_.sizeX(), sz = world_.sizeZ();
+    float reach = count > 1 ? 18.f : 16.f;
+    // First pass honours the mood (pond paddle vs grass loaf); the second
+    // accepts anything so a duck far from water still finds a target.
+    for (int pass = 0; pass < 2; ++pass) {
+        for (int attempt = 0; attempt < 8; ++attempt) {
+            float ang = rng.nextFloat() * 6.2831855f;
+            float rad = reach * (0.25f + rng.nextFloat() * 0.75f);
+            float cx = clampf(baseX + std::cos(ang) * rad, 2.f, sx - 3.f);
+            float cz = clampf(baseZ + std::sin(ang) * rad, 2.f, sz - 3.f);
+            bool water = isWaterColumn(static_cast<int>(cx), static_cast<int>(cz));
+            if (pass == 0 && water != preferWater) continue;
+            tx = cx; tz = cz;
+            return count;
+        }
+    }
+    tx = x; tz = z;
+    return count;
+}
+
+int Simulation::findGoatHerdTarget(int selfIdx, float x, float z, float homeX, float homeZ,
+                                   float homeRange, float& tx, float& tz, Rng& rng) const {
+    float sumX = x, sumZ = z;
+    int count = 1;
+    goatGrid_->forEachWithin(x, z, 36.f, [&](float nx, float nz, int idx) {
+        if (idx == selfIdx || idx < 0 || idx >= anCount_) return;
+        if (anKind_[idx] != GOAT || anHealth_[idx] <= 0.f) return;
+        sumX += nx; sumZ += nz;
+        ++count;
+    });
+    float baseX = count > 1 ? sumX / static_cast<float>(count) : homeX;
+    float baseZ = count > 1 ? sumZ / static_cast<float>(count) : homeZ;
+    if (dist2(baseX, baseZ, homeX, homeZ) > homeRange * homeRange) {
+        baseX = homeX; baseZ = homeZ;
+    }
+    int sx = world_.sizeX(), sz = world_.sizeZ();
+    float reach = count > 1 ? 24.f : 22.f;
+    // Sure-footed instinct: score every candidate by elevation and climb to
+    // the highest ledge it can find near the herd.
+    float bestScore = -3.4e38f;
+    bool found = false;
+    for (int attempt = 0; attempt < 10; ++attempt) {
+        float ang = rng.nextFloat() * 6.2831855f;
+        float rad = reach * (0.25f + rng.nextFloat() * 0.75f);
+        float cx = clampf(baseX + std::cos(ang) * rad, 2.f, sx - 3.f);
+        float cz = clampf(baseZ + std::sin(ang) * rad, 2.f, sz - 3.f);
+        if (!isWalkableLand(cx, cz)) continue;
+        int top = world_.surfaceY(static_cast<int>(cx), static_cast<int>(cz));
+        float score = static_cast<float>(top) + rng.nextFloat() * 1.5f;
+        if (score > bestScore) {
+            bestScore = score;
+            tx = cx; tz = cz;
+            found = true;
+        }
+    }
+    if (!found) { tx = homeX; tz = homeZ; }
+    return count;
 }
 
 void Simulation::updateChickenAI(int i, float dt, float centerX, float centerZ, float worldBounds) {
@@ -5613,6 +6350,508 @@ void Simulation::updatePigAI(int i, float dt, float centerX, float centerZ, floa
 }
 
 // ---------------------------------------------------------------------------
+// Ducks — pond birds. They paddle across water, dabble for food, hydrate
+// straight from the pond, and flock between shore and grass. Mating runs on
+// the generic farm clock; this brain only ticks gestation/breed cool-down
+// and drives the daily rhythm.
+// ---------------------------------------------------------------------------
+void Simulation::updateDuckAI(int i, float dt, float centerX, float centerZ, float worldBounds) {
+    if (i < 0 || i >= anCount_ || anHealth_[i] <= 0.f) return;
+    Rng rng(anRng_[i]);
+    const AnimalKindInfo& info = animalKindInfo(DUCK);
+    float x = anX_[i], z = anZ_[i], y = anY_[i];
+    float yaw = anYaw_[i], hunger = anHunger_[i], thirst = anThirst_[i], health = anHealth_[i];
+    float hopPhase = anHopPhase_[i], age = anAge_[i];
+    float gestation = anGestation_[i], breedCd = anBreedCd_[i];
+    float targetX = anTargetX_[i], targetZ = anTargetZ_[i];
+    float stateTimer = anStateTimer_[i];
+    int targetId = anTargetId_[i];
+    int state = anState_[i];
+    bool moving = anMoving_[i] != 0;
+    float homeX = anHomeX_[i], homeZ = anHomeZ_[i];
+
+    hunger = std::max(0.f, hunger - dt * kDuckHungerDecayPerSec);
+    thirst = std::max(0.f, thirst - dt * kDuckThirstDecayPerSec);
+    if (rainAt(x, z)) thirst = std::min(100.f, thirst + dt * kRainThirstRestorePerSec);
+    if (hunger <= 0.f || thirst <= 0.f) health = std::max(0.f, health - dt * 0.014f);
+    age += dt;
+    stateTimer -= dt;
+    if (breedCd > 0.f) breedCd = std::max(0.f, breedCd - dt);
+    if (gestation > 0.f) {
+        hunger = std::max(0.f, hunger - dt * 0.4f);
+        gestation -= dt;
+        if (gestation <= 0.f) {
+            gestation = 0.f;
+            anBirthReq_[i] = 1;
+            state = REST;
+            stateTimer = 3.f + rng.nextFloat() * 2.f;
+        }
+    }
+    float maturity = info.maturitySeconds;
+    float growth = maturity <= 0.f ? 1.f : clampf(age / maturity, 0.f, 1.f);
+    uint8_t stage = growth >= 0.999f ? STAGE_ADULT : STAGE_JUVENILE;
+    if (age >= info.lifespanSeconds) {
+        anHealth_[i] = 0.f;
+        anRng_[i] = rng.exportState();
+        return;
+    }
+    if (health <= 0.f) {
+        anHealth_[i] = 0.f;
+        anRng_[i] = rng.exportState();
+        return;
+    }
+
+    int threat = predatorGrid_.nearest(x, z, 72.f);
+    float threatDist = threat >= 0 ? std::sqrt(predatorGrid_.bestDist2()) : 3.4e38f;
+    bool threatActive = false;
+    if (threat >= 0) {
+        threatActive = true;
+        if (state != FLEE && state != PANIC) {
+            state = threatDist < 26.f ? PANIC : FLEE;
+            stateTimer = 2.8f + rng.nextFloat() * 2.f;
+            ++predatorFleeCount_;
+        }
+        applyFleeStep(targetX, targetZ, x, z, predatorGrid_.bestX(), predatorGrid_.bestZ(), 46.f);
+        targetId = -1;
+    } else if (state == FLEE || state == PANIC) {
+        threatActive = true;
+        if (stateTimer <= 0.f) {
+            state = ALERTED;
+            stateTimer = 2.0f + rng.nextFloat() * 1.5f;
+            targetX = x; targetZ = z;
+        }
+    } else if (state == ALERTED) {
+        threatActive = true;
+        targetX = x; targetZ = z;
+        if (stateTimer <= 0.f) {
+            state = WANDER_A;
+            stateTimer = 0.5f;
+        }
+    }
+
+    int ix = static_cast<int>(std::floor(x));
+    int iz = static_cast<int>(std::floor(z));
+    bool inWater = isWaterColumn(ix, iz);
+
+    if (!threatActive) {
+        if (state == DOZE || state == REST) {
+            if (hunger < 45.f || thirst < 40.f || stateTimer <= 0.f) {
+                state = WANDER_A;
+                stateTimer = 0.f;
+            } else {
+                targetX = x; targetZ = z;
+            }
+        }
+        if (state != DOZE && state != REST) {
+            if (inWater) {
+                // Pond life: hydrate with every paddle and dabble up weeds.
+                thirst = std::min(100.f, thirst + dt * 5.5f);
+                if (hunger < 92.f) hunger = std::min(100.f, hunger + dt * 5.f);
+                state = GRAZE;
+                if (reached(x, z, targetX, targetZ, 1.4f) || stateTimer <= 0.f) {
+                    // Paddle on while foraging; hop ashore to loaf when done.
+                    bool stayWet = !(hunger >= 94.f && thirst >= 90.f);
+                    findDuckHerdTarget(i, x, z, homeX, homeZ, info.farmRange,
+                                       stayWet, targetX, targetZ, rng);
+                    stateTimer = 3.f + rng.nextFloat() * 3.5f;
+                }
+                float nf = nightFactor(timeOfDay_);
+                if (hunger >= 78.f && thirst >= 70.f &&
+                    (nf > 0.35f || (hunger >= 94.f && rng.nextFloat() < 0.15f))) {
+                    state = nf > 0.35f ? DOZE : REST;
+                    stateTimer = 5.f + rng.nextFloat() * 5.f;
+                    targetX = x; targetZ = z;
+                }
+            } else if (thirst < 48.f || (state == DRINK && thirst < 90.f)) {
+                int shoreY = shoreGrid_.count() > 0 ? shoreGrid_.nearest(x, z, 3.4e38f) : -1;
+                if (shoreY >= 0) {
+                    state = DRINK;
+                    targetX = shoreGrid_.bestX();
+                    targetZ = shoreGrid_.bestZ();
+                    targetId = shoreY;
+                    if (reached(x, z, targetX, targetZ, 2.0f)) {
+                        if (hasAdjacentWater(targetX, targetZ, shoreY)) {
+                            thirst = std::min(100.f, thirst + dt * (kAnimalDrinkRatePerSec * 0.9f));
+                            if (thirst >= 90.f) {
+                                state = WANDER_A;
+                                stateTimer = 0.3f;
+                            }
+                        } else {
+                            shoreDirty_ = true;
+                        }
+                    }
+                } else {
+                    state = WANDER_A;
+                    stateTimer = 0.f;
+                }
+            } else if (hunger < 60.f || state == GRAZE) {
+                if (state == GRAZE && hunger >= 92.f) {
+                    state = WANDER_A;
+                    stateTimer = 0.2f;
+                } else {
+                    int top = world_.terrainTop(ix, iz);
+                    if (top >= 0 && isGrass(world_.getBlockId(ix, top, iz))) {
+                        state = GRAZE;
+                        targetX = x; targetZ = z; targetId = -1;
+                        hunger = std::min(100.f, hunger + dt * 5.5f);
+                    } else {
+                        state = GRAZE;
+                        int gx = 0, gz = 0;
+                        if (rng.nextFloat() < 0.6f && findNearbyGrassTile(x, z, 12, gx, gz)) {
+                            targetX = gx + 0.5f; targetZ = gz + 0.5f;
+                        } else {
+                            findDuckHerdTarget(i, x, z, homeX, homeZ, info.farmRange,
+                                               false, targetX, targetZ, rng);
+                        }
+                        targetId = -1;
+                    }
+                }
+            } else {
+                // Flock & loaf — occasionally the whole gaggle paddles off.
+                state = WANDER_A;
+                if (reached(x, z, targetX, targetZ, 1.6f) || stateTimer <= 0.f) {
+                    findDuckHerdTarget(i, x, z, homeX, homeZ, info.farmRange,
+                                       rng.nextFloat() < 0.4f, targetX, targetZ, rng);
+                    targetId = -1;
+                    stateTimer = 3.0f + rng.nextFloat() * 4.0f;
+                    float nf = nightFactor(timeOfDay_);
+                    if (hunger >= 74.f && thirst >= 64.f && nf > 0.3f) {
+                        state = DOZE;
+                        stateTimer = 5.f + rng.nextFloat() * 5.f;
+                        targetX = x; targetZ = z;
+                    }
+                }
+            }
+        }
+    }
+
+    float speed;
+    if (state == PANIC) speed = 32.f;
+    else if (state == FLEE) speed = 28.f;
+    else if (state == DRINK) speed = 12.f;
+    else if (state == GRAZE) speed = inWater ? 6.5f : 4.5f;
+    else if (state == REST || state == DOZE) speed = 0.f;
+    else speed = inWater ? 6.5f : 10.f;
+    speed *= (0.55f + 0.45f * growth);
+
+    float desiredX = targetX, desiredZ = targetZ;
+    if (state == WANDER_A || state == GRAZE || state == DRINK) {
+        addSeparation(x, z, 3.8f, i, *duckGrid_, desiredX, desiredZ);
+    }
+    float dx = desiredX - x, dz = desiredZ - z;
+    float d = std::sqrt(dx * dx + dz * dz);
+    moving = d > 0.7f && speed > 0.01f;
+    if (moving) {
+        float step = std::min(speed * dt, d);
+        float nx = x + (dx / d) * step;
+        float nz = z + (dz / d) * step;
+        // Ducks may paddle across shallow water; land stays walkable too.
+        if (!isWalkableLand(nx, nz) && !isWaterColumn(nx, nz)) {
+            if (isWalkableLand(x + (dx / d) * step, z) || isWaterColumn(x + (dx / d) * step, z)) {
+                nx = x + (dx / d) * step; nz = z;
+            } else if (isWalkableLand(x, z + (dz / d) * step) || isWaterColumn(x, z + (dz / d) * step)) {
+                nx = x; nz = z + (dz / d) * step;
+            } else {
+                nx = x; nz = z; moving = false;
+                targetX = x; targetZ = z; stateTimer = 0.f;
+            }
+        }
+        x = nx; z = nz;
+        if (moving) {
+            yaw = static_cast<float>(std::atan2(dz, dx) * 180.0 / 3.14159265358979323846);
+            hopPhase += dt * (inWater ? 4.f : ((state == FLEE || state == PANIC) ? 13.f : 7.f));
+        }
+    } else {
+        hopPhase += dt * (inWater ? 1.6f : 1.2f);
+    }
+
+    float ox = x - centerX, oz = z - centerZ;
+    float r = std::sqrt(ox * ox + oz * oz);
+    if (r > worldBounds && r > 1e-4f) {
+        x = centerX + ox / r * worldBounds;
+        z = centerZ + oz / r * worldBounds;
+    }
+    float hdx = x - homeX, hdz = z - homeZ;
+    float hr = std::sqrt(hdx * hdx + hdz * hdz);
+    float lim = info.farmRange * 1.25f;
+    if (hr > lim && hr > 1e-4f) {
+        x = homeX + hdx / hr * lim;
+        z = homeZ + hdz / hr * lim;
+    }
+
+    anX_[i] = x; anZ_[i] = z; anY_[i] = y;
+    anYaw_[i] = yaw;
+    anHunger_[i] = hunger;
+    anThirst_[i] = thirst;
+    anHealth_[i] = health;
+    anHopPhase_[i] = hopPhase;
+    anAge_[i] = age;
+    anGestation_[i] = gestation;
+    anBreedCd_[i] = breedCd;
+    anGrowth_[i] = growth;
+    anStage_[i] = stage;
+    anTargetX_[i] = targetX; anTargetZ_[i] = targetZ;
+    anTargetId_[i] = targetId;
+    anStateTimer_[i] = stateTimer;
+    anState_[i] = state;
+    anMoving_[i] = moving ? 1 : 0;
+    anRng_[i] = rng.exportState();
+}
+
+// ---------------------------------------------------------------------------
+// Goats — sure-footed browsers. They browse shrubs, drink rarely, and their
+// wander targets bias toward the highest ground nearby so the herd drifts up
+// onto rocky overlooks; well-fed goats perch on an outcrop to rest. Mating
+// runs on the generic farm clock (gestation ticks here).
+// ---------------------------------------------------------------------------
+void Simulation::updateGoatAI(int i, float dt, float centerX, float centerZ, float worldBounds) {
+    if (i < 0 || i >= anCount_ || anHealth_[i] <= 0.f) return;
+    Rng rng(anRng_[i]);
+    const AnimalKindInfo& info = animalKindInfo(GOAT);
+    float x = anX_[i], z = anZ_[i], y = anY_[i];
+    float yaw = anYaw_[i], hunger = anHunger_[i], thirst = anThirst_[i], health = anHealth_[i];
+    float hopPhase = anHopPhase_[i], age = anAge_[i];
+    float gestation = anGestation_[i], breedCd = anBreedCd_[i];
+    float targetX = anTargetX_[i], targetZ = anTargetZ_[i];
+    float stateTimer = anStateTimer_[i];
+    int targetId = anTargetId_[i];
+    int state = anState_[i];
+    bool moving = anMoving_[i] != 0;
+    float homeX = anHomeX_[i], homeZ = anHomeZ_[i];
+
+    hunger = std::max(0.f, hunger - dt * kGoatHungerDecayPerSec);
+    thirst = std::max(0.f, thirst - dt * kGoatThirstDecayPerSec);
+    if (rainAt(x, z)) thirst = std::min(100.f, thirst + dt * kRainThirstRestorePerSec);
+    if (hunger <= 0.f || thirst <= 0.f) health = std::max(0.f, health - dt * 0.014f);
+    age += dt;
+    stateTimer -= dt;
+    if (breedCd > 0.f) breedCd = std::max(0.f, breedCd - dt);
+    if (gestation > 0.f) {
+        hunger = std::max(0.f, hunger - dt * 0.4f);
+        gestation -= dt;
+        if (gestation <= 0.f) {
+            gestation = 0.f;
+            anBirthReq_[i] = 1;
+            state = REST;
+            stateTimer = 3.f + rng.nextFloat() * 2.f;
+        }
+    }
+    float maturity = info.maturitySeconds;
+    float growth = maturity <= 0.f ? 1.f : clampf(age / maturity, 0.f, 1.f);
+    uint8_t stage = growth >= 0.999f ? STAGE_ADULT : STAGE_JUVENILE;
+    if (age >= info.lifespanSeconds) {
+        anHealth_[i] = 0.f;
+        anRng_[i] = rng.exportState();
+        return;
+    }
+    if (health <= 0.f) {
+        anHealth_[i] = 0.f;
+        anRng_[i] = rng.exportState();
+        return;
+    }
+
+    int threat = predatorGrid_.nearest(x, z, 72.f);
+    float threatDist = threat >= 0 ? std::sqrt(predatorGrid_.bestDist2()) : 3.4e38f;
+    bool threatActive = false;
+    if (threat >= 0) {
+        threatActive = true;
+        if (state != FLEE && state != PANIC) {
+            state = threatDist < 30.f ? PANIC : FLEE;
+            stateTimer = 3.0f + rng.nextFloat() * 2.f;
+            ++predatorFleeCount_;
+        }
+        applyFleeStep(targetX, targetZ, x, z, predatorGrid_.bestX(), predatorGrid_.bestZ(), 52.f);
+        targetId = -1;
+    } else if (state == FLEE || state == PANIC) {
+        threatActive = true;
+        if (stateTimer <= 0.f) {
+            state = ALERTED;
+            stateTimer = 2.2f + rng.nextFloat() * 1.5f;
+            targetX = x; targetZ = z;
+        }
+    } else if (state == ALERTED) {
+        threatActive = true;
+        targetX = x; targetZ = z;
+        if (stateTimer <= 0.f) {
+            state = WANDER_A;
+            stateTimer = 0.5f;
+        }
+    }
+
+    if (!threatActive) {
+        if (state == DOZE || state == REST) {
+            if (hunger < 42.f || thirst < 35.f || stateTimer <= 0.f) {
+                state = WANDER_A;
+                stateTimer = 0.f;
+            } else {
+                targetX = x; targetZ = z;
+            }
+        }
+        if (state != DOZE && state != REST) {
+            if (thirst < 38.f || (state == DRINK && thirst < 88.f)) {
+                // Goats drink rarely — a hardy browser's short shore visit.
+                int shoreY = shoreGrid_.count() > 0 ? shoreGrid_.nearest(x, z, 3.4e38f) : -1;
+                if (shoreY >= 0) {
+                    state = DRINK;
+                    targetX = shoreGrid_.bestX();
+                    targetZ = shoreGrid_.bestZ();
+                    targetId = shoreY;
+                    if (reached(x, z, targetX, targetZ, 2.0f)) {
+                        if (hasAdjacentWater(targetX, targetZ, shoreY)) {
+                            thirst = std::min(100.f, thirst + dt * (kAnimalDrinkRatePerSec * 0.95f));
+                            if (thirst >= 88.f) {
+                                state = WANDER_A;
+                                stateTimer = 0.3f;
+                            }
+                        } else {
+                            shoreDirty_ = true;
+                        }
+                    }
+                } else {
+                    state = WANDER_A;
+                    stateTimer = 0.f;
+                }
+            } else if (hunger < 58.f || state == GRAZE) {
+                if (state == GRAZE && hunger >= 92.f) {
+                    state = WANDER_A;
+                    stateTimer = 0.2f;
+                } else {
+                    // Browse first: berry/crop bushes make the tastiest bite.
+                    int ri = foodGrid_.count() > 0 ? foodGrid_.nearest(x, z, 90.f) : -1;
+                    if (ri >= 0 && ri < reCount_ && reAlive_[ri]) {
+                        state = GRAZE;
+                        targetX = reX_[ri]; targetZ = reZ_[ri];
+                        targetId = ri;
+                        if (dist2(x, z, reX_[ri], reZ_[ri]) < 3.0f * 3.0f) {
+                            hunger = std::min(100.f, hunger + dt * 14.f);
+                            if (hunger >= 92.f) { state = WANDER_A; stateTimer = 0.2f; }
+                        }
+                    } else {
+                        int ix = static_cast<int>(std::floor(x));
+                        int iz = static_cast<int>(std::floor(z));
+                        int top = world_.terrainTop(ix, iz);
+                        if (top >= 0 && isGrass(world_.getBlockId(ix, top, iz))) {
+                            state = GRAZE;
+                            targetX = x; targetZ = z; targetId = -1;
+                            hunger = std::min(100.f, hunger + dt * 5.5f);
+                        } else {
+                            state = GRAZE;
+                            int gx = 0, gz = 0;
+                            if (rng.nextFloat() < 0.55f && findNearbyGrassTile(x, z, 12, gx, gz)) {
+                                targetX = gx + 0.5f; targetZ = gz + 0.5f;
+                            } else {
+                                findGoatHerdTarget(i, x, z, homeX, homeZ,
+                                                   info.farmRange, targetX, targetZ, rng);
+                            }
+                            targetId = -1;
+                        }
+                    }
+                }
+            } else {
+                // Climb & perch: wander targets bias uphill; a goat that
+                // reaches an outcrop above home pauses to stand on it.
+                state = WANDER_A;
+                if (reached(x, z, targetX, targetZ, 1.6f) || stateTimer <= 0.f) {
+                    findGoatHerdTarget(i, x, z, homeX, homeZ,
+                                       info.farmRange, targetX, targetZ, rng);
+                    targetId = -1;
+                    stateTimer = 3.0f + rng.nextFloat() * 4.0f;
+                    int ix = static_cast<int>(std::floor(x));
+                    int iz = static_cast<int>(std::floor(z));
+                    int here = world_.surfaceY(ix, iz);
+                    int hx = static_cast<int>(clampf(homeX, 1.f, world_.sizeX() - 2.f));
+                    int hz = static_cast<int>(clampf(homeZ, 1.f, world_.sizeZ() - 2.f));
+                    int homeTop = world_.surfaceY(hx, hz);
+                    if (here >= homeTop + 4 && hunger >= 60.f && rng.nextFloat() < 0.55f) {
+                        state = REST;
+                        stateTimer = 3.f + rng.nextFloat() * 3.f;
+                        targetX = x; targetZ = z;
+                    } else {
+                        float nf = nightFactor(timeOfDay_);
+                        if (hunger >= 70.f && thirst >= 60.f && nf > 0.3f) {
+                            state = DOZE;
+                            stateTimer = 5.f + rng.nextFloat() * 5.f;
+                            targetX = x; targetZ = z;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    float speed;
+    if (state == PANIC) speed = 42.f;
+    else if (state == FLEE) speed = 36.f;
+    else if (state == DRINK) speed = 13.f;
+    else if (state == GRAZE) speed = 5.f;
+    else if (state == REST || state == DOZE) speed = 0.f;
+    else speed = 11.5f;
+    speed *= (0.55f + 0.45f * growth);
+
+    float desiredX = targetX, desiredZ = targetZ;
+    if (state == WANDER_A || state == GRAZE || state == DRINK) {
+        addSeparation(x, z, 4.0f, i, *goatGrid_, desiredX, desiredZ);
+    }
+    float dx = desiredX - x, dz = desiredZ - z;
+    float d = std::sqrt(dx * dx + dz * dz);
+    moving = d > 0.7f && speed > 0.01f;
+    if (moving) {
+        float step = std::min(speed * dt, d);
+        float nx = x + (dx / d) * step;
+        float nz = z + (dz / d) * step;
+        if (!isWalkableLand(nx, nz)) {
+            if (isWalkableLand(x + (dx / d) * step, z)) {
+                nx = x + (dx / d) * step; nz = z;
+            } else if (isWalkableLand(x, z + (dz / d) * step)) {
+                nx = x; nz = z + (dz / d) * step;
+            } else {
+                nx = x; nz = z; moving = false;
+                targetX = x; targetZ = z; stateTimer = 0.f;
+            }
+        }
+        x = nx; z = nz;
+        if (moving) {
+            yaw = static_cast<float>(std::atan2(dz, dx) * 180.0 / 3.14159265358979323846);
+            hopPhase += dt * ((state == FLEE || state == PANIC) ? 14.f : 8.5f);
+        }
+    } else {
+        hopPhase += dt * 1.3f;
+    }
+
+    float ox = x - centerX, oz = z - centerZ;
+    float r = std::sqrt(ox * ox + oz * oz);
+    if (r > worldBounds && r > 1e-4f) {
+        x = centerX + ox / r * worldBounds;
+        z = centerZ + oz / r * worldBounds;
+    }
+    float hdx = x - homeX, hdz = z - homeZ;
+    float hr = std::sqrt(hdx * hdx + hdz * hdz);
+    float lim = info.farmRange * 1.25f;
+    if (hr > lim && hr > 1e-4f) {
+        x = homeX + hdx / hr * lim;
+        z = homeZ + hdz / hr * lim;
+    }
+
+    anX_[i] = x; anZ_[i] = z; anY_[i] = y;
+    anYaw_[i] = yaw;
+    anHunger_[i] = hunger;
+    anThirst_[i] = thirst;
+    anHealth_[i] = health;
+    anHopPhase_[i] = hopPhase;
+    anAge_[i] = age;
+    anGestation_[i] = gestation;
+    anBreedCd_[i] = breedCd;
+    anGrowth_[i] = growth;
+    anStage_[i] = stage;
+    anTargetX_[i] = targetX; anTargetZ_[i] = targetZ;
+    anTargetId_[i] = targetId;
+    anStateTimer_[i] = stateTimer;
+    anState_[i] = state;
+    anMoving_[i] = moving ? 1 : 0;
+    anRng_[i] = rng.exportState();
+}
+
+// ---------------------------------------------------------------------------
 // Fixed simulation tick
 // ---------------------------------------------------------------------------
 void Simulation::tickOnce(float dt) {
@@ -5631,8 +6870,87 @@ void Simulation::tickOnce(float dt) {
     if (mateWeekTicks_ + 1 >= static_cast<uint32_t>(kMateCooldownTicks)) {
         mateWeekTicks_ = 0;
         mateCheckedWeek_ = false;
+        // Age IV: the weekly feast — a full larder and a finished dining
+        // hall call the village to table (one claimant runs it in the chain).
+        if (age_ >= 4 && totalStoredFood() >= 12) {
+            bool hall = false;
+            for (int h = 0; h < houseCount_ && !hall; ++h) {
+                hall = houseStyle_[h] == COMM_DINING_HALL && housePhase_[h] >= 5;
+            }
+            if (hall) {
+                feastActive_ = true;
+                feastClaimId_ = -1;
+            }
+        }
+        // Age VI: the civic procession — the whole village gathers at a
+        // completed hall for a turn (XP burst up front; three provisions
+        // drawn from the larders for the table).
+        if (age_ >= 6 && totalStoredFood() >= 24) {
+            bool civic = false;
+            for (int h = 0; h < houseCount_ && !civic; ++h) {
+                civic = houseStyle_[h] != COMM_NONE && housePhase_[h] >= 5;
+            }
+            if (civic) {
+                processionT_ = 10.f;
+                awardXp(30);
+                int taken = 0;
+                for (int h = 0; h < houseCount_ && taken < 3; ++h) {
+                    while (houseFood_[h] > 0 && taken < 3) {
+                        --houseFood_[h];
+                        ++taken;
+                    }
+                }
+                while (taken < 3) {
+                    bool sb = false;
+                    int si = -1;
+                    float stx = 0.f, stz = 0.f;
+                    if (!findFoodStorage(0.f, 0.f, sb, si, stx, stz)) break;
+                    if (!storageTakeFood(sb, si)) break;
+                    ++taken;
+                }
+            }
+        }
     } else {
         ++mateWeekTicks_;
+    }
+    if (processionT_ > 0.f) processionT_ -= dt;
+
+    // Night watch (Age IV+): claim/release run here — independent of each
+    // villager's errand chain — so busy villages still post a watchman.
+    // The first claim at Age VI lights the centre beacon once.
+    if (age_ >= 4) {
+        bool nightW = nightFactor(timeOfDay_) > 0.45f;
+        if (watchId_ >= 0) {
+            bool stillFit = false;
+            if (nightW) {
+                for (int i = 0; i < viCount_; ++i) {
+                    if (viId_[i] == watchId_ && viEnergy_[i] > 0.15f &&
+                        viHealth_[i] >= 70.f) {
+                        stillFit = true;
+                        break;
+                    }
+                }
+            }
+            if (!stillFit) watchId_ = -1;
+        }
+        if (watchId_ < 0 && nightW) {
+            for (int i = 0; i < viCount_; ++i) {
+                if (viHealth_[i] >= 70.f && viEnergy_[i] > 0.4f) {
+                    watchId_ = viId_[i];
+                    if (age_ >= 6 && !watchBeaconLit_) {
+                        int bx = static_cast<int>(world_.centerX());
+                        int bz = static_cast<int>(world_.centerZ());
+                        int gy = world_.surfaceY(bx, bz) + 1;
+                        if (gy > 0 && gy < world_.sizeY() - 2) {
+                            setBlockTracked(bx, gy, bz, kKeepStone);
+                            setBlockTracked(bx, gy + 1, bz, kEmber);
+                        }
+                        watchBeaconLit_ = true;
+                    }
+                    break;
+                }
+            }
+        }
     }
     for (int i = 0; i < viCount_; ++i) {
         if (viMateCd_[i] > 0) --viMateCd_[i];
@@ -5688,6 +7006,10 @@ void Simulation::tickOnce(float dt) {
             updateCowAI(i, aiDt, cx, cz, bounds);
         } else if (k == PIG) {
             updatePigAI(i, aiDt, cx, cz, bounds);
+        } else if (k == DUCK) {
+            updateDuckAI(i, aiDt, cx, cz, bounds);
+        } else if (k == GOAT) {
+            updateGoatAI(i, aiDt, cx, cz, bounds);
         } else {
             updateAnimal(i, aiDt, cx, cz, bounds, herdCX_[k], herdCZ_[k], herdCount_[k]);
         }
@@ -5697,7 +7019,20 @@ void Simulation::tickOnce(float dt) {
     // Community civic buildings: found any age the settlement has reached
     // but has no structure for (site scans can fail early and retry here),
     // then advance the self-driven construction clock.
-    if ((tick_ & 127ULL) == 0ULL) planCommunityBuildings(age_);
+    if ((tick_ & 127ULL) == 0ULL) {
+        planCommunityBuildings(age_);
+        // Age V/VI triggers: population and infrastructure milestones that
+        // only read counters the economy already keeps (no new state).
+        if (age_ < 5 && livingVillagerCount() >= 12) discoverAge(5);
+        // Age VI: a barn stands, eight ground stockpiles serve the camps,
+        // and sixteen people call it a city. (A second barn is unreachable
+        // by design — the wood-reserve economy keeps storage open — so the
+        // barn count is a sanity gate, not the bottleneck.)
+        if (age_ < 6 && barnCount_ >= 1 && spileCount_ >= 8 &&
+            livingVillagerCount() >= 16) {
+            discoverAge(6);
+        }
+    }
     advanceCommunityBuildings(dt);
     farmMatchmaking();
     processBirths();
@@ -5705,7 +7040,13 @@ void Simulation::tickOnce(float dt) {
         if (anHealth_[i] <= 0.f) continue;
         int ix = std::max(0, std::min(sxMax, static_cast<int>(anX_[i])));
         int iz = std::max(0, std::min(szMax, static_cast<int>(anZ_[i])));
-        anY_[i] = world_.walkSurfaceY(ix, iz);
+        // Ducks ride ON the water surface; everything else stands on the bed.
+        int topAny = world_.topAnyY(ix, iz);
+        if (anKind_[i] == DUCK && topAny >= 0 && world_.getBlockId(ix, topAny, iz) == kWater) {
+            anY_[i] = static_cast<float>(topAny + 1);
+        } else {
+            anY_[i] = world_.walkSurfaceY(ix, iz);
+        }
     }
     processDeadEntities();
     if (barnSitePending_) {
