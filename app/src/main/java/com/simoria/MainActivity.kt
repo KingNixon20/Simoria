@@ -84,8 +84,11 @@ class MainActivity : ComponentActivity() {
     private var glView: GLSurfaceView? = null
     private val uiScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
 
-    /** True once the user picked NON-AR (skybox + free orbit camera). */
+    /** True once the user picked a free-orbit mode (World Table or World). */
     private var freeMode = false
+
+    /** Open "WORLD" mode: outdoor sky, no table, giant terrain. */
+    private var openWorld = false
 
     // Structural HUD state (low-frequency changes only; high-frequency
     // telemetry lives in HudState so the root HUD never recomposes for it).
@@ -169,7 +172,8 @@ class MainActivity : ComponentActivity() {
                     ScaledUi {
                         MainMenuScreen(
                             onStartAr = { enterMode(arMode = true) },
-                            onStartNonAr = { enterMode(arMode = false) },
+                            onStartNonAr = { enterMode(arMode = false, openWorld = false) },
+                            onStartWorld = { enterMode(arMode = false, openWorld = true) },
                             onLoadWorld = { info -> loadSaveFromMenu(info) },
                             saves = saves,
                             loadedName = loadedWorldName,
@@ -210,24 +214,43 @@ class MainActivity : ComponentActivity() {
     // Phase 2 — GL scene + HUD for the chosen mode
     // ------------------------------------------------------------------
 
-    private fun enterMode(arMode: Boolean) {
+    private fun enterMode(arMode: Boolean, openWorld: Boolean = false) {
         menuVisible = false
         menuMusic.stop()
         freeMode = !arMode
+        this.openWorld = openWorld && !arMode
+        val w = simulation.world
+        val isOpenSized = w.sizeX >= EcosystemSimulation.OPEN_WORLD_X
+        if (this.openWorld && !isOpenSized) {
+            // Grow the island well past the tabletop footprint (4× area).
+            simulation.regenerate(
+                System.nanoTime(),
+                EcosystemSimulation.OPEN_WORLD_X,
+                EcosystemSimulation.OPEN_WORLD_Z
+            )
+        } else if (!this.openWorld && isOpenSized) {
+            // Back to a compact World Table / AR island after open World.
+            simulation.regenerate(System.nanoTime())
+        }
         simulation.setActivityActive(true)
-        Log.i(TAG, "enterMode: freeMode=$freeMode")
+        Log.i(TAG, "enterMode: freeMode=$freeMode openWorld=${this.openWorld}")
 
         if (arMode) {
             val ar = ARWorldController(applicationContext)
             arController = ar
-            renderer = SceneRenderer(ar, simulation, synth, freeCam = null)
+            renderer = SceneRenderer(ar, simulation, synth, freeCam = null, openWorld = false)
         } else {
-            val cam = FreeCameraController()
+            val span = if (this.openWorld) {
+                SceneRenderer.OPEN_WORLD_ISLAND_SIZE
+            } else {
+                SceneRenderer.FREE_ISLAND_SIZE
+            }
+            val cam = FreeCameraController(islandSpan = span)
             freeCamera = cam
-            // ARWorldController stays unused in NON-AR mode (no session, no camera).
+            // ARWorldController stays unused in NON-AR modes (no session, no camera).
             val ar = ARWorldController(applicationContext)
             arController = ar
-            renderer = SceneRenderer(ar, simulation, synth, freeCam = cam)
+            renderer = SceneRenderer(ar, simulation, synth, freeCam = cam, openWorld = this.openWorld)
         }
 
         renderer.setCreateMode(createMode, selectedElement)
@@ -623,10 +646,16 @@ class MainActivity : ComponentActivity() {
                                 )
                             },
                             onSummonStorm = {
-                                // Yank a raincloud to wherever the camera looks.
-                                renderer.requestSummonStormAtView()
-                                statusHint = "RAINCLOUD SUMMONED"
-                                statusHintLockedUntil = SystemClock.elapsedRealtime() + 2_000L
+                                // Place rainclouds like creatures: arm the
+                                // create tool and drop a bank wherever the
+                                // player taps the map (not at screen centre).
+                                selectedElement = CreateElement.RAINCLOUD
+                                createMode = true
+                                terrainMode = false
+                                renderer.setCreateMode(true, CreateElement.RAINCLOUD)
+                                renderer.setBrushSize(brushSize)
+                                statusHint = "TAP TO PLACE RAINCLOUD"
+                                statusHintLockedUntil = SystemClock.elapsedRealtime() + 2_500L
                                 synth.playTone(
                                     174.6f, durationMs = 340, gain = 0.09f, partials = 3
                                 )

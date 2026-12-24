@@ -16,7 +16,14 @@ import kotlin.math.sin
  * geometry (table + map) starts along it, and the eye is held short of that
  * hit — snapping in at once, easing back out when the path clears.
  */
-class FreeCameraController {
+class FreeCameraController(
+    /**
+     * Longest island axis in render units. Defaults to the World-Table
+     * framing; open World mode passes a much larger span so distance/pan
+     * limits scale with the landscape.
+     */
+    private val islandSpan: Float = 3.4f
+) {
 
     @Volatile
     var yawDeg: Float = DEFAULT_YAW
@@ -27,7 +34,7 @@ class FreeCameraController {
         private set
 
     @Volatile
-    var distance: Float = DEFAULT_DISTANCE
+    var distance: Float = 0f
         private set
 
     /** Orbit target in island-render space (XZ pan offsets, Y follows terrain). */
@@ -58,17 +65,28 @@ class FreeCameraController {
      */
     var springArm: ((Float, Float, Float, Float, Float, Float, Float) -> Float)? = null
 
+    /** Framing scale vs the 3.4-unit World-Table island. */
+    private val frameScale: Float = (islandSpan / 3.4f).coerceAtLeast(0.25f)
+
     /** Arm actually used this frame: collision-limited, then smoothed. */
-    private var armNow = DEFAULT_DISTANCE
-    private var armSmoothed = DEFAULT_DISTANCE
+    private var armNow = 0f
+    private var armSmoothed = 0f
     private var armInit = false
+
+    init {
+        reset()
+    }
+
+    private fun defaultDistance(): Float = BASE_DISTANCE * frameScale
+    private fun maxDistance(): Float = BASE_MAX_DISTANCE * frameScale
+    private fun maxPan(): Float = BASE_MAX_PAN * frameScale
 
     var onTap: ((x: Float, y: Float) -> Unit)? = null
 
     fun reset() {
         yawDeg = DEFAULT_YAW
         pitchDeg = DEFAULT_PITCH
-        distance = DEFAULT_DISTANCE
+        distance = defaultDistance()
         targetX = 0f
         targetZ = 0f
         targetHeightInit = false
@@ -84,7 +102,7 @@ class FreeCameraController {
     /** Dolly by a pinch scale factor (>1 zooms in). */
     fun zoomBy(factor: Float) {
         if (factor <= 0.01f) return
-        distance = (distance / factor).coerceIn(MIN_DISTANCE, MAX_DISTANCE)
+        distance = (distance / factor).coerceIn(MIN_DISTANCE, maxDistance())
     }
 
     /** Two-finger drag: pan the target horizontally across the terrain. */
@@ -96,9 +114,9 @@ class FreeCameraController {
         // Camera-right and horizontal-forward axes; dragging pulls the scene
         // with the fingers, so the camera moves the opposite way horizontally.
         targetX = (targetX + (-cosY * dxPx - sinY * dyPx) * scale)
-            .coerceIn(-MAX_PAN, MAX_PAN)
+            .coerceIn(-maxPan(), maxPan())
         targetZ = (targetZ + (sinY * dxPx - cosY * dyPx) * scale)
-            .coerceIn(-MAX_PAN, MAX_PAN)
+            .coerceIn(-maxPan(), maxPan())
     }
 
     /**
@@ -197,13 +215,12 @@ class FreeCameraController {
         /** Elevated 3/4 tabletop framing: ~34° pitch, centred on the island. */
         private const val DEFAULT_YAW = 32f
         private const val DEFAULT_PITCH = 34f
-        // Scaled with FREE_ISLAND_SIZE (3.4): pull back far enough to frame
-        // the doubled diorama at the same 3/4 angle.
-        private const val DEFAULT_DISTANCE = 6.7f
+        // Scaled with the island span (World-Table default 3.4).
+        private const val BASE_DISTANCE = 6.7f
 
         /** Ultra close-up floor: ~0.02 render units (a few dozen micro-voxels). */
         const val MIN_DISTANCE = 0.02f
-        const val MAX_DISTANCE = 32f
+        private const val BASE_MAX_DISTANCE = 32f
 
         private const val MIN_PITCH = -70f
         private const val MAX_PITCH = 78f
@@ -215,7 +232,7 @@ class FreeCameraController {
         private const val PAN_SENS = 0.00055f
 
         /** Keep the pan target within the island footprint plus a small margin. */
-        private const val MAX_PAN = 2.0f
+        private const val BASE_MAX_PAN = 2.0f
 
         /** Near plane as a fraction of the arm (see projectionMatrix). */
         private const val NEAR_FRAC = 0.02f

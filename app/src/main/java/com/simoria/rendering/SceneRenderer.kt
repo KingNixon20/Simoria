@@ -56,7 +56,9 @@ class SceneRenderer(
     private val ar: ARWorldController,
     private val sim: EcosystemSimulation,
     private val synth: HarmonicSynth,
-    private val freeCam: FreeCameraController? = null
+    private val freeCam: FreeCameraController? = null,
+    /** Open "WORLD" mode: outdoor sky, no table/room, giant island framing. */
+    private val openWorld: Boolean = false
 ) : GLSurfaceView.Renderer {
 
     companion object {
@@ -73,6 +75,12 @@ class SceneRenderer(
 
         /** Island span in free-camera world units (NON-AR mode). */
         const val FREE_ISLAND_SIZE = 3.4f
+
+        /**
+         * Open "WORLD" mode framing: the same mesh is shown far larger so
+         * the map reads as a landscape under an open sky, not a tabletop.
+         */
+        const val OPEN_WORLD_ISLAND_SIZE = 28f
 
         /**
          * Orbit pivot hover above the terrain surface, in voxels. Low props
@@ -106,6 +114,14 @@ class SceneRenderer(
 
         /** Cap on high-detail mega batches kept in memory around the camera. */
         private const val MAX_FINE_MEGAS = 2
+
+        /**
+         * LOD step used on partitions that touch a fine mega. 2 is finer than
+         * the distant preset step (4/4/2) so the shared edge is close, while
+         * skirts seal residual height mismatch. Never 1: step=1 is a full
+         * micro-voxel mega build and OOMs at the LOD→HD switch.
+         */
+        private const val PARTITION_STITCH_STEP = 2
 
         /** Larger budget while the initial world mesh streams in. */
         private const val FULL_REBUILD_BUDGET = 8
@@ -338,6 +354,7 @@ class SceneRenderer(
     private var tableHalfX = 0.9f
     private var tableHalfZ = 0.9f
     private var woodTexId = 0
+    private var roomHdrTexId = 0
     // Spring-arm collision for the free camera: table AABBs + voxel map.
     private val camCollision = CameraCollision()
 
@@ -729,6 +746,7 @@ class SceneRenderer(
         atmoProgram = ShaderProgram(Shaders.ATMO_VERTEX, Shaders.ATMO_FRAGMENT)
         beamProgram = ShaderProgram(Shaders.BEAM_VERTEX, Shaders.BEAM_FRAGMENT)
         skyProgram = ShaderProgram(Shaders.SKY_VERTEX, Shaders.SKY_FRAGMENT)
+        ensureRoomHdrTexture()
         shadowProgram = ShaderProgram(Shaders.SHADOW_VERTEX, Shaders.SHADOW_FRAGMENT)
         roomBlurProgram = ShaderProgram(Shaders.ROOM_QUAD_VERTEX, Shaders.ROOM_BLUR_FRAGMENT)
         roomCompositeProgram = ShaderProgram(Shaders.ROOM_QUAD_VERTEX, Shaders.ROOM_COMPOSITE_FRAGMENT)
@@ -747,6 +765,7 @@ class SceneRenderer(
             camCollision.firstHit(sim.world, px, py, pz, ex, ey, ez, desired)
         }
         woodTexId = 0
+        roomHdrTexId = 0
         ensureWoodTexture()
         profWindowStart = SystemClock.elapsedRealtimeNanos()
 
@@ -988,7 +1007,7 @@ class SceneRenderer(
         processSummonStorm()
         consumeTapFree()
         gpuBegin(GPU_ROOM)
-        drawRoomBackground(day, amb, preset)
+        drawRoomBackground(day, amb)
         gpuEnd(GPU_ROOM)
 
         t0 = SystemClock.elapsedRealtimeNanos()
@@ -1565,26 +1584,33 @@ class SceneRenderer(
     }
 
     /**
-     * NON-AR model: island centred at the origin, sized to [FREE_ISLAND_SIZE]
-     * world units so the default orbit camera frames it nicely.
+     * NON-AR model: island centred at the origin. World-table uses the
+     * compact [FREE_ISLAND_SIZE] framing; open [openWorld] mode stretches
+     * the same mesh to [OPEN_WORLD_ISLAND_SIZE] so it reads as landscape.
      */
     private fun buildFreeIslandModel(out: FloatArray) {
         Matrix.setIdentityM(out, 0)
         val span = maxOf(sim.world.sizeX, sim.world.sizeZ).toFloat().coerceAtLeast(1f)
-        val s = FREE_ISLAND_SIZE / span
+        val s = islandRenderSize() / span
         Matrix.scaleM(out, 0, s, s, s)
         Matrix.translateM(out, 0, -sim.world.centerX, 0f, -sim.world.centerZ)
     }
 
-    /** Fullscreen gradient sky (NON-AR). Drawn first, no depth. */
+    private fun islandRenderSize(): Float =
+        if (openWorld) OPEN_WORLD_ISLAND_SIZE else FREE_ISLAND_SIZE
+
+    /** Fullscreen skybox (NON-AR). Room HDRI for World Table; outdoor gradient for World. */
     private fun drawSky(day: com.simoria.simulation.SimTypes.DayTint, amb: Float) {
         val prog = skyProgram ?: return
         if (skyQuadVao == 0) return
+        if (!openWorld) {
+            ensureRoomHdrTexture()
+            if (roomHdrTexId == 0) return
+        }
 
         // Reconstruct world-space view rays from the inverse view-projection
         Matrix.multiplyMM(tmpA, 0, projection, 0, view, 0)
         if (!Matrix.invertM(tmpB, 0, tmpA, 0)) return
-        if (!Matrix.invertM(tmpC, 0, view, 0)) return
 
         GLES30.glDisable(GLES30.GL_DEPTH_TEST)
         GLES30.glDepthMask(false)
@@ -1592,18 +1618,19 @@ class SceneRenderer(
 
         prog.use()
         prog.setMat4("uInvViewProj", tmpB)
-        prog.setVec3("uCamPos", tmpC[12], tmpC[13], tmpC[14])
-        prog.setFloat("uTableHalfX", tableHalfX)
-        prog.setFloat("uTableHalfZ", tableHalfZ)
         prog.setVec3("uSkyTint", day.skyTintR, day.skyTintG, day.skyTintB)
-        prog.setVec3("uLightDir", day.lightDirX, day.lightDirY, day.lightDirZ)
-        prog.setVec3("uLightColor", day.lightColorR, day.lightColorG, day.lightColorB)
         prog.setFloat("uAmbient", amb)
-        prog.setFloat("uTime", elapsed)
+        prog.setFloat("uOutdoor", if (openWorld) 1f else 0f)
+        prog.setInt("uRoomHdr", 0)
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+        if (roomHdrTexId != 0) {
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, roomHdrTexId)
+        }
 
         GLES30.glBindVertexArray(skyQuadVao)
         GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
         GLES30.glBindVertexArray(0)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0)
         drawCallsThisFrame++
 
         GLES30.glDepthMask(true)
@@ -1611,23 +1638,17 @@ class SceneRenderer(
     }
 
     /**
-     * NON-AR room background with optional defocus. RoomBlur.OFF draws the
-     * raymarched room straight into the frame (1 draw, zero extra targets).
+     * NON-AR room background with optional defocus. RoomBlur.OFF samples the
+     * HDRI skybox straight into the frame (1 draw, zero extra targets).
      * LOW/HIGH render it into a reused half/quarter-res color FBO, run a
      * separable 2-pass Gaussian (ping-pong A→B→A), and composite the soft
-     * result behind the crisp table + voxel map. All GL objects are created
-     * on size change only — no per-frame allocations.
-     *
-     * [preset] floors the resolution tier: the full-res raymarch (the single
-     * most expensive fragment shader in free mode) is only run on HIGH, so
-     * LOW/BAL always take their low-res FBO path even when RoomBlur is OFF.
+     * result behind the crisp table + voxel map.
      */
     private fun drawRoomBackground(
         day: com.simoria.simulation.SimTypes.DayTint,
-        amb: Float,
-        preset: PerfPreset
+        amb: Float
     ) {
-        val level = effectiveRoomBlur(preset)
+        val level = roomBlurLevel
         if (level == RoomBlur.OFF || skyQuadVao == 0) {
             drawSky(day, amb)
             return
@@ -1656,21 +1677,6 @@ class SceneRenderer(
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, if (renderScaled) scaleFbo else 0)
         GLES30.glViewport(0, 0, renderTargetW, renderTargetH)
         compositeRoom(roomTexA)
-    }
-
-    /**
-     * Resolution tier for the room raymarch. An explicit blur setting always
-     * wins; RoomBlur.OFF (full-screen ~20-box raymarch) is only honoured on
-     * HIGH — LOW falls back to the ¼-res tier and BALANCED to the ½-res
-     * tier, so the cheaper presets never pay full-resolution raymarch cost.
-     */
-    private fun effectiveRoomBlur(preset: PerfPreset): RoomBlur = when (roomBlurLevel) {
-        RoomBlur.OFF -> when (preset) {
-            PerfPreset.LOW -> RoomBlur.HIGH // ¼ res: cheapest raymarch
-            PerfPreset.BALANCED -> RoomBlur.LOW // ½ res
-            PerfPreset.HIGH -> RoomBlur.OFF // full-res sharp room
-        }
-        else -> roomBlurLevel
     }
 
     /** One horizontal/vertical blur tap: src texture → dst FBO (full quad). */
@@ -1793,6 +1799,15 @@ class SceneRenderer(
     }
 
     private fun buildTableMeshes() {
+        if (openWorld) {
+            // Open WORLD mode: no antique table — the island is landscape.
+            tableBodyMesh?.delete()
+            tableLegsMesh?.delete()
+            tableBodyMesh = null
+            tableLegsMesh = null
+            camCollision.setTableBoxes(FloatArray(0), 0f, 0f, 1f)
+            return
+        }
         val w = sim.world
         val table = AntiqueTableBuilder.build(w.sizeX, w.sizeZ)
         tableHalfX = table.halfExtentX
@@ -1840,6 +1855,40 @@ class SceneRenderer(
         Log.i(TAG, "ensureWoodTexture: loaded ${bmp.width}x${bmp.height}")
         bmp.recycle()
         woodTexId = id
+    }
+
+    /**
+     * Load the baked equirectangular room skybox (`room_hdri`). One texture
+     * fetch replaces the old multi-box room raymarch in `SKY_FRAGMENT`.
+     */
+    private fun ensureRoomHdrTexture() {
+        if (roomHdrTexId != 0) return
+        val bmp = runCatching {
+            BitmapFactory.decodeResource(ar.appContext.resources, R.drawable.room_hdri)
+        }.getOrNull()
+        if (bmp == null) {
+            Log.w(TAG, "ensureRoomHdrTexture: room_hdri resource missing")
+            return
+        }
+        val ids = IntArray(1)
+        GLES30.glGenTextures(1, ids, 0)
+        val id = ids[0]
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, id)
+        // Equirect wraps in azimuth; elevation clamps at the poles.
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_REPEAT)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
+        GLES30.glTexParameteri(
+            GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR_MIPMAP_LINEAR
+        )
+        GLES30.glTexParameteri(
+            GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR
+        )
+        GLUtils.texImage2D(GLES30.GL_TEXTURE_2D, 0, bmp, 0)
+        GLES30.glGenerateMipmap(GLES30.GL_TEXTURE_2D)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0)
+        Log.i(TAG, "ensureRoomHdrTexture: loaded ${bmp.width}x${bmp.height}")
+        bmp.recycle()
+        roomHdrTexId = id
     }
 
     private fun buildSkyQuad() {
@@ -1952,7 +2001,7 @@ class SceneRenderer(
         }
         val tb = tableBodyMesh
         if (tb != null && tb.draw()) drawCallsThisFrame++
-        if (freeCam != null) {
+        if (freeCam != null && !openWorld) {
             val tl = tableLegsMesh
             if (tl != null && tl.draw()) drawCallsThisFrame++
         }
@@ -2411,6 +2460,10 @@ class SceneRenderer(
         if (woodTexId != 0) {
             GLES30.glDeleteTextures(1, intArrayOf(woodTexId), 0)
             woodTexId = 0
+        }
+        if (roomHdrTexId != 0) {
+            GLES30.glDeleteTextures(1, intArrayOf(roomHdrTexId), 0)
+            roomHdrTexId = 0
         }
         if (shadowTex != 0) {
             GLES30.glDeleteTextures(1, intArrayOf(shadowTex), 0)
@@ -2964,6 +3017,10 @@ class SceneRenderer(
                     }
                 }
                 opaqueMegaDirty[mi] = true
+                // HD mega replaces LOD for this partition — free the VBO now
+                // so the transition never holds both copies.
+                opaqueLodMeshes[mi]?.delete()
+                opaqueLodMeshes[mi] = null
             } else {
                 for (fz in fz0 until fz1) {
                     val row = fz * fineCols
@@ -2979,7 +3036,7 @@ class SceneRenderer(
                 shadowDirty = true
             }
             // Partition borders change: rebuild this mega and its neighbours
-            // at the correct LOD step so fine/coarse edges stay stitched.
+            // at the stitch step so fine/coarse edges stay sealed.
             markPartitionNeighborsLodDirty(mi)
             debugBoundsDirty = true
         }
@@ -3029,7 +3086,10 @@ class SceneRenderer(
         opaqueFineData[index] = if (mesh.vertexCount > 0 && mesh.indexCount > 0) mesh else null
         val mi = megaIndexOfFine(index)
         opaqueMegaDirty[mi] = true
-        lodDirty[mi] = true
+        // Fine-active megas have no LOD VBO; don't queue a rebuild for them.
+        if (mi !in fineActiveMega.indices || !fineActiveMega[mi]) {
+            lodDirty[mi] = true
+        }
         shadowDirty = true
     }
 
@@ -3099,6 +3159,15 @@ class SceneRenderer(
     }
 
     private fun buildLodMega(megaIndex: Int, w: TerrainWorld, step: Int) {
+        // Fine-active megas draw their combined HD mesh. A parallel LOD VBO is
+        // pure GPU waste — and with the old step=1 seam lock it was a full-res
+        // duplicate of the same 384² region (the LOD→HD OOM).
+        if (megaIndex in fineActiveMega.indices && fineActiveMega[megaIndex]) {
+            opaqueLodMeshes[megaIndex]?.delete()
+            opaqueLodMeshes[megaIndex] = null
+            debugBoundsDirty = true
+            return
+        }
         val mx = megaIndex % megaCols
         val mz = megaIndex / megaCols
         val blocks = MEGA_FINE_FACTOR * FINE_CHUNK_BLOCKS
@@ -3106,9 +3175,15 @@ class SceneRenderer(
         val minZ = mz * blocks
         val maxX = (minX + blocks).coerceAtMost(w.sizeX)
         val maxZ = (minZ + blocks).coerceAtMost(w.sizeZ)
-        // Lock partitions that touch a fine mega to LOD 0 so both sides of
-        // the shared plane sample the same voxel grid (no T-junction cracks).
-        val effectiveStep = if (hasFinePartitionNeighbor(megaIndex)) 1 else step.coerceAtLeast(1)
+        // Partitions that touch a fine mega stitch at step=2 (finer than the
+        // distant lodStep) plus the perimeter skirt. Never step=1: that is a
+        // full buildOpaqueRegion of the whole mega (~78 MB mask + full-res
+        // mesh) and OOMs at the HD switch.
+        val effectiveStep = if (hasFinePartitionNeighbor(megaIndex)) {
+            PARTITION_STITCH_STEP
+        } else {
+            step.coerceAtLeast(1)
+        }
         val mesh = VoxelMeshBuilder.buildLodRegion(w, minX, minZ, maxX, maxZ, effectiveStep)
         val existing = opaqueLodMeshes[megaIndex]
         if (mesh.vertexCount <= 0 || mesh.indexCount <= 0) {
@@ -3130,8 +3205,8 @@ class SceneRenderer(
 
     /**
      * True when [mi] itself or an edge-adjacent mega is drawing fine
-     * micro-voxel geometry. Those borders must use step=1 LOD so the coarse
-     * side matches the fine side vertex-for-vertex along the partition.
+     * micro-voxel geometry. Those borders stitch at [PARTITION_STITCH_STEP]
+     * plus the region skirt (never a full-res step=1 mega build).
      */
     private fun hasFinePartitionNeighbor(mi: Int): Boolean {
         if (megaCols <= 0 || megaRows <= 0) return false
@@ -3145,7 +3220,10 @@ class SceneRenderer(
         return false
     }
 
-    /** Queue LOD rebuilds for [mi] and its edge neighbours (partition stitch). */
+    /**
+     * Queue LOD rebuilds for [mi] and its edge neighbours (partition stitch).
+     * A fine-active [mi] still gets marked; [buildLodMega] drops its LOD.
+     */
     private fun markPartitionNeighborsLodDirty(mi: Int) {
         if (lodDirty.isEmpty() || megaCols <= 0) return
         val mx = mi % megaCols
@@ -3695,6 +3773,10 @@ class SceneRenderer(
                     repeat(burst) {
                         sim.spawnElementParticle(elem, hit[0], hit[2], hit[1], spread, brush)
                     }
+                } else if (elem == CreateElement.RAINCLOUD) {
+                    // Same tap-to-place gesture as animals: a weather cell +
+                    // wide cloud deck lands on the tapped ground.
+                    sim.summonStorm(hit[0], hit[2])
                 } else {
                     sim.placeCreateObject(elem, hit[0], hit[2], hit[1], createAnimalKind)
                 }
@@ -4103,6 +4185,10 @@ class SceneRenderer(
         if (woodTexId != 0) {
             GLES30.glDeleteTextures(1, intArrayOf(woodTexId), 0)
             woodTexId = 0
+        }
+        if (roomHdrTexId != 0) {
+            GLES30.glDeleteTextures(1, intArrayOf(roomHdrTexId), 0)
+            roomHdrTexId = 0
         }
         if (shadowTex != 0) {
             GLES30.glDeleteTextures(1, intArrayOf(shadowTex), 0)

@@ -34,13 +34,18 @@ import kotlin.math.floor
  */
 class EcosystemSimulation(
     seed: Long = System.nanoTime(),
-    startWorker: Boolean = false
+    startWorker: Boolean = false,
+    sizeX: Int = DEFAULT_ISLAND_X,
+    sizeZ: Int = DEFAULT_ISLAND_Z
 ) {
     companion object {
         const val DEFAULT_TICK_HZ = 8
         const val DEFAULT_ISLAND_X = VoxelTerrainGenerator.DEFAULT_SIZE_X
         const val DEFAULT_ISLAND_Z = VoxelTerrainGenerator.DEFAULT_SIZE_Z
         const val DEFAULT_HEIGHT = VoxelTerrainGenerator.DEFAULT_HEIGHT
+        /** Open "WORLD" mode: 2× each axis (4× area) of the tabletop island. */
+        const val OPEN_WORLD_X = 5952
+        const val OPEN_WORLD_Z = 3072
         const val DAY_LENGTH_SECONDS = 1440f
         const val OBJECT_RANGE_SCALE =
             VoxelTerrainGenerator.RESOLUTION.toFloat() * VoxelTerrainGenerator.OBJECT_SCALE
@@ -65,7 +70,7 @@ class EcosystemSimulation(
         private set
 
     private var gen: VoxelTerrainGenerator.GenerationResult = VoxelTerrainGenerator(seed).generate(
-        DEFAULT_ISLAND_X, DEFAULT_HEIGHT, DEFAULT_ISLAND_Z
+        sizeX, DEFAULT_HEIGHT, sizeZ
     )
     val world: TerrainWorld get() = gen.world
 
@@ -198,7 +203,7 @@ class EcosystemSimulation(
     private val snapParticles = SimTypes.PooledList { ParticleSnapshot() }
     private val renderSnapshot = SimSnapshot(dayTint = cachedDayTint)
     private var campfireList: List<Vec3> = emptyList()
-    private val cloudCache = Array(16) { Cloud(0f, 0f, 0f, 0f, 0f, 0f) }
+    private val cloudCache = Array(32) { Cloud(0f, 0f, 0f, 0f, 0f, 0f) }
     private val birdCache = Array(48) { Bird(0f, 0f, 0f, 0f, 0f, 0, 0) }
     private var lastTerrainRevision = 0
 
@@ -239,10 +244,18 @@ class EcosystemSimulation(
     // ------------------------------------------------------------------
 
     fun regenerate(newSeed: Long = System.nanoTime()) {
+        regenerate(newSeed, DEFAULT_ISLAND_X, DEFAULT_ISLAND_Z)
+    }
+
+    /**
+     * Rebuild terrain at an explicit footprint. Used by open "WORLD" mode
+     * to grow the island well past the tabletop size.
+     */
+    fun regenerate(newSeed: Long, sizeX: Int, sizeZ: Int) {
         cancelTerrainResync()
         seed = newSeed
         gen = VoxelTerrainGenerator(newSeed)
-            .generate(DEFAULT_ISLAND_X, DEFAULT_HEIGHT, DEFAULT_ISLAND_Z)
+            .generate(sizeX, DEFAULT_HEIGHT, sizeZ)
         wireWorld(gen.world)
         if (!destroyed) {
             NativeSim.nativeReset(
@@ -636,6 +649,10 @@ class EcosystemSimulation(
         animalKind: AnimalKind? = null
     ) {
         if (element.isParticle || destroyed) return
+        if (element == CreateElement.RAINCLOUD) {
+            summonStorm(x, z)
+            return
+        }
         NativeSim.nativePlaceObject(
             handle, element.ordinal, x, z, groundY, animalKind?.ordinal ?: -1
         )

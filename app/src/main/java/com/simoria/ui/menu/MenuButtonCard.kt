@@ -42,13 +42,14 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
-enum class MenuIcon { ArReticle, FloatingIsland, ArchiveLayers }
+enum class MenuIcon { ArReticle, FloatingIsland, ArchiveLayers, OpenWorld }
 
 enum class MenuButtonStyle { Primary, Secondary, Tertiary }
 
@@ -69,80 +70,80 @@ private class SurfacePalette(
 
 private val PrimaryPalette = SurfacePalette(
     fill = Brush.verticalGradient(
-        0f to Color(0xFF69AE82),
-        0.42f to Color(0xFF358466),
-        1f to Color(0xFF1E5A4A)
+        0f to Color(0xFF2A1B6E),
+        0.45f to Color(0xFF123A8C),
+        1f to Color(0xFF0A1E4A)
     ),
     rim = Brush.verticalGradient(
-        0f to Color(0xFFFFF2CE),
-        0.45f to Color(0xFFE3C27D),
-        1f to Color(0xFF9BB894)
+        0f to Color(0xFF27E0FF),
+        0.5f to Color(0xFF7B4DFF),
+        1f to Color(0xFFFF3CAC)
     ),
     topHighlight = Brush.verticalGradient(
         0f to Color(0x52FFFFFF),
         1f to Color(0x00FFFFFF)
     ),
-    glow = Color(0xFFFFE7A8),
-    title = Color(0xFFFFFCF2),
-    subtitle = Color(0xFFD5E9D9),
-    iconPrimary = Color(0xFFFFF4D6),
-    iconSecondary = Color(0xFFBFDEB9),
-    badgeText = Color(0xFF1E4A3D),
-    badgeFill = Color(0x33FFF2CE),
-    badgeRim = Color(0x88FFF2CE),
-    shadow = Color(0xFF173A2E)
+    glow = Color(0xFF27E0FF),
+    title = Color(0xFFF4F7FF),
+    subtitle = Color(0xFF9BE7FF),
+    iconPrimary = Color(0xFF27E0FF),
+    iconSecondary = Color(0xFFFF3CAC),
+    badgeText = Color(0xFF071018),
+    badgeFill = Color(0x4427E0FF),
+    badgeRim = Color(0x8827E0FF),
+    shadow = Color(0xFF050A18)
 )
 
 private val SecondaryPalette = SurfacePalette(
     fill = Brush.verticalGradient(
-        0f to Color(0xE0344750),
-        0.5f to Color(0xD8203038),
-        1f to Color(0xE0162229)
+        0f to Color(0xE03B1060),
+        0.5f to Color(0xD81A0E38),
+        1f to Color(0xE00C1230)
     ),
     rim = Brush.verticalGradient(
-        0f to Color(0xAAE8F4F0),
-        0.5f to Color(0x559FD3C7),
-        1f to Color(0x6688A6A0)
+        0f to Color(0xAAFF3CAC),
+        0.5f to Color(0x5527E0FF),
+        1f to Color(0x667B4DFF)
     ),
     topHighlight = Brush.verticalGradient(
         0f to Color(0x3DFFFFFF),
         1f to Color(0x00FFFFFF)
     ),
-    glow = Color(0xFFBFEFE2),
-    title = Color(0xFFF4F8F3),
-    subtitle = Color(0xFFB4C8C5),
-    iconPrimary = Color(0xFFBFEAE0),
-    iconSecondary = Color(0xFF9CC7A4),
-    badgeText = Color(0xFFE9F3EE),
-    badgeFill = Color(0x2EFFFFFF),
-    badgeRim = Color(0x55FFFFFF),
-    shadow = Color(0xFF0B1418)
+    glow = Color(0xFFFF3CAC),
+    title = Color(0xFFF4F7FF),
+    subtitle = Color(0xFFC9B6FF),
+    iconPrimary = Color(0xFFFF3CAC),
+    iconSecondary = Color(0xFF27E0FF),
+    badgeText = Color(0xFFF4F7FF),
+    badgeFill = Color(0x2EFF3CAC),
+    badgeRim = Color(0x55FF3CAC),
+    shadow = Color(0xFF070912)
 )
 
 private val TertiaryPalette = SurfacePalette(
     fill = Brush.verticalGradient(
-        0f to Color(0xCC36454C),
-        0.55f to Color(0xBA26343B),
-        1f to Color(0xCC1C282E)
+        0f to Color(0xCC24304A),
+        0.55f to Color(0xBA182034),
+        1f to Color(0xCC101628)
     ),
     rim = Brush.verticalGradient(
-        0f to Color(0x99F8E7BE),
-        0.5f to Color(0x44D9B264),
-        1f to Color(0x447C9490)
+        0f to Color(0x9927E0FF),
+        0.5f to Color(0x447B4DFF),
+        1f to Color(0x44FF3CAC)
     ),
     topHighlight = Brush.verticalGradient(
         0f to Color(0x33FFFFFF),
         1f to Color(0x00FFFFFF)
     ),
-    glow = Color(0xFFF9E3A9),
-    title = Color(0xFFF6F1E3),
-    subtitle = Color(0xFFA9BDB9),
-    iconPrimary = Color(0xFFF2D48A),
-    iconSecondary = Color(0xFFBFD9C6),
-    badgeText = Color(0xFFF3DC9E),
-    badgeFill = Color(0x29F2D48A),
-    badgeRim = Color(0x66F2D48A),
-    shadow = Color(0xFF0A1216)
+    glow = Color(0xFF7B4DFF),
+    title = Color(0xFFE8EEFF),
+    subtitle = Color(0xFF8FA0C8),
+    iconPrimary = Color(0xFF27E0FF),
+    iconSecondary = Color(0xFF7B4DFF),
+    badgeText = Color(0xFFB8C8FF),
+    badgeFill = Color(0x297B4DFF),
+    badgeRim = Color(0x667B4DFF),
+    shadow = Color(0xFF070912)
 )
 
 private fun paletteFor(style: MenuButtonStyle): SurfacePalette = when (style) {
@@ -195,14 +196,12 @@ fun MenuButtonCard(
     )
 
     val density = LocalDensity.current
-    val shape = remember { RoundedCornerShape(26.dp) }
-    // convert dp to px once so the DrawScope never builds a Stroke/CornerRadius per frame
-    val cornerRadius = remember(density) { CornerRadius(with(density) { 26.dp.toPx() }) }
-    val borderPx = remember(density) { with(density) { 1.4.dp.toPx() } }
-    val glowStrokePx = remember(density) { with(density) { 3.2.dp.toPx() } }
+    // Hard square arcade chrome — no rounded corners.
+    val shape = remember { RoundedCornerShape(0.dp) }
+    val borderPx = remember(density) { with(density) { 2.dp.toPx() } }
+    val glowStrokePx = remember(density) { with(density) { 3.dp.toPx() } }
     val borderStroke = remember(borderPx) { Stroke(width = borderPx) }
     val glowStroke = remember(glowStrokePx) { Stroke(width = glowStrokePx) }
-    val edgeCorner = remember(borderPx) { CornerRadius(borderPx) }
     val highlightColor = remember { Color(0x40FFFFFF) }
 
     Box(
@@ -234,48 +233,47 @@ fun MenuButtonCard(
             val g = glowState.value
             val w = size.width
             val h = size.height
-            val innerInset = borderPx * 1.6f
+            val innerInset = borderPx * 1.2f
 
             // Base surface gradient
-            drawRoundRect(
-                brush = palette.fill,
-                cornerRadius = cornerRadius
-            )
+            drawRect(brush = palette.fill)
 
-            // Soft inner top highlight (bevel sheen)
-            drawRoundRect(
+            // Soft inner top highlight (hard lip)
+            drawRect(
                 brush = palette.topHighlight,
                 topLeft = Offset(innerInset, innerInset),
-                size = Size(w - innerInset * 2f, h * 0.48f),
-                cornerRadius = cornerRadius
+                size = Size(w - innerInset * 2f, h * 0.42f)
             )
 
             // Thin bevel rim; brightens on press
-            drawRoundRect(
+            drawRect(
                 brush = palette.rim,
-                cornerRadius = cornerRadius,
                 style = borderStroke,
                 alpha = 0.9f + g * 0.1f
             )
 
             // Press glow halo just inside the rim
             if (g > 0.01f) {
-                drawRoundRect(
+                drawRect(
                     color = palette.glow,
-                    cornerRadius = cornerRadius,
                     style = glowStroke,
                     alpha = g * 0.55f
                 )
             }
 
-            // Subtle top edge line for a chiselled lip
-            drawRoundRect(
+            // Hard top edge line for a chiselled arcade lip
+            drawRect(
                 color = highlightColor,
-                topLeft = Offset(cornerRadius.x, borderPx * 0.6f),
-                size = Size(w - cornerRadius.x * 2f, borderPx * 0.7f),
-                cornerRadius = edgeCorner,
+                topLeft = Offset(borderPx, borderPx * 0.5f),
+                size = Size(w - borderPx * 2f, borderPx * 0.8f),
                 alpha = 0.55f + g * 0.35f
             )
+            // Corner ticks — classic cabinet plate
+            val tick = borderPx * 2.4f
+            drawRect(color = palette.iconPrimary, topLeft = Offset(0f, 0f), size = Size(tick, tick))
+            drawRect(color = palette.iconPrimary, topLeft = Offset(w - tick, 0f), size = Size(tick, tick))
+            drawRect(color = palette.iconPrimary, topLeft = Offset(0f, h - tick), size = Size(tick, tick))
+            drawRect(color = palette.iconPrimary, topLeft = Offset(w - tick, h - tick), size = Size(tick, tick))
         }
 
         Row(
@@ -306,17 +304,19 @@ fun MenuButtonCard(
                 Text(
                     text = title,
                     color = palette.title,
-                    fontSize = if (style == MenuButtonStyle.Primary) 17.sp else 15.sp,
-                    letterSpacing = 2.2.sp,
-                    fontWeight = FontWeight.SemiBold,
+                    fontSize = if (style == MenuButtonStyle.Primary) 16.sp else 14.sp,
+                    letterSpacing = 2.8.sp,
+                    fontWeight = FontWeight.Black,
+                    fontFamily = FontFamily.Monospace,
                     maxLines = 1
                 )
                 Spacer(Modifier.height(3.dp))
                 Text(
                     text = subtitle,
                     color = palette.subtitle,
-                    fontSize = 9.5.sp,
-                    letterSpacing = 0.7.sp,
+                    fontSize = 9.sp,
+                    letterSpacing = 1.2.sp,
+                    fontFamily = FontFamily.Monospace,
                     maxLines = 1
                 )
             }
@@ -355,12 +355,11 @@ private fun BadgeChip(
     val rimStroke = remember(density) { Stroke(width = with(density) { 1.dp.toPx() }) }
     Box(
         modifier = Modifier
-            .clip(RoundedCornerShape(50))
+            .clip(RoundedCornerShape(0.dp))
     ) {
         Canvas(Modifier.matchParentSize()) {
-            val radius = CornerRadius(size.height * 0.5f)
-            drawRoundRect(color = fill, cornerRadius = radius)
-            drawRoundRect(color = rim, cornerRadius = radius, style = rimStroke)
+            drawRect(color = fill)
+            drawRect(color = rim, style = rimStroke)
         }
         Text(
             text = text,
@@ -419,19 +418,15 @@ private fun IconBubble(
         contentAlignment = Alignment.Center
     ) {
         Canvas(Modifier.matchParentSize()) {
-            val r = this.size.minDimension * 0.5f
-            drawCircle(color = bubbleFill, radius = r, center = Offset(r, r))
-            drawCircle(
-                color = rimColor,
-                radius = r - rimStroke.width * 0.5f,
-                center = Offset(r, r),
-                style = rimStroke
-            )
+            val s = this.size.minDimension
+            drawRect(color = bubbleFill, size = Size(s, s))
+            drawRect(color = rimColor, style = rimStroke)
         }
         when (icon) {
             MenuIcon.ArReticle -> ArReticleIcon(primary, secondary, Modifier.size(size * 0.62f))
             MenuIcon.FloatingIsland -> FloatingIslandIcon(primary, secondary, Modifier.size(size * 0.66f))
             MenuIcon.ArchiveLayers -> ArchiveLayersIcon(primary, secondary, Modifier.size(size * 0.63f))
+            MenuIcon.OpenWorld -> OpenWorldIcon(primary, secondary, Modifier.size(size * 0.66f))
         }
     }
 }
@@ -527,6 +522,47 @@ private fun ArchiveLayersIcon(
             drawPath(mid, color = edge, style = layerStroke, alpha = 0.85f)
             drawPath(top, color = edge, style = layerStroke)
             drawCircle(color = secondary, radius = 4.5f, center = Offset(50f, 28f))
+        }
+    }
+}
+
+/** Open-world mark: sun over a wide horizon band (not a tabletop diorama). */
+@Composable
+private fun OpenWorldIcon(
+    primary: Color,
+    secondary: Color,
+    modifier: Modifier = Modifier
+) {
+    val horizon = remember {
+        Path().apply {
+            moveTo(8f, 62f)
+            cubicTo(28f, 48f, 72f, 48f, 92f, 62f)
+            lineTo(92f, 86f)
+            lineTo(8f, 86f)
+            close()
+        }
+    }
+    val horizonStroke = remember { Stroke(width = 3.2f, join = StrokeJoin.Round, cap = StrokeCap.Round) }
+    Canvas(modifier) {
+        withTransform({ scale(size.width / 100f, size.height / 100f, pivot = Offset.Zero) }) {
+            drawCircle(color = primary.copy(alpha = 0.92f), radius = 13f, center = Offset(50f, 30f))
+            drawCircle(color = secondary.copy(alpha = 0.55f), radius = 18f, center = Offset(50f, 30f))
+            drawPath(horizon, color = secondary.copy(alpha = 0.22f))
+            drawPath(horizon, color = primary, style = horizonStroke)
+            drawLine(
+                color = secondary,
+                start = Offset(18f, 72f),
+                end = Offset(38f, 72f),
+                strokeWidth = 3f,
+                cap = StrokeCap.Round
+            )
+            drawLine(
+                color = secondary,
+                start = Offset(54f, 78f),
+                end = Offset(82f, 78f),
+                strokeWidth = 3f,
+                cap = StrokeCap.Round
+            )
         }
     }
 }

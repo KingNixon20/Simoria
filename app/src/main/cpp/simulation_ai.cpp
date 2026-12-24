@@ -3059,16 +3059,20 @@ void Simulation::spawnAmbience() {
     brRng_.importState(rng_.exportState() ^ 0x00C0FFEE5EEDULL);
     int sx = world_.sizeX(), sy = world_.sizeY(), sz = world_.sizeZ();
     const float maxSpan = static_cast<float>(std::max(sx, sz));
+    // Exactly 12×6 rng_ draws (same as pre-change) so the main stream stays
+    // bit-identical for host tests. Extra storm cover is spawned later from
+    // wxRng_ (weather stream), which does not touch rng_.
     for (int i = 0; i < 12 && clCount_ < kMaxClouds; ++i) {
         int ci = clCount_++;
         clX_[ci] = rng_.nextFloat() * sx;
         clZ_[ci] = rng_.nextFloat() * sz;
         // Varied altitudes, floating well above the tallest peaks (scale-invariant
         // relative to the map span so they read high above any map shape).
-        clY_[ci] = maxSpan * (0.075f + rng_.nextFloat() * 0.060f);
-        // Slimmer puffs than the old 0.038..0.064 band — the render mesh
-        // stretches them along the drift axis, so scale only sets mass.
-        clScale_[ci] = maxSpan * (0.030f + rng_.nextFloat() * 0.020f);
+        clY_[ci] = maxSpan * (0.075f + rng_.nextFloat() * 0.075f);
+        // Mass band: some fat cauliflower and some thin wisps so the sky
+        // never looks like one stamped puff style (uses the same draw).
+        float massRoll = rng_.nextFloat();
+        clScale_[ci] = maxSpan * (0.022f + massRoll * massRoll * 0.036f);
         clSpeed_[ci] = 4.f + rng_.nextFloat() * 5.f;
         clSeed_[ci] = rng_.nextFloat() * 100.f;
     }
@@ -3501,11 +3505,13 @@ void Simulation::updateWeather(float dt) {
 
     // 4) Shed visual rain under raining cells (and across the map during a
     //    global god-rain), bounded by the shared weather particle budget.
+    //    Raining cells also keep topping up a wide cloud deck so showers
+    //    cover a larger footprint instead of a thin local pimple.
     int budget = kMaxRainParticles - rainParticleCount();
     if (budget > 0) {
         for (int c = 0; c < kMaxStormCells && budget > 0; ++c) {
             if (wcRainT_[c] <= 0.f) continue;
-            int want = wcStorm_[c] > 0.6f ? 7 : 4;
+            int want = wcStorm_[c] > 0.6f ? 10 : 6;
             for (int n = 0; n < want && budget > 0; ++n, --budget) {
                 float rx = wcX_[c] + wxRng_.range(-kStormRainRadius, kStormRainRadius);
                 float rz = wcZ_[c] + wxRng_.range(-kStormRainRadius, kStormRainRadius);
@@ -3513,6 +3519,28 @@ void Simulation::updateWeather(float dt) {
                 int iz = std::max(0, std::min(world_.sizeZ() - 1, static_cast<int>(rz)));
                 addRainDrop(rx, world_.walkSurfaceY(ix, iz) + wxRng_.range(30.f, 42.f),
                             rz, -8.f, 1);
+            }
+            // Keep a dense deck over wet cells (cheap: only when room remains).
+            int nearby = 0;
+            const float coverR2 = kStormRainRadius * kStormRainRadius * 2.5f;
+            for (int i = 0; i < clCount_; ++i) {
+                if (dist2(clX_[i], clZ_[i], wcX_[c], wcZ_[c]) < coverR2) ++nearby;
+            }
+            int wantClouds = wcStorm_[c] > 0.6f ? 12 : 8;
+            for (int n = 0; n < wantClouds - nearby && clCount_ < kMaxClouds; ++n) {
+                int i = clCount_++;
+                float ang = wxRng_.range(0.f, 6.2831855f);
+                float rad = wxRng_.range(20.f, kStormRainRadius * 1.8f);
+                clX_[i] = wcX_[c] + std::cos(ang) * rad;
+                clZ_[i] = wcZ_[c] + std::sin(ang) * rad;
+                clY_[i] = static_cast<float>(std::max(world_.sizeX(), world_.sizeZ())) *
+                          (0.085f + wxRng_.range(0.f, 0.05f));
+                clScale_[i] = static_cast<float>(std::max(world_.sizeX(), world_.sizeZ())) *
+                              wxRng_.range(0.028f, 0.052f);
+                clSpeed_[i] = wxRng_.range(2.5f, 5.f);
+                clSeed_[i] = wxRng_.range(0.f, 100.f);
+                clCell_[i] = static_cast<uint8_t>(c);
+                clDark_[i] = 0.45f;
             }
         }
         if (raining_) {

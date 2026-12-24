@@ -24,16 +24,16 @@ constexpr int kMaxAcorns = 160;
 constexpr int kMaxResources = 768;
 constexpr int kMaxSaplings = 256;
 constexpr int kMaxCampfires = 64;
-constexpr int kMaxClouds = 16;
+constexpr int kMaxClouds = 32;
 constexpr int kMaxFireflies = 64;
 constexpr int kMaxBirds = 48;
 constexpr int kBirdFlockCount = 4;
 // --- Weather cells (cloud grouping → rain → storm) ------------------------
 constexpr int kMaxStormCells = 3;
 // Clouds within this radius of a cell anchor count toward its rain mass.
-constexpr float kStormCloudRadius = 90.f;
-// Footprint of the rain the cell sheds on the ground.
-constexpr float kStormRainRadius = 55.f;
+constexpr float kStormCloudRadius = 110.f;
+// Footprint of the rain the cell sheds on the ground (wider in storms).
+constexpr float kStormRainRadius = 75.f;
 // Concurrent visual rain/lightning drops (element particles are capped at
 // kMaxParticles; this keeps weather from starving sculpt pours).
 constexpr int kMaxRainParticles = 180;

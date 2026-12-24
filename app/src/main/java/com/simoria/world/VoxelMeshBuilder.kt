@@ -217,10 +217,26 @@ object VoxelMeshBuilder {
     }
 
     /**
+     * Largest XZ footprint (blocks per side) that may use exact step=1
+     * (full micro-voxel [buildOpaqueRegion]). A single fine chunk (48²)
+     * keeps `TerrainSeamTest`'s step=1 identity guarantee. Anything larger
+     * (especially a 384² mega) would allocate a ~78 MB greedy mask plus a
+     * full-res mesh — the LOD→HD transition OOM.
+     */
+    private const val MAX_STEP1_REGION = 48
+
+    /** Cap on lod-grid cells; beyond this the step is coarsened, never full-res. */
+    private const val LOD_GRID_MAX_CELLS = 8_000_000
+
+    /**
      * Coarse opaque LOD mesh for a distant region: voxels are decimated to
      * [step]-sized cells with flat per-block colours (no per-corner AO), so
      * greedy merging collapses large flat areas into a handful of quads.
      * Water is excluded; overhangs narrower than [step] drop out by design.
+     *
+     * [step] is clamped up when the region is large: step=1 is only honoured
+     * for regions of [MAX_STEP1_REGION]² blocks or less. Oversized lod grids
+     * coarsen further instead of falling back to a full-res opaque build.
      */
     fun buildLodRegion(
         world: TerrainWorld,
@@ -230,19 +246,38 @@ object VoxelMeshBuilder {
         maxZ: Int,
         step: Int
     ): MeshData {
-        if (step <= 1) return buildOpaqueRegion(world, minX, minZ, maxX, maxZ)
-        val gx0 = minX / step
-        val gz0 = minZ / step
-        val gx1 = (maxX + step - 1) / step
-        val gz1 = (maxZ + step - 1) / step
-        val nx = gx1 - gx0
-        val nz = gz1 - gz0
-        if (nx <= 0 || nz <= 0) return EMPTY_MESH
+        val extentX = maxX - minX
+        val extentZ = maxZ - minZ
+        if (extentX <= 0 || extentZ <= 0) return EMPTY_MESH
+        var stepUse = step.coerceAtLeast(1)
+        if (stepUse <= 1) {
+            if (maxOf(extentX, extentZ) <= MAX_STEP1_REGION) {
+                // Exact micro-voxel lock for fine-chunk-sized regions (seam tests).
+                return buildOpaqueRegion(world, minX, minZ, maxX, maxZ)
+            }
+            // Mega-sized step=1 is a ~78 MB mask + full-res mesh — coarsen.
+            stepUse = 2
+        }
         val maxY = regionMaxY(world, minX, minZ, maxX, maxZ)
-        val ny = ((maxY + 1) + step - 1) / step
-        if (ny <= 0) return EMPTY_MESH
-        val total = nx * ny * nz
-        if (total > 8_000_000) return buildOpaqueRegion(world, minX, minZ, maxX, maxZ)
+
+        var gx0 = minX / stepUse
+        var gz0 = minZ / stepUse
+        var nx = (maxX + stepUse - 1) / stepUse - gx0
+        var nz = (maxZ + stepUse - 1) / stepUse - gz0
+        var ny = ((maxY + 1) + stepUse - 1) / stepUse
+        if (nx <= 0 || nz <= 0 || ny <= 0) return EMPTY_MESH
+        var total = nx * ny * nz
+        while (total > LOD_GRID_MAX_CELLS && stepUse < 64) {
+            stepUse *= 2
+            gx0 = minX / stepUse
+            gz0 = minZ / stepUse
+            nx = (maxX + stepUse - 1) / stepUse - gx0
+            nz = (maxZ + stepUse - 1) / stepUse - gz0
+            ny = ((maxY + 1) + stepUse - 1) / stepUse
+            if (nx <= 0 || nz <= 0 || ny <= 0) return EMPTY_MESH
+            total = nx * ny * nz
+        }
+        if (total > LOD_GRID_MAX_CELLS) return EMPTY_MESH
 
         if (lodGrid.size < total) lodGrid = ByteArray(total)
         val grid = lodGrid
@@ -250,7 +285,7 @@ object VoxelMeshBuilder {
         for (gy in 0 until ny) {
             for (gz in 0 until nz) {
                 for (gx in 0 until nx) {
-                    grid[p++] = lodCellBlock(world, gx0 + gx, gy, gz0 + gz, step).toByte()
+                    grid[p++] = lodCellBlock(world, gx0 + gx, gy, gz0 + gz, stepUse).toByte()
                 }
             }
         }
@@ -286,13 +321,13 @@ object VoxelMeshBuilder {
                         when (nAxis) { 0 -> { gx = slice; gy = 0; gz = 0 }; 1 -> { gy = slice; gx = 0; gz = 0 }; else -> { gz = slice; gx = 0; gy = 0 } }
                         when (uAxis) { 0 -> gx = ui; 1 -> gy = ui; else -> gz = ui }
                         when (vAxis) { 0 -> gx = vi; 1 -> gy = vi; else -> gz = vi }
-                        val selfId = cellAt(grid, world, gx0, gz0, nx, ny, nz, gx, gy, gz, step)
+                        val selfId = cellAt(grid, world, gx0, gz0, nx, ny, nz, gx, gy, gz, stepUse)
                         if (selfId == 0) continue
                         val selfType = BlockType.fromId(selfId)
                         if (selfType.isLiquid) continue
                         val otherId = cellAt(
                             grid, world, gx0, gz0, nx, ny, nz,
-                            gx + nrmX, gy + nrmY, gz + nrmZ, step
+                            gx + nrmX, gy + nrmY, gz + nrmZ, stepUse
                         )
                         var visible = otherId == 0
                         if (!visible) {
@@ -328,16 +363,16 @@ object VoxelMeshBuilder {
                         attr[3] = rgba[0]; attr[4] = rgba[1]; attr[5] = rgba[2]
                         attr[6] = if (type.isLiquid) 1f else rgba[3]
                         val planeCoord = when (nAxis) {
-                            0 -> minX + (slice + planeOff) * step
-                            1 -> (slice + planeOff) * step
-                            else -> minZ + (slice + planeOff) * step
+                            0 -> minX + (slice + planeOff) * stepUse
+                            1 -> (slice + planeOff) * stepUse
+                            else -> minZ + (slice + planeOff) * stepUse
                         }
                         val uBase = when (uAxis) { 0 -> minX; 2 -> minZ; else -> 0 }
                         val vBase = when (vAxis) { 0 -> minX; 2 -> minZ; else -> 0 }
                         emitLodQuad(
                             out, face, planeCoord,
-                            uBase + ui * step, uBase + (ui + w) * step,
-                            vBase + vi * step, vBase + (vi + h) * step,
+                            uBase + ui * stepUse, uBase + (ui + w) * stepUse,
+                            vBase + vi * stepUse, vBase + (vi + h) * stepUse,
                             attr,
                             FACE_OVERLAP
                         )
@@ -352,7 +387,10 @@ object VoxelMeshBuilder {
         }
         // Perimeter apron seals coarse/fine height mismatches at partition edges.
         appendRegionSkirt(out, world, minX, minZ, maxX, maxZ, depth = SKIRT_DEPTH)
-        return out.toMesh(copyArrays = false)
+        // Copy into pooled arrays so callers can recycle() safely. Returning
+        // the shared meshWriter storage (copyArrays=false) and then recycling
+        // aliases live writer arrays into floatPool/intPool.
+        return out.toMesh(copyArrays = true)
     }
 
     private fun cellAt(

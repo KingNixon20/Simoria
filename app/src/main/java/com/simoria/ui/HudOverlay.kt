@@ -73,6 +73,7 @@ private val SandTint = Color(0xFFF2D48A)
 private val SandPalette = mapOf('A' to Color(0xFFF2D48A), 'B' to Color(0xFFC99A4E))
 private val DirtPalette = mapOf('A' to Color(0xFFB97A45), 'B' to Color(0xFF7A4A29))
 private val WaterPalette = mapOf('A' to Color(0xFF6BC4F5), 'B' to Color(0xFF2F7FBF))
+private val RainPalette = mapOf('A' to Color(0xFF8FB8E8), 'B' to Color(0xFF4A6FA5))
 private val GrassPalette = mapOf('A' to Color(0xFF66B24A), 'B' to Color(0xFF3F8A3C))
 private val AshPalette = mapOf('A' to Color(0xFF9A9088), 'B' to Color(0xFF5B5550))
 private val SnowPalette = mapOf('A' to Color(0xFFDCEFF8), 'B' to Color(0xFF9EC9E0))
@@ -1675,6 +1676,7 @@ private fun elementTint(element: CreateElement): Color = when (element) {
     CreateElement.ASH -> Color(0xFF9A9088)
     CreateElement.SNOW -> Color(0xFFDCEFF8)
     CreateElement.MUD -> Color(0xFF6B523C)
+    CreateElement.RAINCLOUD -> Color(0xFF8FB8E8)
 }
 
 private fun drawElementSprite(element: CreateElement, scope: DrawScope) = with(scope) {
@@ -1689,6 +1691,7 @@ private fun drawElementSprite(element: CreateElement, scope: DrawScope) = with(s
         CreateElement.ASH -> drawSprite(SPR_SAND, AshPalette)
         CreateElement.SNOW -> drawSprite(SPR_SAND, SnowPalette)
         CreateElement.MUD -> drawSprite(SPR_DIRT, MudPalette)
+        CreateElement.RAINCLOUD -> drawSprite(SPR_RAIN, RainPalette)
     }
 }
 

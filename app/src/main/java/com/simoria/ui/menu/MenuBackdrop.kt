@@ -5,6 +5,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.State
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
@@ -540,3 +541,187 @@ fun AnimatedIslandBackdrop(
 
 private val MoteWarm = Color(0xFFFFF0C2)
 private val MoteCool = Color(0xFFE6FBEA)
+
+// ---------------------------------------------------------------------------
+// 32-bit arcade attract-mode backdrop
+// ---------------------------------------------------------------------------
+
+internal val ArcadeVoid = Color(0xFF070912)
+internal val ArcadeDeep = Color(0xFF0C1230)
+internal val ArcadeCyan = Color(0xFF27E0FF)
+internal val ArcadeMagenta = Color(0xFFFF3CAC)
+internal val ArcadeViolet = Color(0xFF7B4DFF)
+internal val ArcadeSun = Color(0xFFFFB347)
+internal val ArcadeScan = Color(0x14000000)
+
+/**
+ * CRT-style arcade title backdrop: starfield, perspective neon grid, a
+ * banded synth sun, scanlines and vignette. Motion is driven by one
+ * infinite clock so the Canvas never recomposes per frame.
+ */
+@Composable
+fun ArcadeBackdrop(modifier: Modifier = Modifier) {
+    val transition = rememberInfiniteTransition(label = "arcadeBg")
+    val t by transition.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 48_000, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "arcadeT"
+    )
+
+    // Stable star field (unit coords + twinkle phase + layer speed).
+    val stars = remember {
+        val rnd = Random(0xA11CE)
+        val xs = FloatArray(96)
+        val ys = FloatArray(96)
+        val phs = FloatArray(96)
+        for (i in 0 until 96) {
+            xs[i] = rnd.nextFloat()
+            ys[i] = rnd.nextFloat() * 0.72f
+            phs[i] = rnd.nextFloat()
+        }
+        arrayOf(xs, ys, phs)
+    }
+
+    Canvas(modifier) {
+        val w: Float = size.width
+        val h: Float = size.height
+        if (w <= 0f || h <= 0f) return@Canvas
+        val clock: Float = t
+
+        // --- Sky void ---
+        drawRect(
+            brush = Brush.verticalGradient(
+                0f to ArcadeDeep,
+                0.55f to ArcadeVoid,
+                1f to Color(0xFF12081C)
+            )
+        )
+
+        // --- Drifting stars (two parallax layers) ---
+        val xs = stars[0]
+        val ys = stars[1]
+        val phs = stars[2]
+        for (i in xs.indices) {
+            val layer: Float = if (i % 3 == 0) 1.35f else 0.7f
+            val x: Float = ((xs[i] + clock * 0.04f * layer) % 1f) * w
+            val y: Float = ys[i] * h
+            val tw: Float = 0.45f + 0.55f * (0.5f + 0.5f * sin((clock * 40f + phs[i] * 12f).toDouble()).toFloat())
+            val r: Float = if (i % 7 == 0) 1.8f else 1.1f
+            drawCircle(
+                color = if (i % 5 == 0) ArcadeCyan else Color.White,
+                radius = r,
+                center = Offset(x, y),
+                alpha = tw * 0.9f
+            )
+        }
+
+        // --- Synth sun (banded disc) ---
+        val sunCx: Float = w * 0.5f
+        val sunCy: Float = h * 0.58f
+        val sunR: Float = min(w, h) * 0.22f
+        drawCircle(
+            brush = Brush.verticalGradient(
+                0f to ArcadeSun,
+                0.45f to ArcadeMagenta,
+                1f to ArcadeViolet
+            ),
+            radius = sunR,
+            center = Offset(sunCx, sunCy)
+        )
+        // Horizontal cut bands through the lower sun
+        for (b in 0 until 7) {
+            val y0: Float = sunCy - sunR + sunR * (0.42f + b * 0.085f)
+            val bandH: Float = sunR * 0.028f * (1f + b * 0.35f)
+            drawRect(
+                color = ArcadeVoid,
+                topLeft = Offset(sunCx - sunR * 1.05f, y0),
+                size = Size(sunR * 2.1f, bandH)
+            )
+        }
+        // Soft glow ring
+        drawCircle(
+            color = ArcadeMagenta.copy(alpha = 0.18f),
+            radius = sunR * 1.35f,
+            center = Offset(sunCx, sunCy)
+        )
+
+        // --- Perspective neon grid (scrolls toward the viewer) ---
+        val horizon = h * 0.62f
+        val gridBottom = h * 1.02f
+        val vanishX = w * 0.5f
+        val scroll: Float = (clock * 0.55f) % 1f
+        val gridStroke = Stroke(width = 1.2f)
+        // Horizontal lines with accelerating spacing
+        for (i in 0 until 18) {
+            val u: Float = (i + scroll) / 18f
+            val yy: Float = horizon + (gridBottom - horizon) * (u * u)
+            val a: Float = 0.18f + 0.55f * u
+            drawLine(
+                color = ArcadeCyan.copy(alpha = a),
+                start = Offset(0f, yy),
+                end = Offset(w, yy),
+                strokeWidth = 1f + u * 1.6f
+            )
+        }
+        // Radial verticals toward vanishing point
+        for (i in -10..10) {
+            val xEdge: Float = vanishX + i * (w * 0.12f)
+            drawLine(
+                color = ArcadeMagenta.copy(alpha = 0.28f),
+                start = Offset(vanishX, horizon),
+                end = Offset(xEdge, gridBottom),
+                strokeWidth = 1.2f
+            )
+        }
+        // Horizon glow bar
+        drawRect(
+            brush = Brush.horizontalGradient(
+                0f to ArcadeCyan.copy(alpha = 0f),
+                0.5f to ArcadeCyan.copy(alpha = 0.85f),
+                1f to ArcadeMagenta.copy(alpha = 0f)
+            ),
+            topLeft = Offset(0f, horizon - 1.5f),
+            size = Size(w, 3f)
+        )
+
+        // --- CRT scanlines ---
+        val lineGap = 3f
+        var y = 0f
+        while (y < h) {
+            drawRect(
+                color = ArcadeScan,
+                topLeft = Offset(0f, y),
+                size = Size(w, 1f)
+            )
+            y += lineGap
+        }
+
+        // --- Vignette ---
+        drawRect(
+            brush = Brush.radialGradient(
+                0.45f to Color.Transparent,
+                1f to Color(0xCC05070E),
+                center = Offset(w * 0.5f, h * 0.48f),
+                radius = maxOf(w, h) * 0.72f
+            )
+        )
+    }
+}
+
+/** Thin cyan/magenta CRT bezel used around the menu chrome. */
+@Composable
+fun ArcadeScanlineOverlay(modifier: Modifier = Modifier) {
+    Canvas(modifier) {
+        val w = size.width
+        val h = size.height
+        var y = 0f
+        while (y < h) {
+            drawRect(color = ArcadeScan, topLeft = Offset(0f, y), size = Size(w, 1f))
+            y += 3f
+        }
+    }
+}

@@ -1109,8 +1109,9 @@ void Simulation::processCommands() {
             }
             case CMD_SUMMON_STORM: {
                 // Park the least-busy weather cell on the summoned spot,
-                // start its rain immediately, and bank clouds overhead (spawn
-                // a couple when the sky is empty so the button always reads).
+                // start its rain immediately, and bank a wide cloud deck
+                // overhead (spawn a small flock when the sky is empty so the
+                // tap always reads as weather arriving).
                 const float sxw = static_cast<float>(world_.sizeX());
                 const float szw = static_cast<float>(world_.sizeZ());
                 const float wx = clampf(c.a, 48.f, sxw - 48.f);
@@ -1126,9 +1127,11 @@ void Simulation::processCommands() {
                 wcAng_[cell] = wxRng_.range(0.f, 6.2831855f);
                 wcMoist_[cell] = 0.55f;
                 wcRainT_[cell] = std::max(wcRainT_[cell], 22.f + wxRng_.range(0.f, 12.f));
-                // Yank the four nearest clouds onto this bank (halfway there
-                // so the grouping reads immediately, not after a slow drift).
-                for (int n = 0; n < 4 && clCount_ > 0; ++n) {
+                // Yank the nearest clouds onto this bank (halfway there so the
+                // grouping reads immediately). Cap the yank so we do not strip
+                // the rest of the map of cover.
+                int yanked = 0;
+                for (int n = 0; n < 10 && clCount_ > 0 && yanked < 8; ++n) {
                     int bestI = -1;
                     float bestD = 3.4e38f;
                     for (int i = 0; i < clCount_; ++i) {
@@ -1139,18 +1142,24 @@ void Simulation::processCommands() {
                     clCell_[bestI] = static_cast<uint8_t>(cell);
                     clX_[bestI] += (wx - clX_[bestI]) * 0.6f;
                     clZ_[bestI] += (wz - clZ_[bestI]) * 0.6f;
+                    ++yanked;
                 }
-                // Always top the bank up with a couple of fresh clouds.
+                // Always top the bank up with a wide deck of fresh clouds —
+                // the tap is meant to *become* weather, not just grey one puff.
                 const float span = std::max(sxw, szw);
-                int want = std::min(3, kMaxClouds - clCount_);
+                int want = std::min(10, kMaxClouds - clCount_);
                 for (int n = 0; n < want; ++n) {
                     int i = clCount_++;
                     float j = wxRng_.range(0.f, 6.2831855f);
-                    float r = wxRng_.range(8.f, 42.f);
+                    // Wide ring so rain covers a larger footprint, with a few
+                    // tight cores mixed in.
+                    float r = (n < 3) ? wxRng_.range(10.f, 36.f)
+                                      : wxRng_.range(40.f, 110.f);
                     clX_[i] = wx + std::cos(j) * r;
                     clZ_[i] = wz + std::sin(j) * r;
-                    clY_[i] = span * (0.085f + wxRng_.range(0.f, 0.04f));
-                    clScale_[i] = span * wxRng_.range(0.032f, 0.048f);
+                    clY_[i] = span * (0.085f + wxRng_.range(0.f, 0.055f));
+                    // Varied mass: some fat cauliflower, some thin wisps.
+                    clScale_[i] = span * wxRng_.range(0.028f, 0.058f);
                     clSpeed_[i] = wxRng_.range(2.5f, 5.f);
                     clSeed_[i] = wxRng_.range(0.f, 100.f);
                     clCell_[i] = static_cast<uint8_t>(cell);

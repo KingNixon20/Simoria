@@ -365,8 +365,10 @@ constexpr int kFrameAnimalCap = 256;
 // 1300→1200 when the particle stride grew a visual-flavor word (weather
 // rain/lightning) — the fixed extras/falling tail at 64768+ must not move.
 constexpr int kFrameParticleCap = 1200;
-constexpr int kFrameCloudCap = 16;
-constexpr int kFrameCampfireCap = 64;
+constexpr int kFrameCloudCap = 32;
+// Campfires trimmed 64→48 so the cloud cap can grow 16→32 without moving
+// the fixed extras/falling tail at 64768+.
+constexpr int kFrameCampfireCap = 48;
 constexpr int kFrameBirdCap = 48;
 
 constexpr int kVillagerStride = 12; // floats

@@ -18,7 +18,9 @@ enum class CreateElement(val isParticle: Boolean, val label: String) {
     GRASS(true, "GRASS"),
     ASH(true, "ASH"),
     SNOW(true, "SNOW"),
-    MUD(true, "MUD");
+    MUD(true, "MUD"),
+    /** Places a raincloud bank at the tap point (same gesture as animals). */
+    RAINCLOUD(false, "RAINCLOUD");
 
     companion object {
         const val MIN_BRUSH = 1

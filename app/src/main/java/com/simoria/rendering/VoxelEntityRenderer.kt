@@ -1560,14 +1560,22 @@ class VoxelEntityRenderer {
         val ny = 7
         val nz = 17
 
-        // Per-cloud lean so a flock never looks stamped.
+        // Per-cloud identity so a flock never looks stamped. puff/flat pull
+        // the silhouette between a fat cauliflower and a thin wisp.
         val j = seed * 12.9898f
         val ox = sin(j) * 0.14f
         val oz = cos(j * 1.37f) * 0.18f
         val lean = sin(j * 0.7f) * 0.10f
+        val puff = 0.78f + 0.44f * (0.5f + 0.5f * sin(j * 2.17f)) // 0.78..1.22
+        val tall = 0.72f + 0.50f * (0.5f + 0.5f * cos(j * 1.63f)) // 0.72..1.22
+        val stretch = 0.88f + 0.28f * (0.5f + 0.5f * sin(j * 0.41f))
+        val flatY = mix(-0.52f, -0.30f, 0.5f + 0.5f * sin(j * 3.11f))
+        val hasCap = sin(j * 5.3f) > -0.25f
+        val hasCrown2 = sin(j * 4.1f) > -0.55f
+        val hasShoulders = cos(j * 2.7f) > -0.35f
+        // Slight warm/cool per cloud so banks don't share one albedo.
+        val warm = 0.5f + 0.5f * sin(j * 1.9f)
 
-        // Flat cut — lobes sit on a deck, not a bowl.
-        val flatY = -0.42f
         // Storm shading: white cumulus eases toward a slate crown over a
         // bruised underside as the cell's intensity climbs (dark 0..1).
         val dk = dark.coerceIn(0f, 1f)
@@ -1577,37 +1585,52 @@ class VoxelEntityRenderer {
             if (y < flatY) continue
             val t = (y - flatY) / (1f - flatY)
             // White crown → soft blue-white mid → cool underside.
-            val cr = mix(0.90f + 0.10f * t, 0.44f - 0.14f * (1f - t), dk)
-            val cg = mix(0.92f + 0.08f * t, 0.46f - 0.14f * (1f - t), dk)
-            val cb = mix(0.96f + 0.04f * t, 0.56f - 0.12f * (1f - t), dk)
-            val wy = cy + (iy - (ny - 1f) * 0.5f) * vox
+            val cr0 = mix(0.90f + 0.10f * t, 0.44f - 0.14f * (1f - t), dk)
+            val cg0 = mix(0.92f + 0.08f * t, 0.46f - 0.14f * (1f - t), dk)
+            val cb0 = mix(0.96f + 0.04f * t, 0.56f - 0.12f * (1f - t), dk)
+            val cr = (cr0 * (0.97f + 0.06f * warm)).coerceIn(0f, 1f)
+            val cg = (cg0 * (1.01f - 0.04f * warm)).coerceIn(0f, 1f)
+            val cb = (cb0 * (1.04f - 0.08f * warm)).coerceIn(0f, 1f)
+            val wy = cy + (iy - (ny - 1f) * 0.5f) * vox * tall
             for (ix in 0 until nx) {
                 val x = ix / (nx - 1f) * 2f - 1f
                 val wx = cx + (ix - (nx - 1f) * 0.5f) * vox
                 for (iz in 0 until nz) {
                     val z = iz / (nz - 1f) * 2f - 1f
-                    // Wide flat keel along the drift axis.
-                    val inBase = ellipsoid(x, y, z, 0f, -0.22f, 0f, 0.78f, 0.42f, 1.05f)
+                    // Wide flat keel along the drift axis (thicker when puffier).
+                    val inBase = ellipsoid(x, y, z, 0f, -0.22f, 0f,
+                        0.78f * puff, 0.42f * (0.85f + 0.30f * puff), 1.05f * stretch)
                     // Fat central cauliflower — the main puff.
                     val inCrown = ellipsoid(
                         x, y, z,
                         ox, 0.30f, oz,
-                        0.52f, 0.62f, 0.68f
+                        0.52f * puff, 0.62f * tall * puff, 0.68f * stretch
                     )
                     // Secondary crown lobe offset for a stacked-cotton top.
-                    val inCrown2 = ellipsoid(
+                    val inCrown2 = hasCrown2 && ellipsoid(
                         x, y, z,
-                        ox + lean * 0.5f, 0.48f, oz - 0.16f,
-                        0.40f, 0.48f, 0.52f
+                        ox + lean * 0.5f, 0.48f * tall, oz - 0.16f,
+                        0.40f * puff, 0.48f * tall * puff, 0.52f * stretch
                     )
                     // Nose / tail stretch the silhouette end-to-end.
-                    val inNose = ellipsoid(x, y, z, ox * 0.5f, -0.10f, 0.80f, 0.40f, 0.36f, 0.50f)
-                    val inTail = ellipsoid(x, y, z, -ox * 0.4f, -0.12f, -0.78f, 0.42f, 0.34f, 0.54f)
+                    val inNose = ellipsoid(x, y, z, ox * 0.5f, -0.10f, 0.80f,
+                        0.40f * puff, 0.36f * tall, 0.50f * stretch)
+                    val inTail = ellipsoid(x, y, z, -ox * 0.4f, -0.12f, -0.78f,
+                        0.42f * puff, 0.34f * tall, 0.54f * stretch)
                     // Shoulder bumps break the keel into cauliflower lobes.
-                    val inShoulderL = ellipsoid(x, y, z, -0.55f - lean, 0.06f, 0.12f, 0.34f, 0.40f, 0.48f)
-                    val inShoulderR = ellipsoid(x, y, z, 0.55f + lean, 0.08f, -0.08f, 0.36f, 0.42f, 0.50f)
-                    // Small cap puffs on the very top.
-                    val inCap = ellipsoid(x, y, z, ox * 0.3f, 0.72f, oz * 0.4f, 0.30f, 0.32f, 0.36f)
+                    val inShoulderL = hasShoulders && ellipsoid(
+                        x, y, z, -0.55f - lean, 0.06f, 0.12f,
+                        0.34f * puff, 0.40f * tall, 0.48f * stretch
+                    )
+                    val inShoulderR = hasShoulders && ellipsoid(
+                        x, y, z, 0.55f + lean, 0.08f, -0.08f,
+                        0.36f * puff, 0.42f * tall, 0.50f * stretch
+                    )
+                    // Small cap puffs on the very top (puffy clouds only).
+                    val inCap = hasCap && ellipsoid(
+                        x, y, z, ox * 0.3f, 0.72f * tall, oz * 0.4f,
+                        0.30f * puff, 0.32f * tall, 0.36f * stretch
+                    )
                     if (!inBase && !inCrown && !inCrown2 && !inNose &&
                         !inTail && !inShoulderL && !inShoulderR && !inCap
                     ) continue

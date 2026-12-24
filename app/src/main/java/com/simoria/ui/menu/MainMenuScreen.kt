@@ -71,17 +71,17 @@ import java.util.Date
 import java.util.Locale
 
 /**
- * Simoria title screen: a sunlit tabletop diorama backdrop behind the
- * AR / NON-AR / Load World entry points and the saved-world picker.
+ * 32-bit arcade attract-mode title: neon grid / starfield backdrop behind
+ * AR / World Table / World / Load World entry points and the saved-world picker.
  *
- * Fully procedural (Canvas / paths / pre-baked grain bitmap), with the
- * animated layers reading their clocks only inside draw lambdas so the
- * composition never recomposes per frame.
+ * Fully procedural (Canvas / paths), with animated layers reading their
+ * clocks only inside draw lambdas so the composition never recomposes per frame.
  */
 @Composable
 fun MainMenuScreen(
     onStartAr: () -> Unit,
     onStartNonAr: () -> Unit,
+    onStartWorld: () -> Unit,
     onLoadWorld: (WorldStore.SaveInfo) -> Unit,
     saves: List<WorldStore.SaveInfo>,
     loadedName: String?,
@@ -93,8 +93,7 @@ fun MainMenuScreen(
     var showSaves by rememberSaveable { mutableStateOf(false) }
 
     Box(modifier = modifier.fillMaxSize()) {
-        AnimatedIslandBackdrop(Modifier.fillMaxSize())
-        GrainOverlay(Modifier.fillMaxSize())
+        ArcadeBackdrop(Modifier.fillMaxSize())
 
         if (showSaves) {
             SavePickerPage(
@@ -112,6 +111,7 @@ fun MainMenuScreen(
                 loadedName = loadedName,
                 onStartAr = onStartAr,
                 onStartNonAr = onStartNonAr,
+                onStartWorld = onStartWorld,
                 onOpenSaves = {
                     onRefreshSaves()
                     showSaves = true
@@ -129,6 +129,7 @@ private fun MenuHome(
     loadedName: String?,
     onStartAr: () -> Unit,
     onStartNonAr: () -> Unit,
+    onStartWorld: () -> Unit,
     onOpenSaves: () -> Unit,
     audioMuted: Boolean,
     onToggleAudio: () -> Unit
@@ -165,10 +166,7 @@ private fun MenuHome(
                 Spacer(Modifier.height(8.dp))
                 Text(
                     text = "TABLETOP ECOSYSTEM",
-                    color = Alabaster.copy(alpha = 0.72f),
-                    fontSize = 10.5.sp,
-                    letterSpacing = 4.2.sp,
-                    fontWeight = FontWeight.Light,
+                    style = arcadeSubtitleStyle,
                     textAlign = TextAlign.Center
                 )
             }
@@ -201,7 +199,7 @@ private fun MenuHome(
                         .then(revealModifier(started, delayMillis = 160, slideDp = 26.dp))
                 )
                 MenuButtonCard(
-                    title = "NON-AR MODE",
+                    title = "WORLD TABLE",
                     subtitle = "Free tabletop sandbox",
                     icon = MenuIcon.FloatingIsland,
                     style = MenuButtonStyle.Secondary,
@@ -209,6 +207,16 @@ private fun MenuHome(
                     modifier = Modifier
                         .fillMaxWidth()
                         .then(revealModifier(started, delayMillis = 240, slideDp = 26.dp))
+                )
+                MenuButtonCard(
+                    title = "WORLD",
+                    subtitle = "Open sky · giant terrain",
+                    icon = MenuIcon.OpenWorld,
+                    style = MenuButtonStyle.Secondary,
+                    onClick = onStartWorld,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .then(revealModifier(started, delayMillis = 280, slideDp = 26.dp))
                 )
                 MenuButtonCard(
                     title = "LOAD WORLD",
@@ -226,16 +234,17 @@ private fun MenuHome(
                     onClick = onOpenSaves,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .then(revealModifier(started, delayMillis = 320, slideDp = 26.dp))
+                        .then(revealModifier(started, delayMillis = 340, slideDp = 26.dp))
                 )
             }
 
             Spacer(Modifier.height(22.dp))
             Text(
-                text = "Camera permission is requested only in AR mode",
-                color = Alabaster.copy(alpha = 0.5f),
-                fontSize = 8.5.sp,
-                letterSpacing = 0.8.sp,
+                text = "CAMERA ONLY IN AR MODE  ·  1-4 PLAYERS",
+                color = ArcadeCyan.copy(alpha = 0.75f),
+                fontSize = 9.sp,
+                fontFamily = FontFamily.Monospace,
+                letterSpacing = 1.6.sp,
                 textAlign = TextAlign.Center,
                 modifier = revealModifier(started, delayMillis = 420, slideDp = 10.dp)
             )
@@ -269,16 +278,24 @@ private fun MenuHome(
 // ---------------------------------------------------------------------------
 
 private val titleTextStyle = TextStyle(
-    color = Ivory,
-    fontFamily = FontFamily.Serif,
-    fontWeight = FontWeight.Normal,
-    fontSize = 42.sp,
-    letterSpacing = 11.sp,
+    color = Color(0xFFF4F7FF),
+    fontFamily = FontFamily.Monospace,
+    fontWeight = FontWeight.Black,
+    fontSize = 40.sp,
+    letterSpacing = 8.sp,
     shadow = Shadow(
-        color = Color(0x701C3A32),
-        offset = Offset(0f, 4f),
-        blurRadius = 14f
+        color = Color(0xFFFF3CAC),
+        offset = Offset(0f, 3f),
+        blurRadius = 0f
     )
+)
+
+private val arcadeSubtitleStyle = TextStyle(
+    color = ArcadeCyan,
+    fontFamily = FontFamily.Monospace,
+    fontWeight = FontWeight.Bold,
+    fontSize = 11.sp,
+    letterSpacing = 4.sp
 )
 
 @Composable
@@ -365,22 +382,24 @@ private inline fun androidx.compose.ui.graphics.drawscope.DrawScope.withTransfor
 private fun SubtitleRule() {
     val brush = remember {
         Brush.horizontalGradient(
-            0f to Gold.copy(alpha = 0f),
-            0.5f to Gold.copy(alpha = 0.9f),
-            1f to Gold.copy(alpha = 0f)
+            0f to ArcadeCyan.copy(alpha = 0f),
+            0.5f to ArcadeCyan.copy(alpha = 1f),
+            1f to ArcadeMagenta.copy(alpha = 0f)
         )
     }
     Canvas(
         modifier = Modifier
-            .width(120.dp)
-            .height(5.dp)
+            .width(160.dp)
+            .height(6.dp)
     ) {
         val cy = size.height * 0.5f
         drawRect(
             brush = brush,
-            topLeft = Offset(0f, cy - 1f),
-            size = Size(size.width, 1.6f)
+            topLeft = Offset(0f, cy - 1.5f),
+            size = Size(size.width, 3f)
         )
+        drawRect(color = ArcadeCyan, topLeft = Offset(0f, cy - 3f), size = Size(3f, 6f))
+        drawRect(color = ArcadeMagenta, topLeft = Offset(size.width - 3f, cy - 3f), size = Size(3f, 6f))
     }
 }
 
@@ -389,31 +408,31 @@ private fun LoadedWorldChip(
     name: String,
     modifier: Modifier = Modifier
 ) {
-    val shape = remember { RoundedCornerShape(50) }
-    val fill = remember { Color(0xCC17372D) }
-    val rim = remember { Color(0xB3D9B96B) }
-    val dot = remember { Color(0xFF9BE3A8) }
+    val shape = remember { RoundedCornerShape(0.dp) }
+    val fill = remember { Color(0xCC120A28) }
+    val rim = remember { ArcadeCyan }
+    val dot = remember { ArcadeMagenta }
     Row(
         modifier = modifier
             .clip(shape)
             .background(fill)
-            .border(1.dp, rim, shape)
+            .border(2.dp, rim, shape)
             .padding(horizontal = 14.dp, vertical = 7.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         Box(
             modifier = Modifier
                 .size(6.dp)
-                .clip(RoundedCornerShape(50))
                 .background(dot)
         )
         Spacer(Modifier.width(8.dp))
         Text(
             text = "LOADED · $name",
-            color = Color(0xFFE9F4DD),
+            color = ArcadeCyan,
+            fontFamily = FontFamily.Monospace,
             fontSize = 9.5.sp,
             letterSpacing = 1.4.sp,
-            fontWeight = FontWeight.Medium,
+            fontWeight = FontWeight.Bold,
             maxLines = 1
         )
     }

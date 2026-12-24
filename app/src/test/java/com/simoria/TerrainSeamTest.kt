@@ -109,6 +109,28 @@ class TerrainSeamTest {
     }
 
     @Test
+    fun largeStepOneLodCoarsensInsteadOfFullRes() {
+        // A mega-scale region must not take the full micro-voxel path —
+        // that is the LOD→HD OOM. Use a height checkerboard so greedy+AO
+        // cannot collapse the fine mesh to a handful of quads.
+        val size = 96
+        val w = TerrainWorld(size, 32, size)
+        for (z in 0 until size) {
+            for (x in 0 until size) {
+                val h = if ((x + z) % 2 == 0) 4 else 12
+                for (y in 0..h) w.setBlock(x, y, z, BlockType.STONE)
+            }
+        }
+        val fine = VoxelMeshBuilder.buildOpaqueRegion(w, 0, 0, size, size)
+        val lod = VoxelMeshBuilder.buildLodRegion(w, 0, 0, size, size, 1)
+        assertTrue("fine mesh should be large on noisy terrain", fine.vertexCount > 1000)
+        assertTrue(
+            "large step=1 must coarsen (lod=${lod.vertexCount} fine=${fine.vertexCount})",
+            lod.vertexCount * 2 < fine.vertexCount
+        )
+    }
+
+    @Test
     fun coarseLodEmitsPerimeterSkirt() {
         val w = filledWorld(48, 6)
         val coarse = VoxelMeshBuilder.buildLodRegion(w, 0, 0, 48, 48, 4)

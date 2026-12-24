@@ -166,9 +166,9 @@ fun SettingsOverlay(
             SettingSection(
                 title = "ROOM BLUR",
                 hint = when (roomBlur) {
-                    RoomBlur.OFF -> "Full-res sharp room (HIGH preset; LOW/BAL use low-res)"
+                    RoomBlur.OFF -> "Sharp HDRI room skybox (cheapest · 1 draw)"
                     RoomBlur.LOW -> "Half-res 2-pass defocus behind the map"
-                    RoomBlur.HIGH -> "Quarter-res wide defocus · cheapest room"
+                    RoomBlur.HIGH -> "Quarter-res wide defocus · softest room"
                 },
                 accent = SetAmber
             ) {

@@ -414,9 +414,9 @@ void main() {
 """.trimIndent()
 
     /**
-     * Fullscreen room backdrop: reconstructs a world-space view ray from NDC
-     * (raymarched living-room interior). `vNdc` rides along for the soft
-     * screen-edge vignette. NON-AR only.
+     * Fullscreen room skybox: reconstructs a world-space view ray from NDC
+     * and samples a baked equirectangular room HDRI. One texture fetch
+     * instead of the old ~20-box raymarch. NON-AR only.
      */
     val SKY_VERTEX = """
 #version 300 es
@@ -435,445 +435,57 @@ void main() {
 }
 """.trimIndent()
 
+    /**
+     * Room / outdoor skybox. `uOutdoor=1` draws a simple open-sky gradient
+     * (no texture); `uOutdoor=0` samples the baked equirect room HDRI.
+     */
     val SKY_FRAGMENT = """
 #version 300 es
 precision highp float;
 in vec3 vRayDir;
 in vec2 vNdc;
 
+uniform sampler2D uRoomHdr;
 uniform vec3 uSkyTint;
-uniform vec3 uLightDir;
-uniform vec3 uLightColor;
 uniform float uAmbient;
-uniform float uTime;
-uniform vec3 uCamPos;
-uniform float uTableHalfX;
-uniform float uTableHalfZ;
+uniform float uOutdoor;
 
 out vec4 fragColor;
 
-// Tight study: walls sit close around the table (table half ≈ 0.91×0.49)
-// so there is far less empty floor on every side than the old ±4.5 box.
-const float ROOM_RX = 3.2;
-const float ROOM_RZ = 3.2;
-const float FLOOR_Y = -0.75;
-const float CEIL_Y = 2.15;
-
-// Muted warm study palette — low-chroma plaster/oak/linen so the colorful
-// voxel map on the table stays the visual focus.
-const vec3 PLASTER = vec3(0.87, 0.83, 0.74);
-const vec3 SAGE_WALL = vec3(0.72, 0.75, 0.66);
-const vec3 BASEBOARD = vec3(0.86, 0.83, 0.76);
-const vec3 WALNUT = vec3(0.36, 0.26, 0.18);
-const vec3 WALNUT_DK = vec3(0.26, 0.19, 0.13);
-const vec3 LINEN = vec3(0.84, 0.79, 0.68);
-
-float hash21(vec2 p) {
-    p = fract(p * vec2(123.34, 456.21));
-    p += dot(p, p + 45.32);
-    return fract(p.x * p.y);
-}
-
-float boxHit(vec3 ro, vec3 invRd, vec3 mn, vec3 mx) {
-    vec3 t0 = (mn - ro) * invRd;
-    vec3 t1 = (mx - ro) * invRd;
-    vec3 tsm = min(t0, t1);
-    vec3 tbg = max(t0, t1);
-    float tn = max(max(tsm.x, tsm.y), tsm.z);
-    float tf = min(min(tbg.x, tbg.y), tbg.z);
-    if (tf < max(tn, 0.0)) return 1e5;
-    return tn > 0.001 ? tn : 1e5;
-}
-
-vec3 boxNormal(vec3 p, vec3 mn, vec3 mx) {
-    if (abs(p.x - mn.x) < 0.003) return vec3(-1.0, 0.0, 0.0);
-    if (abs(p.x - mx.x) < 0.003) return vec3(1.0, 0.0, 0.0);
-    if (abs(p.y - mn.y) < 0.003) return vec3(0.0, -1.0, 0.0);
-    if (abs(p.y - mx.y) < 0.003) return vec3(0.0, 1.0, 0.0);
-    if (abs(p.z - mn.z) < 0.003) return vec3(0.0, 0.0, -1.0);
-    return vec3(0.0, 0.0, 1.0);
-}
-
-// rd rides along only to rebuild the hit point; invRd is shared by every
-// test so the per-box reciprocal setup is paid once per pixel, not ~20×.
-void testBox(
-    vec3 ro, vec3 rd, vec3 invRd, vec3 mn, vec3 mx, vec3 col,
-    inout float bestT, inout vec3 bestCol, inout vec3 bestN
-) {
-    float t = boxHit(ro, invRd, mn, mx);
-    if (t < bestT) {
-        vec3 p = ro + rd * t;
-        bestT = t;
-        bestCol = col;
-        bestN = boxNormal(p, mn, mx);
-    }
-}
+const float INV_PI = 0.31830988618;
+const float INV_2PI = 0.15915494309;
 
 void main() {
-    vec3 ro = uCamPos;
     vec3 rd = normalize(vRayDir);
-    vec3 safeRd = vec3(
-        abs(rd.x) < 1e-4 ? (rd.x < 0.0 ? -1e-4 : 1e-4) : rd.x,
-        abs(rd.y) < 1e-4 ? (rd.y < 0.0 ? -1e-4 : 1e-4) : rd.y,
-        abs(rd.z) < 1e-4 ? (rd.z < 0.0 ? -1e-4 : 1e-4) : rd.z
-    );
-    vec3 invRd = 1.0 / safeRd;
-
-    float tx = ((rd.x > 0.0 ? ROOM_RX : -ROOM_RX) - ro.x) / safeRd.x;
-    float ty = ((rd.y > 0.0 ? CEIL_Y : FLOOR_Y) - ro.y) / safeRd.y;
-    float tz = ((rd.z > 0.0 ? ROOM_RZ : -ROOM_RZ) - ro.z) / safeRd.z;
-    if (tx <= 0.0) tx = 1e5;
-    if (ty <= 0.0) ty = 1e5;
-    if (tz <= 0.0) tz = 1e5;
-
-    float tRoom = min(tx, min(ty, tz));
-    vec3 p = ro + rd * tRoom;
-    vec3 n;
-    vec3 albedo;
-    bool windowPane = false;
-    bool isFloor = false;
-
-    if (ty <= tx && ty <= tz) {
-        n = rd.y < 0.0 ? vec3(0.0, 1.0, 0.0) : vec3(0.0, -1.0, 0.0);
-        if (rd.y < 0.0) {
-            isFloor = true;
-            // Soft desaturated oak — warm but no longer a high-contrast plank.
-            albedo = vec3(0.47, 0.37, 0.27);
-            float row = floor(p.z * 3.4);
-            float stagger = hash21(vec2(row, 7.3));
-            float px = p.x * 0.75 + stagger * 1.7;
-            float plankId = floor(px);
-            float seamX = abs(fract(px + 0.5) - 0.5);
-            float seamZ = abs(fract(p.z * 3.4 + 0.5) - 0.5);
-            float seam = smoothstep(0.455, 0.5, max(seamX, seamZ));
-            float tone = 0.88 + 0.22 * hash21(vec2(plankId, row));
-            float grain = 0.95 + 0.05 * sin(px * 22.0 + p.z * 5.0 + stagger * 8.0);
-            albedo *= tone * grain * (1.0 - 0.30 * seam);
-
-            // Warm low-contrast rug under the table legs (terracotta/linen/sage).
-            float rugHalfX = uTableHalfX + 1.05;
-            float rugHalfZ = uTableHalfZ + 0.70;
-            float rugX = abs(p.x) / rugHalfX;
-            float rugZ = abs(p.z) / rugHalfZ;
-            float rugD = max(rugX, rugZ);
-            if (rugD < 1.0) {
-                vec3 rugA = vec3(0.64, 0.48, 0.38);
-                vec3 rugB = vec3(0.84, 0.78, 0.66);
-                vec3 rugC = vec3(0.54, 0.58, 0.49);
-                float rpx = p.x / rugHalfX * 2.35;
-                float rpz = p.z / rugHalfZ * 1.90;
-                float diamond = abs(fract((rpx + rpz) * 0.62) - 0.5) +
-                                abs(fract((rpx - rpz) * 0.86) - 0.5);
-                float motif = smoothstep(0.48, 0.56, diamond);
-                vec3 rug = mix(rugA, rugB, motif * 0.30);
-                float medallion = 1.0 - smoothstep(0.22, 0.30, max(rugX, rugZ) * 0.8);
-                rug = mix(rug, rugC, medallion * 0.42);
-                float border = smoothstep(0.80, 0.84, rugD) *
-                               (1.0 - smoothstep(0.92, 0.95, rugD));
-                rug = mix(rug, rugB, border * 0.55);
-                albedo = mix(albedo, rug, 1.0 - smoothstep(0.975, 1.0, rugD));
-            }
-
-            vec2 q = vec2(max(abs(p.x) - uTableHalfX, 0.0),
-                          max(abs(p.z) - uTableHalfZ, 0.0));
-            float shadow = 1.0 - smoothstep(0.0, 0.40, length(q));
-            albedo *= 1.0 - 0.42 * shadow;
-        } else {
-            // Warm off-white ceiling with a soft edge band at the walls.
-            albedo = vec3(0.89, 0.87, 0.82);
-            if (abs(p.x) > ROOM_RX - 0.28 || abs(p.z) > ROOM_RZ - 0.28) {
-                albedo = vec3(0.85, 0.83, 0.77);
-            }
-        }
+    vec3 hdr;
+    if (uOutdoor > 0.5) {
+        // Open sky: warm horizon → cool zenith, soft sun bloom, light haze.
+        float day01 = clamp(uAmbient, 0.0, 1.15);
+        float h = clamp(rd.y * 0.5 + 0.5, 0.0, 1.0);
+        vec3 horizon = mix(vec3(0.62, 0.70, 0.82), vec3(0.92, 0.78, 0.58), 0.35 + 0.25 * day01);
+        vec3 zenith = mix(vec3(0.12, 0.18, 0.32), vec3(0.28, 0.48, 0.78), day01);
+        hdr = mix(horizon, zenith, smoothstep(0.48, 1.0, h));
+        float sun = pow(max(rd.y, 0.0), 2.0) * 0.12 + pow(max(dot(rd, normalize(vec3(0.35, 0.55, 0.45))), 0.0), 18.0) * 0.45;
+        hdr += vec3(1.0, 0.92, 0.72) * sun * (0.35 + 0.65 * day01);
+        hdr *= mix(0.55, 1.0, day01);
     } else {
-        if (tx <= tz) {
-            n = rd.x < 0.0 ? vec3(1.0, 0.0, 0.0) : vec3(-1.0, 0.0, 0.0);
-        } else {
-            n = rd.z < 0.0 ? vec3(0.0, 0.0, 1.0) : vec3(0.0, 0.0, -1.0);
-        }
-        float uWall = abs(n.x) > 0.5 ? p.z : p.x;
-
-        // Warm plaster with a whisper of texture; the window wall gets a
-        // muted sage accent so the shelf/print have a calm backdrop.
-        albedo = PLASTER;
-        albedo *= 0.98 + 0.02 * sin(uWall * 46.0);
-        albedo *= 0.985 + 0.015 * hash21(vec2(floor(uWall * 23.0), floor(p.y * 23.0)));
-        if (n.z > 0.5) {
-            albedo = SAGE_WALL * (0.98 + 0.02 * sin(uWall * 40.0));
-            albedo *= 0.99 + 0.01 * hash21(vec2(floor(uWall * 21.0), floor(p.y * 21.0)));
-        }
-
-        // Simple cream baseboard with a cap highlight and shoe line — no
-        // heavy wainscot to fight the diorama for attention.
-        if (p.y < FLOOR_Y + 0.14) {
-            albedo = BASEBOARD * (0.97 + 0.03 * hash21(vec2(floor(uWall * 30.0), 3.7)));
-            if (p.y > FLOOR_Y + 0.125) albedo *= 1.05;
-            if (p.y < FLOOR_Y + 0.035) albedo *= 0.80;
-        }
-
-        if (n.z > 0.5) {
-            float wx = p.x;
-            float wy = p.y;
-            if (wx > -2.35 && wx < 1.0 && wy > 0.42 && wy < 1.95) {
-                bool frame = wx < -2.23 || wx > 0.88 || wy < 0.54 || wy > 1.83;
-                bool mullion = abs(wx + 0.675) < 0.035 || abs(wy - 1.285) < 0.035;
-                if (frame || mullion) {
-                    albedo = WALNUT;
-                } else {
-                    float vy = clamp((wy - 0.54) / 1.49, 0.0, 1.0);
-                    vec3 skyLow = vec3(1.0, 0.94, 0.80);
-                    vec3 skyHigh = vec3(0.50, 0.68, 0.85);
-                    albedo = mix(skyLow, skyHigh, smoothstep(0.05, 0.85, vy));
-                    float hillBase = 0.72 + 0.06 * sin(wx * 3.1);
-                    float hill = smoothstep(hillBase, hillBase + 0.04, wy);
-                    albedo = mix(albedo, vec3(0.55, 0.66, 0.52), hill * 0.55);
-                    windowPane = true;
-                }
-            }
-            // Linen curtains + walnut rod (rod sits just under the lower ceiling).
-            if (wy > 0.30 && wy < 2.00 &&
-                ((wx > -2.80 && wx < -2.35) || (wx > 1.0 && wx < 1.45))) {
-                float fold = 0.84 + 0.16 * sin(wx * 62.0);
-                albedo = LINEN * fold;
-            }
-            if (wy > 2.00 && wy < 2.07 && wx > -2.90 && wx < 1.55) {
-                albedo = WALNUT_DK;
-            }
-            if (wx > 1.15 && wx < 3.05 && wy > FLOOR_Y + 0.12 && wy < 2.05) {
-                if (wx < 1.23 || wx > 2.97 || wy > 1.97) {
-                    albedo = WALNUT;
-                } else {
-                    // Four-ish shelf rows; muted cohesive spines (linen,
-                    // dusty blue, terracotta, forest, leather) with varied
-                    // heights and occasional gaps showing the shelf back.
-                    float sy = (wy - FLOOR_Y) * 2.1;
-                    float shelfRow = floor(sy);
-                    float inRow = fract(sy);
-                    float bookPos = (wx - 1.25) * 9.5;
-                    float bookId = floor(bookPos);
-                    float bh = hash21(vec2(bookId, shelfRow));
-                    float bookLine = fract(bookPos);
-                    if (inRow < 0.075) {
-                        albedo = WALNUT * 1.25;
-                    } else {
-                        float bookTop = 0.30 + 0.52 * bh;
-                        if (bh > 0.13 && inRow < bookTop) {
-                            float ci = floor(hash21(vec2(bookId + 47.0, shelfRow + 9.0)) * 5.0);
-                            vec3 bcol = ci < 1.0 ? vec3(0.82, 0.78, 0.68)
-                                      : ci < 2.0 ? vec3(0.45, 0.54, 0.63)
-                                      : ci < 3.0 ? vec3(0.67, 0.45, 0.36)
-                                      : ci < 4.0 ? vec3(0.33, 0.45, 0.34)
-                                                 : vec3(0.53, 0.38, 0.27);
-                            float spine = smoothstep(0.0, 0.12, bookLine) *
-                                          (1.0 - smoothstep(0.88, 1.0, bookLine));
-                            albedo = bcol * (0.80 + 0.20 * spine);
-                        } else {
-                            albedo = vec3(0.18, 0.15, 0.12);
-                        }
-                        // Bottom row: a short stack of two horizontal books.
-                        if (shelfRow < 0.5 && wx > 1.29 && wx < 1.97 &&
-                            inRow > 0.10 && inRow < 0.52) {
-                            float band = floor((inRow - 0.10) / 0.14);
-                            vec3 hcol = mod(band, 2.0) < 1.0
-                                ? vec3(0.67, 0.45, 0.36) : vec3(0.45, 0.54, 0.63);
-                            float edge = fract((inRow - 0.10) / 0.14);
-                            albedo = hcol * (0.82 + 0.18 * smoothstep(0.0, 0.15, min(edge, 1.0 - edge)));
-                        }
-                    }
-                    // Small ceramic vase on the third shelf.
-                    vec2 vp = vec2((wx - 2.76) / 0.10, (wy - 0.84) / 0.13);
-                    if (wy > 0.70 && wy < 1.00 && dot(vp, vp) < 1.0) {
-                        albedo = vp.y > 0.40 ? vec3(0.70, 0.66, 0.60)
-                                             : vec3(0.83, 0.79, 0.72);
-                    }
-                }
-            }
-        }
-
-        if (n.x > 0.5) {
-            float wz = p.z;
-            float wy = p.y;
-            // Clean framed minimalist print: cream matte, sage lower field,
-            // terracotta sun disc — no busy landscape.
-            if (wz > -1.70 && wz < 0.50 && wy > 0.55 && wy < 1.95) {
-                bool frame = wz < -1.60 || wz > 0.40 || wy < 0.65 || wy > 1.85;
-                if (frame) {
-                    albedo = WALNUT_DK;
-                } else {
-                    albedo = vec3(0.92, 0.89, 0.81);
-                    albedo = mix(albedo, vec3(0.58, 0.62, 0.52),
-                                 1.0 - smoothstep(0.96, 1.0, wy));
-                    float sun = 1.0 - smoothstep(0.13, 0.16,
-                                length(vec2(wz + 0.60, wy - 1.42)));
-                    albedo = mix(albedo, vec3(0.78, 0.52, 0.42), sun);
-                    albedo = mix(albedo, vec3(0.45, 0.48, 0.42),
-                                 1.0 - smoothstep(0.0, 0.012, abs(wy - 1.00)));
-                }
-            }
-            // Minimalist wall clock: walnut rim, cream face.
-            vec2 c = vec2(wz - 2.10, wy - 1.78);
-            float cr = length(c);
-            if (cr < 0.36) {
-                if (cr > 0.30) {
-                    albedo = WALNUT_DK;
-                } else {
-                    albedo = vec3(0.94, 0.91, 0.85);
-                    float handA = atan(c.y, c.x);
-                    float hourHand = 1.0 - smoothstep(0.0, 0.05, abs(sin(handA - 1.9)) * cr);
-                    float minHand = 1.0 - smoothstep(0.0, 0.035, abs(sin(handA + 0.7)) * cr);
-                    if (cr < 0.19 && hourHand + minHand > 0.75) {
-                        albedo = vec3(0.25, 0.20, 0.16);
-                    }
-                }
-            }
-        }
+        // Equirect: u wraps by azimuth, v is elevation (0 = +Y / ceiling after
+        // the Android top-down → GL t=0 upload of the baked panorama).
+        float u = atan(rd.x, rd.z) * INV_2PI + 0.5;
+        float v = 0.5 - asin(clamp(rd.y, -1.0, 1.0)) * INV_PI;
+        hdr = texture(uRoomHdr, vec2(u, v)).rgb;
+        // Keep the baked afternoon look; dim/warm with the sim clock.
+        float day01 = clamp(uAmbient, 0.0, 1.15);
+        vec3 tint = mix(vec3(0.52, 0.53, 0.60), vec3(1.0), day01);
+        hdr *= tint * vec3(1.12, 1.08, 1.04);
     }
+    hdr *= uSkyTint;
 
-    float bestT = 1e5;
-    vec3 fCol = vec3(0.0);
-    vec3 fN = vec3(0.0);
-
-    // --- Cluster pre-tests ------------------------------------------------
-    // The furniture lives in three disjoint AABBs. Each ray pays one box
-    // test per cluster and only runs the detailed boxes of the clusters it
-    // can still reach before the current best hit: a pixel that misses all
-    // three drops from ~20 box tests to 3, and one that lands on the lamp
-    // or plant pays 6–8 instead of 20. A cluster hit at t >= bestT can only
-    // contain members at t >= bestT too, so filtering is exact.
-    const vec3 SOFA_MN = vec3(-3.14, FLOOR_Y, -2.46);
-    const vec3 SOFA_MX = vec3(-1.70, FLOOR_Y + 0.98, 1.86);
-    const vec3 LAMP_MN = vec3(2.18, FLOOR_Y, -2.68);
-    const vec3 LAMP_MX = vec3(2.82, 1.62, -2.04);
-    const vec3 PLANT_MN = vec3(-2.92, FLOOR_Y, -2.85);
-    const vec3 PLANT_MX = vec3(-2.42, FLOOR_Y + 1.24, -2.35);
-
-    // --- Grounded sofa (left wall): walnut legs, sage base, two cushions,
-    // backrest against the wall, low arms — no single boxy slab. ----------
-    // Pulled in for the tighter ±3.2 room (was set against the ±4.5 wall).
-    if (boxHit(ro, invRd, SOFA_MN, SOFA_MX) < bestT) {
-        vec3 uph = vec3(0.45, 0.49, 0.43);
-        vec3 uphDk = vec3(0.40, 0.44, 0.39);
-        vec3 cush = vec3(0.51, 0.55, 0.48);
-        vec3 legW = vec3(0.27, 0.20, 0.14);
-        testBox(ro, rd, invRd, vec3(-3.00, FLOOR_Y, -2.25), vec3(-2.86, FLOOR_Y + 0.10, -2.11),
-                legW, bestT, fCol, fN);
-        testBox(ro, rd, invRd, vec3(-3.00, FLOOR_Y, 1.61), vec3(-2.86, FLOOR_Y + 0.10, 1.75),
-                legW, bestT, fCol, fN);
-        testBox(ro, rd, invRd, vec3(-1.86, FLOOR_Y, -2.25), vec3(-1.72, FLOOR_Y + 0.10, -2.11),
-                legW, bestT, fCol, fN);
-        testBox(ro, rd, invRd, vec3(-1.86, FLOOR_Y, 1.61), vec3(-1.72, FLOOR_Y + 0.10, 1.75),
-                legW, bestT, fCol, fN);
-        testBox(ro, rd, invRd, vec3(-3.04, FLOOR_Y + 0.10, -2.30), vec3(-1.70, FLOOR_Y + 0.36, 1.70),
-                uph, bestT, fCol, fN);
-        testBox(ro, rd, invRd, vec3(-2.98, FLOOR_Y + 0.36, -2.24), vec3(-1.76, FLOOR_Y + 0.52, -0.30),
-                cush, bestT, fCol, fN);
-        testBox(ro, rd, invRd, vec3(-2.98, FLOOR_Y + 0.36, -0.22), vec3(-1.76, FLOOR_Y + 0.52, 1.64),
-                cush, bestT, fCol, fN);
-        testBox(ro, rd, invRd, vec3(-3.14, FLOOR_Y + 0.10, -2.34), vec3(-2.78, FLOOR_Y + 0.98, 1.74),
-                uphDk, bestT, fCol, fN);
-        testBox(ro, rd, invRd, vec3(-3.04, FLOOR_Y + 0.10, -2.46), vec3(-1.80, FLOOR_Y + 0.58, -2.30),
-                uphDk, bestT, fCol, fN);
-        testBox(ro, rd, invRd, vec3(-3.04, FLOOR_Y + 0.10, 1.70), vec3(-1.80, FLOOR_Y + 0.58, 1.86),
-                uphDk, bestT, fCol, fN);
-        // Throw pillows (linen + terracotta) leaning on the backrest.
-        testBox(ro, rd, invRd, vec3(-2.80, FLOOR_Y + 0.52, -1.55), vec3(-2.56, FLOOR_Y + 0.86, -1.05),
-                vec3(0.84, 0.78, 0.66), bestT, fCol, fN);
-        testBox(ro, rd, invRd, vec3(-2.80, FLOOR_Y + 0.52, 0.35), vec3(-2.56, FLOOR_Y + 0.84, 0.90),
-                vec3(0.68, 0.46, 0.37), bestT, fCol, fN);
-    }
-
-    // --- Corner reading lamp (walnut pole/base, warm linen shade) --------
-    if (boxHit(ro, invRd, LAMP_MN, LAMP_MX) < bestT) {
-        testBox(ro, rd, invRd, vec3(2.46, FLOOR_Y, -2.42), vec3(2.54, 1.22, -2.34),
-                vec3(0.32, 0.24, 0.17), bestT, fCol, fN);
-        testBox(ro, rd, invRd, vec3(2.18, 1.22, -2.68), vec3(2.82, 1.62, -2.04),
-                vec3(0.92, 0.84, 0.68), bestT, fCol, fN);
-        testBox(ro, rd, invRd, vec3(2.18, FLOOR_Y, -2.68), vec3(2.82, FLOOR_Y + 0.05, -2.04),
-                vec3(0.30, 0.22, 0.15), bestT, fCol, fN);
-    }
-
-    // --- Soft potted plant in the far corner (terracotta pot, muted       --
-    //     forest-green foliage clusters at varied heights). ---------------
-    if (boxHit(ro, invRd, PLANT_MN, PLANT_MX) < bestT) {
-        testBox(ro, rd, invRd, vec3(-2.92, FLOOR_Y, -2.85), vec3(-2.42, FLOOR_Y + 0.34, -2.35),
-                vec3(0.62, 0.44, 0.35), bestT, fCol, fN);
-        testBox(ro, rd, invRd, vec3(-2.76, FLOOR_Y + 0.34, -2.69), vec3(-2.58, FLOOR_Y + 1.04, -2.51),
-                vec3(0.30, 0.42, 0.30), bestT, fCol, fN);
-        testBox(ro, rd, invRd, vec3(-2.90, FLOOR_Y + 0.52, -2.74), vec3(-2.72, FLOOR_Y + 0.88, -2.56),
-                vec3(0.34, 0.46, 0.33), bestT, fCol, fN);
-        testBox(ro, rd, invRd, vec3(-2.64, FLOOR_Y + 0.46, -2.62), vec3(-2.46, FLOOR_Y + 0.80, -2.44),
-                vec3(0.28, 0.40, 0.29), bestT, fCol, fN);
-        testBox(ro, rd, invRd, vec3(-2.72, FLOOR_Y + 1.04, -2.65), vec3(-2.62, FLOOR_Y + 1.24, -2.55),
-                vec3(0.38, 0.50, 0.36), bestT, fCol, fN);
-    }
-
-    if (bestT < tRoom) {
-        p = ro + rd * bestT;
-        n = fN;
-        albedo = fCol;
-        windowPane = false;
-        isFloor = false;
-        albedo *= 0.94 + 0.06 * hash21(floor(p.xz * 55.0 + p.y * 37.0));
-    }
-
-    vec3 nrm = normalize(n);
-    vec3 ldir = normalize(uLightDir);
-    float ndl = max(dot(nrm, ldir), 0.0);
-    float wrap = 0.60 + 0.40 * ndl;
-    float dayF = clamp(uAmbient, 0.12, 1.15);
-    float day01 = clamp(dayF, 0.0, 1.0);
-    // Warm afternoon ambient (key) with a cooler hemispheric fill.
-    vec3 roomAmb = mix(vec3(0.17, 0.16, 0.20), vec3(0.66, 0.61, 0.53), day01);
-    vec3 lit = albedo * (roomAmb * 0.74 + uLightColor * wrap * (0.20 + 0.16 * dayF));
-    lit += albedo * max(nrm.y, 0.0) * 0.06;
-
-    // Cooler fill creeping into the corners far from the window.
-    float fromWin = length(vec3(p.x + 0.675, (p.y - 1.3) * 0.6, p.z - ROOM_RZ));
-    float cool = smoothstep(2.6, 6.2, fromWin);
-    lit *= mix(vec3(1.0), vec3(0.92, 0.95, 1.03), cool * 0.40);
-
-    if (windowPane) {
-        lit = albedo * (1.02 + 0.22 * dayF);
-    }
-
-    // Warm light spilling from the window onto the sage wall.
-    if (!windowPane && n.z > 0.5 && !isFloor) {
-        vec2 wc = vec2(p.x + 0.675, p.y - 1.285);
-        float glow = exp(-dot(wc, wc) * 0.30);
-        lit += vec3(1.0, 0.88, 0.64) * glow * 0.20 * dayF;
-    }
-
-    // Desk-lamp pool on the far side (stronger as the day dims).
-    float lampD = length(p - vec3(2.50, 1.42, -2.36));
-    float lamp = 1.0 / (1.0 + lampD * lampD * 2.4);
-    lit += vec3(1.0, 0.72, 0.40) * lamp * 0.50 * (1.10 - 0.55 * day01);
-
-    // Afternoon window sunlight landing on the floor (soft light shaft).
-    if (isFloor) {
-        vec2 sp = vec2(p.x * 0.92 + p.z * 0.38 + 0.4, p.z * 0.92 - p.x * 0.38);
-        float sunPatch = 1.0 - smoothstep(0.55, 1.15,
-                        length((sp - vec2(-0.2, 1.55)) * vec2(0.72, 0.48)));
-        lit += uLightColor * vec3(1.0, 0.93, 0.78) * sunPatch * 0.26 * dayF;
-    }
-
-    // --- Focus separation (cheap Option-B dressing) -----------------------
-    // Very light warm haze only at the far walls — the room is tight around
-    // the table now, so almost none of the floor path is fogged. The Room
-    // Blur toggle still layers a real two-pass defocus on top.
-    float haze = smoothstep(3.4, 9.5, tRoom) * 0.10;
-    vec3 hazeCol = vec3(0.78, 0.72, 0.62) * (0.35 + 0.65 * day01);
-    lit = mix(lit, hazeCol, haze);
-    float lum = dot(lit, vec3(0.299, 0.587, 0.114));
-    lit = mix(vec3(lum), lit, 0.94);
-
-    lit *= mix(1.0, 0.94, smoothstep(4.0, 11.0, tRoom));
-
-    // Very light warm-dark vignette around the screen edge — guides the
-    // eye onto the tabletop without dimming the diorama itself.
+    // Soft warm-dark vignette — guides the eye onto the scene centre.
     float vig = 1.0 - smoothstep(0.62, 1.42, length(vNdc * vec2(1.0, 0.9)));
-    lit *= vec3(mix(0.74, 1.0, vig), mix(0.73, 1.0, vig), mix(0.72, 1.0, vig));
+    hdr *= vec3(mix(0.74, 1.0, vig), mix(0.73, 1.0, vig), mix(0.72, 1.0, vig));
 
-    fragColor = vec4(lit, 1.0);
+    fragColor = vec4(hdr, 1.0);
 }
 """.trimIndent()
 

@@ -29,7 +29,8 @@ object NativeSim {
     const val BIRD_STRIDE_FLOATS = 7
     const val CLOUDS_OFFSET = 63168
     const val CLOUD_STRIDE_FLOATS = 7
-    const val CAMPFIRES_OFFSET = 63616
+    // Cloud cap grew 16→32 (896 bytes); campfires follow immediately.
+    const val CAMPFIRES_OFFSET = 64064
     const val CAMPFIRE_STRIDE_FLOATS = 3
 
     const val DIRTY_ENTRY_BYTES = 8 + 8192
