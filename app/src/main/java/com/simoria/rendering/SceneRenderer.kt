@@ -116,6 +116,13 @@ class SceneRenderer(
         private const val MAX_FINE_MEGAS = 2
 
         /**
+         * Inactive megas whose CPU fine-chunk meshes stay cached so a camera
+         * LOD switch back into them does not rebuild from the world. Beyond
+         * this count the farthest inactive cache is dropped.
+         */
+        private const val FINE_CACHE_MAX_MEGAS = 4
+
+        /**
          * LOD step used on partitions that touch a fine mega. 2 is finer than
          * the distant preset step (4/4/2) so the shared edge is close, while
          * skirts seal residual height mismatch. Never 1: step=1 is a full
@@ -211,6 +218,7 @@ class SceneRenderer(
     private var waterProgram: ShaderProgram? = null
     private var cameraProgram: ShaderProgram? = null
     private var skyProgram: ShaderProgram? = null
+    private var roomProgram: ShaderProgram? = null
     private var shadowProgram: ShaderProgram? = null
     private var atmoProgram: ShaderProgram? = null
     private var beamProgram: ShaderProgram? = null
@@ -226,6 +234,7 @@ class SceneRenderer(
     private var roomFboB = 0
     private var roomTexA = 0
     private var roomTexB = 0
+    private var roomDepthRbo = 0
     private var roomRTW = 0
     private var roomRTH = 0
 
@@ -354,7 +363,8 @@ class SceneRenderer(
     private var tableHalfX = 0.9f
     private var tableHalfZ = 0.9f
     private var woodTexId = 0
-    private var roomHdrTexId = 0
+    private var roomShellMesh: GLMesh? = null
+    private var roomDressMesh: GLMesh? = null
     // Spring-arm collision for the free camera: table AABBs + voxel map.
     private val camCollision = CameraCollision()
 
@@ -392,6 +402,8 @@ class SceneRenderer(
     private var opaqueMegaMeshes: Array<GLMesh?> = emptyArray()
     private var waterMegaMeshes: Array<GLMesh?> = emptyArray()
     private var opaqueLodMeshes: Array<GLMesh?> = emptyArray()
+    /** Stitch step each cached LOD mega was last built at (-1 = none). */
+    private var lodMeshStep: IntArray = IntArray(0)
     private var opaqueDirtyFine: BooleanArray = BooleanArray(0)
     private var waterDirtyFine: BooleanArray = BooleanArray(0)
     private var opaqueMegaDirty: BooleanArray = BooleanArray(0)
@@ -467,6 +479,7 @@ class SceneRenderer(
     private val model = FloatArray(16)
     private val mvp = FloatArray(16)
     private val tmpA = FloatArray(16)
+    private val identityM = FloatArray(16).also { Matrix.setIdentityM(it, 0) }
     private val tmpB = FloatArray(16)
     private val tmpC = FloatArray(16)
 
@@ -746,7 +759,7 @@ class SceneRenderer(
         atmoProgram = ShaderProgram(Shaders.ATMO_VERTEX, Shaders.ATMO_FRAGMENT)
         beamProgram = ShaderProgram(Shaders.BEAM_VERTEX, Shaders.BEAM_FRAGMENT)
         skyProgram = ShaderProgram(Shaders.SKY_VERTEX, Shaders.SKY_FRAGMENT)
-        ensureRoomHdrTexture()
+        roomProgram = ShaderProgram(Shaders.ROOM_MESH_VERTEX, Shaders.ROOM_MESH_FRAGMENT)
         shadowProgram = ShaderProgram(Shaders.SHADOW_VERTEX, Shaders.SHADOW_FRAGMENT)
         roomBlurProgram = ShaderProgram(Shaders.ROOM_QUAD_VERTEX, Shaders.ROOM_BLUR_FRAGMENT)
         roomCompositeProgram = ShaderProgram(Shaders.ROOM_QUAD_VERTEX, Shaders.ROOM_COMPOSITE_FRAGMENT)
@@ -758,6 +771,7 @@ class SceneRenderer(
         deleteScaleTarget()
         ensureWaterFieldTexture()
         buildTableMeshes()
+        buildRoomMeshes()
         // Free camera spring arm: pull the eye in before it would enter the
         // table or solid map geometry. Clouds, atmosphere and whole trees
         // (canopy + trunk) are pass-through, never blockers.
@@ -765,7 +779,6 @@ class SceneRenderer(
             camCollision.firstHit(sim.world, px, py, pz, ex, ey, ez, desired)
         }
         woodTexId = 0
-        roomHdrTexId = 0
         ensureWoodTexture()
         profWindowStart = SystemClock.elapsedRealtimeNanos()
 
@@ -1599,14 +1612,17 @@ class SceneRenderer(
     private fun islandRenderSize(): Float =
         if (openWorld) OPEN_WORLD_ISLAND_SIZE else FREE_ISLAND_SIZE
 
-    /** Fullscreen skybox (NON-AR). Room HDRI for World Table; outdoor gradient for World. */
+    /**
+     * NON-AR backdrop. World Table draws the low-poly 3D study room mesh
+     * (the table sits in it); open WORLD uses a fullscreen outdoor gradient.
+     */
     private fun drawSky(day: com.simoria.simulation.SimTypes.DayTint, amb: Float) {
+        if (!openWorld) {
+            drawRoomMeshes(day, amb)
+            return
+        }
         val prog = skyProgram ?: return
         if (skyQuadVao == 0) return
-        if (!openWorld) {
-            ensureRoomHdrTexture()
-            if (roomHdrTexId == 0) return
-        }
 
         // Reconstruct world-space view rays from the inverse view-projection
         Matrix.multiplyMM(tmpA, 0, projection, 0, view, 0)
@@ -1620,17 +1636,10 @@ class SceneRenderer(
         prog.setMat4("uInvViewProj", tmpB)
         prog.setVec3("uSkyTint", day.skyTintR, day.skyTintG, day.skyTintB)
         prog.setFloat("uAmbient", amb)
-        prog.setFloat("uOutdoor", if (openWorld) 1f else 0f)
-        prog.setInt("uRoomHdr", 0)
-        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
-        if (roomHdrTexId != 0) {
-            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, roomHdrTexId)
-        }
 
         GLES30.glBindVertexArray(skyQuadVao)
         GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
         GLES30.glBindVertexArray(0)
-        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0)
         drawCallsThisFrame++
 
         GLES30.glDepthMask(true)
@@ -1638,11 +1647,41 @@ class SceneRenderer(
     }
 
     /**
-     * NON-AR room background with optional defocus. RoomBlur.OFF samples the
-     * HDRI skybox straight into the frame (1 draw, zero extra targets).
-     * LOW/HIGH render it into a reused half/quarter-res color FBO, run a
-     * separable 2-pass Gaussian (ping-pong A→B→A), and composite the soft
-     * result behind the crisp table + voxel map.
+     * Draw the fancy low-poly study room in free-render world space.
+     * Depth is written so the antique table and map sit inside the room.
+     */
+    private fun drawRoomMeshes(day: com.simoria.simulation.SimTypes.DayTint, amb: Float) {
+        val prog = roomProgram ?: return
+        val shell = roomShellMesh
+        val dress = roomDressMesh
+        if (shell == null && dress == null) return
+
+        // Identity model: room is authored in world space around the island.
+        Matrix.multiplyMM(tmpA, 0, projection, 0, view, 0)
+
+        GLES30.glEnable(GLES30.GL_DEPTH_TEST)
+        GLES30.glDepthFunc(GLES30.GL_LEQUAL)
+        GLES30.glDepthMask(true)
+        GLES30.glDisable(GLES30.GL_BLEND)
+        GLES30.glDisable(GLES30.GL_CULL_FACE)
+
+        prog.use()
+        prog.setMat4("uMvp", tmpA)
+        prog.setMat4("uModel", identityM)
+        prog.setFloat("uAmbient", amb)
+        prog.setVec3("uCamPos", camWorldX, camWorldY, camWorldZ)
+        prog.setVec3("uSkyTint", day.skyTintR, day.skyTintG, day.skyTintB)
+
+        if (shell != null && shell.draw()) drawCallsThisFrame++
+        if (dress != null && dress.draw()) drawCallsThisFrame++
+    }
+
+    /**
+     * NON-AR room background with optional defocus. RoomBlur.OFF draws the
+     * 3D study-room meshes straight into the frame (depth-tested against
+     * the table). LOW/HIGH render the room into a reused half/quarter-res
+     * color FBO, run a separable 2-pass Gaussian (ping-pong A→B→A), and
+     * composite the soft result behind the crisp table + voxel map.
      */
     private fun drawRoomBackground(
         day: com.simoria.simulation.SimTypes.DayTint,
@@ -1661,9 +1700,11 @@ class SceneRenderer(
             return
         }
 
-        // 1) Raymarch the room into the low-res color target.
+        // 1) Draw the 3D room into the low-res color target.
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, roomFboA)
         GLES30.glViewport(0, 0, rw, rh)
+        GLES30.glClearColor(0.22f, 0.21f, 0.24f, 1f)
+        GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT or GLES30.GL_DEPTH_BUFFER_BIT)
         drawSky(day, amb)
 
         // 2+3) Separable Gaussian: A → B (horizontal), B → A (vertical).
@@ -1729,9 +1770,10 @@ class SceneRenderer(
     }
 
     /**
-     * Lazily create (or resize) the two color-only room-blur targets.
-     * Returns false when GL refuses, so the caller can fall back to a
-     * direct room draw. The previously bound framebuffer is restored.
+     * Lazily create (or resize) the two room-blur targets. A carries a depth
+     * renderbuffer so the 3D room self-occludes before defocus; B is color-only
+     * (blur ping-pong). Returns false when GL refuses, so the caller can fall
+     * back to a direct room draw. The previously bound framebuffer is restored.
      */
     private fun ensureRoomBlurTarget(w: Int, h: Int): Boolean {
         if (roomFboA != 0 && w == roomRTW && h == roomRTH) return true
@@ -1756,6 +1798,13 @@ class SceneRenderer(
         }
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0)
 
+        val depth = IntArray(1)
+        GLES30.glGenRenderbuffers(1, depth, 0)
+        roomDepthRbo = depth[0]
+        GLES30.glBindRenderbuffer(GLES30.GL_RENDERBUFFER, roomDepthRbo)
+        GLES30.glRenderbufferStorage(GLES30.GL_RENDERBUFFER, GLES30.GL_DEPTH_COMPONENT16, w, h)
+        GLES30.glBindRenderbuffer(GLES30.GL_RENDERBUFFER, 0)
+
         val fbos = IntArray(2)
         GLES30.glGenFramebuffers(2, fbos, 0)
         roomFboA = fbos[0]
@@ -1767,6 +1816,12 @@ class SceneRenderer(
                 GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT0,
                 GLES30.GL_TEXTURE_2D, tex[i], 0
             )
+            if (i == 0) {
+                GLES30.glFramebufferRenderbuffer(
+                    GLES30.GL_FRAMEBUFFER, GLES30.GL_DEPTH_ATTACHMENT,
+                    GLES30.GL_RENDERBUFFER, roomDepthRbo
+                )
+            }
             if (GLES30.glCheckFramebufferStatus(GLES30.GL_FRAMEBUFFER) !=
                 GLES30.GL_FRAMEBUFFER_COMPLETE) {
                 ok = false
@@ -1793,6 +1848,10 @@ class SceneRenderer(
             GLES30.glDeleteTextures(2, intArrayOf(roomTexA, roomTexB), 0)
             roomTexA = 0
             roomTexB = 0
+        }
+        if (roomDepthRbo != 0) {
+            GLES30.glDeleteRenderbuffers(1, intArrayOf(roomDepthRbo), 0)
+            roomDepthRbo = 0
         }
         roomRTW = 0
         roomRTH = 0
@@ -1858,37 +1917,23 @@ class SceneRenderer(
     }
 
     /**
-     * Load the baked equirectangular room skybox (`room_hdri`). One texture
-     * fetch replaces the old multi-box room raymarch in `SKY_FRAGMENT`.
+     * Build the fancy low-poly study room (World Table backdrop).
+     * Geometry is static — built once per GL context.
      */
-    private fun ensureRoomHdrTexture() {
-        if (roomHdrTexId != 0) return
-        val bmp = runCatching {
-            BitmapFactory.decodeResource(ar.appContext.resources, R.drawable.room_hdri)
-        }.getOrNull()
-        if (bmp == null) {
-            Log.w(TAG, "ensureRoomHdrTexture: room_hdri resource missing")
-            return
-        }
-        val ids = IntArray(1)
-        GLES30.glGenTextures(1, ids, 0)
-        val id = ids[0]
-        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, id)
-        // Equirect wraps in azimuth; elevation clamps at the poles.
-        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_REPEAT)
-        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
-        GLES30.glTexParameteri(
-            GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR_MIPMAP_LINEAR
+    private fun buildRoomMeshes() {
+        roomShellMesh?.delete()
+        roomDressMesh?.delete()
+        roomShellMesh = null
+        roomDressMesh = null
+        if (openWorld) return
+        val room = StudyRoomBuilder.build()
+        roomShellMesh = GLMesh(room.shell)
+        roomDressMesh = GLMesh(room.dressing)
+        Log.i(
+            TAG,
+            "buildRoomMeshes: shell=${room.shell.vertexCount}v " +
+                "dress=${room.dressing.vertexCount}v"
         )
-        GLES30.glTexParameteri(
-            GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR
-        )
-        GLUtils.texImage2D(GLES30.GL_TEXTURE_2D, 0, bmp, 0)
-        GLES30.glGenerateMipmap(GLES30.GL_TEXTURE_2D)
-        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0)
-        Log.i(TAG, "ensureRoomHdrTexture: loaded ${bmp.width}x${bmp.height}")
-        bmp.recycle()
-        roomHdrTexId = id
     }
 
     private fun buildSkyQuad() {
@@ -2461,10 +2506,6 @@ class SceneRenderer(
             GLES30.glDeleteTextures(1, intArrayOf(woodTexId), 0)
             woodTexId = 0
         }
-        if (roomHdrTexId != 0) {
-            GLES30.glDeleteTextures(1, intArrayOf(roomHdrTexId), 0)
-            roomHdrTexId = 0
-        }
         if (shadowTex != 0) {
             GLES30.glDeleteTextures(1, intArrayOf(shadowTex), 0)
             shadowTex = 0
@@ -2780,6 +2821,7 @@ class SceneRenderer(
         opaqueMegaMeshes = arrayOfNulls(megaCount)
         waterMegaMeshes = arrayOfNulls(megaCount)
         opaqueLodMeshes = arrayOfNulls(megaCount)
+        lodMeshStep = IntArray(megaCount) { -1 }
         // Fine chunks start clean; only the camera-local active megas are
         // queued for detail meshing in updateFineActiveMegas().
         opaqueDirtyFine = BooleanArray(fineCount)
@@ -2807,7 +2849,11 @@ class SceneRenderer(
      *  - Coarse LOD mega meshes cover the whole map (streamed after a
      *    generation/resync so memory stays bounded).
      *  - Full micro-voxel fine meshes are built lazily only for the closest
-     *    mega batches around the camera and evicted when the camera moves away.
+     *    mega batches around the camera. CPU chunk meshes and LOD VBOs are
+     *    cached across fine-active toggles so a camera LOD switch restores
+     *    them instead of rebuilding; only edits and stitch-step changes
+     *    dirty a rebuild. Inactive CPU caches beyond [FINE_CACHE_MAX_MEGAS]
+     *    are dropped farthest-first.
      *  - Water is meshed for the whole map (cheap after the column-scan pass).
      */
     private fun updateTerrainMeshes(preset: PerfPreset) {
@@ -2833,8 +2879,10 @@ class SceneRenderer(
         var done = 0
         // Drain the coalescing queue; when it runs dry, top it up from the
         // dirty flags so a mark path that skipped offer() can never strand
-        // an edit (idle frames therefore cost one scan, as before).
-        if (opaqueQueue.isEmpty()) refillQueue(opaqueQueue, opaqueDirtyFine)
+        // an edit (idle frames therefore cost one scan, as before). Only
+        // active-mega chunks are refilled — inactive dirty chunks stay dirty
+        // (and cached) until the camera brings that mega back.
+        if (opaqueQueue.isEmpty()) refillActiveOpaqueQueue()
         while (budget > 0) {
             val i = opaqueQueue.poll()
             if (i < 0) break
@@ -2851,9 +2899,10 @@ class SceneRenderer(
                 if (done >= 1 &&
                     SystemClock.elapsedRealtimeNanos() - frameStart > timeBudget
                 ) break
-            } else {
-                opaqueDirtyFine[i] = false
             }
+            // Inactive: leave the dirty flag set so a later reactivation
+            // rebuilds (or restores) the cached chunk instead of dropping
+            // the edit on the floor.
         }
         dirtyChunksMeshedThisFrame += done
 
@@ -2921,8 +2970,9 @@ class SceneRenderer(
             for (mi in lodDirty.indices) {
                 if (!lodDirty[mi]) continue
                 if (opaqueMegaDirty[mi] || megaStillHasDirtyFine(mi, opaqueDirtyFine)) continue
-                buildLodMega(mi, w, step)
-                lodDirty[mi] = false
+                if (buildLodMega(mi, w, step)) {
+                    lodDirty[mi] = false
+                }
                 lastLodBuildNs = SystemClock.elapsedRealtimeNanos()
                 if (SystemClock.elapsedRealtimeNanos() - frameStart > FULL_REBUILD_TIME_BUDGET_NS) break
             }
@@ -2936,8 +2986,9 @@ class SceneRenderer(
                 if (!lodDirty[mi]) continue
                 if (opaqueMegaDirty[mi] || megaStillHasDirtyFine(mi, opaqueDirtyFine)) continue
                 if (nowLod - frameStart > REBUILD_TIME_BUDGET_NS) break
-                buildLodMega(mi, w, step)
-                lodDirty[mi] = false
+                if (buildLodMega(mi, w, step)) {
+                    lodDirty[mi] = false
+                }
                 lastLodBuildNs = nowLod
                 break
             }
@@ -2996,49 +3047,179 @@ class SceneRenderer(
             val mi = fineBestIdx[k]
             if (mi >= 0) fineDesiredMega[mi] = true
         }
+        // LRU drop of inactive CPU fine caches beyond the budget, farthest first.
+        evictStaleFineCache()
         for (mi in 0 until megaCount) {
             val want = fineDesiredMega[mi]
             if (want == fineActiveMega[mi]) continue
-            fineActiveMega[mi] = want
             val mx = mi % megaCols
             val mz = mi / megaCols
             val fx0 = mx * MEGA_FINE_FACTOR
             val fz0 = mz * MEGA_FINE_FACTOR
             val fx1 = minOf(fx0 + MEGA_FINE_FACTOR, fineCols)
             val fz1 = minOf(fz0 + MEGA_FINE_FACTOR, fineRows)
+            // Snapshot edge-neighbour stitch state BEFORE the toggle so LODs
+            // are dirtied only when their stitch step actually changes.
+            val neighborIds = neighborMegas(mi)
+            val oldNeighborStitch = BooleanArray(neighborIds.size)
+            for (n in neighborIds.indices) {
+                val nmi = neighborIds[n]
+                oldNeighborStitch[n] = if (nmi >= 0) hasFinePartitionNeighbor(nmi) else false
+            }
+
+            fineActiveMega[mi] = want
             if (want) {
                 for (fz in fz0 until fz1) {
                     val row = fz * fineCols
                     for (fx in fx0 until fx1) {
                         val fi = row + fx
-                        recycleFineData(opaqueFineData, fi)
-                        opaqueDirtyFine[fi] = true
-                        opaqueQueue.offer(fi)
+                        val cached = opaqueFineData[fi]
+                        if (cached == null || opaqueDirtyFine[fi]) {
+                            // No usable cache (or an edit landed while inactive)
+                            // — rebuild this chunk into the active mega.
+                            recycleFineData(opaqueFineData, fi)
+                            opaqueDirtyFine[fi] = true
+                            opaqueQueue.offer(fi)
+                        }
+                        // Clean cached chunk is left as-is: combineMega will
+                        // reuse it without touching VoxelMeshBuilder.
                     }
                 }
                 opaqueMegaDirty[mi] = true
-                // HD mega replaces LOD for this partition — free the VBO now
-                // so the transition never holds both copies.
-                opaqueLodMeshes[mi]?.delete()
-                opaqueLodMeshes[mi] = null
+                // Keep the coarse LOD VBO: it is far smaller than the HD mega
+                // and restoring it on the next deactivation is a cache hit.
             } else {
-                for (fz in fz0 until fz1) {
-                    val row = fz * fineCols
-                    for (fx in fx0 until fx1) {
-                        val fi = row + fx
-                        opaqueDirtyFine[fi] = false
-                        recycleFineData(opaqueFineData, fi)
-                    }
-                }
+                // Keep CPU fine meshes (and any pending dirty flags) so the
+                // next activation can skip a full rebuild. Only the HD GPU
+                // mega is released.
                 opaqueMegaMeshes[mi]?.delete()
                 opaqueMegaMeshes[mi] = null
                 opaqueMegaDirty[mi] = false
                 shadowDirty = true
+                // Leaving fine: the LOD must cover this partition again. Reuse
+                // the cached VBO when its stitch step still matches.
+                val desired = desiredLodStep(mi, appliedLodStep.coerceAtLeast(1))
+                val lod = opaqueLodMeshes[mi]
+                if (lod == null || lod.isEmpty || lodMeshStep[mi] != desired || lodDirty[mi]) {
+                    lodDirty[mi] = true
+                } else {
+                    lodDirty[mi] = false
+                }
             }
-            // Partition borders change: rebuild this mega and its neighbours
-            // at the stitch step so fine/coarse edges stay sealed.
-            markPartitionNeighborsLodDirty(mi)
+
+            // Neighbours only need a LOD rebuild when gaining/losing this fine
+            // mega changes their stitch step.
+            for (n in neighborIds.indices) {
+                val nmi = neighborIds[n]
+                if (nmi < 0) continue
+                val newStitch = hasFinePartitionNeighbor(nmi)
+                if (newStitch != oldNeighborStitch[n]) {
+                    lodDirty[nmi] = true
+                }
+            }
             debugBoundsDirty = true
+        }
+    }
+
+    /** Edge-adjacent mega indices (out-of-grid slots are -1). */
+    private fun neighborMegas(mi: Int): IntArray {
+        val mx = mi % megaCols
+        val mz = mi / megaCols
+        return intArrayOf(
+            if (mx > 0) mi - 1 else -1,
+            if (mx < megaCols - 1) mi + 1 else -1,
+            if (mz > 0) mi - megaCols else -1,
+            if (mz < megaRows - 1) mi + megaCols else -1
+        )
+    }
+
+    /** Coarse LOD step this mega should be built at given current fine borders. */
+    private fun desiredLodStep(mi: Int, presetStep: Int): Int {
+        return if (hasFinePartitionNeighbor(mi)) {
+            PARTITION_STITCH_STEP
+        } else {
+            presetStep.coerceAtLeast(1)
+        }
+    }
+
+    private fun megaHasFineData(mi: Int): Boolean {
+        if (megaCols <= 0 || fineCols <= 0) return false
+        val mx = mi % megaCols
+        val mz = mi / megaCols
+        val fx0 = mx * MEGA_FINE_FACTOR
+        val fz0 = mz * MEGA_FINE_FACTOR
+        val fx1 = minOf(fx0 + MEGA_FINE_FACTOR, fineCols)
+        val fz1 = minOf(fz0 + MEGA_FINE_FACTOR, fineRows)
+        for (fz in fz0 until fz1) {
+            val row = fz * fineCols
+            for (fx in fx0 until fx1) {
+                if (opaqueFineData[row + fx] != null) return true
+            }
+        }
+        return false
+    }
+
+    private fun clearFineCacheMega(mi: Int) {
+        val mx = mi % megaCols
+        val mz = mi / megaCols
+        val fx0 = mx * MEGA_FINE_FACTOR
+        val fz0 = mz * MEGA_FINE_FACTOR
+        val fx1 = minOf(fx0 + MEGA_FINE_FACTOR, fineCols)
+        val fz1 = minOf(fz0 + MEGA_FINE_FACTOR, fineRows)
+        for (fz in fz0 until fz1) {
+            val row = fz * fineCols
+            for (fx in fx0 until fx1) {
+                val fi = row + fx
+                recycleFineData(opaqueFineData, fi)
+                opaqueDirtyFine[fi] = false
+            }
+        }
+    }
+
+    /**
+     * Drop CPU fine-chunk caches for inactive megas beyond [FINE_CACHE_MAX_MEGAS],
+     * farthest from the camera first. Active megas are never evicted.
+     */
+    private fun evictStaleFineCache() {
+        if (megaCols <= 0 || megaRows <= 0) return
+        val megaCount = fineActiveMega.size
+        if (megaCount <= 0) return
+        val holders = ArrayList<Int>(8)
+        for (mi in 0 until megaCount) {
+            if (fineActiveMega[mi]) continue
+            if (megaHasFineData(mi)) holders.add(mi)
+        }
+        if (holders.size <= FINE_CACHE_MAX_MEGAS) return
+        val blocks = (MEGA_FINE_FACTOR * FINE_CHUNK_BLOCKS).toFloat()
+        val w = sim.world
+        fun distSq(mi: Int): Float {
+            val mx = mi % megaCols
+            val mz = mi / megaCols
+            val minX = mx * blocks
+            val maxX = minOf((mx + 1) * blocks, w.sizeX.toFloat())
+            val minZ = mz * blocks
+            val maxZ = minOf((mz + 1) * blocks, w.sizeZ.toFloat())
+            val dx = when {
+                camLocalX < minX -> minX - camLocalX
+                camLocalX > maxX -> camLocalX - maxX
+                else -> 0f
+            }
+            val dy = when {
+                camLocalY < 0f -> -camLocalY
+                camLocalY > w.sizeY.toFloat() -> camLocalY - w.sizeY.toFloat()
+                else -> 0f
+            }
+            val dz = when {
+                camLocalZ < minZ -> minZ - camLocalZ
+                camLocalZ > maxZ -> camLocalZ - maxZ
+                else -> 0f
+            }
+            return dx * dx + dy * dy + dz * dz
+        }
+        holders.sortBy { distSq(it) }
+        val drop = holders.size - FINE_CACHE_MAX_MEGAS
+        for (i in 0 until drop) {
+            clearFineCacheMega(holders[i])
         }
     }
 
@@ -3158,16 +3339,24 @@ class SceneRenderer(
         if (!water) shadowDirty = true
     }
 
-    private fun buildLodMega(megaIndex: Int, w: TerrainWorld, step: Int) {
-        // Fine-active megas draw their combined HD mesh. A parallel LOD VBO is
-        // pure GPU waste — and with the old step=1 seam lock it was a full-res
-        // duplicate of the same 384² region (the LOD→HD OOM).
+    /**
+     * Build (or refresh) the coarse LOD mega. Returns false when the build
+     * was skipped (fine-active partition) so the caller keeps lodDirty set
+     * for the eventual deactivation. Callers only invoke this when the LOD
+     * is actually dirty (terrain edit or stitch-step change) — a matching
+     * cached VBO is reused via [lodMeshStep] to avoid needless rebuilds at
+     * the camera LOD switch.
+     */
+    private fun buildLodMega(megaIndex: Int, w: TerrainWorld, step: Int): Boolean {
+        val desired = desiredLodStep(megaIndex, step)
+        // Fine-active megas draw their combined HD mesh. Keep the cached LOD
+        // VBO (small compared to the HD mega) so deactivation is a restore
+        // instead of a rebuild. Never build step=1: that is a full-res
+        // duplicate of the same 384² region and was the LOD→HD OOM.
         if (megaIndex in fineActiveMega.indices && fineActiveMega[megaIndex]) {
-            opaqueLodMeshes[megaIndex]?.delete()
-            opaqueLodMeshes[megaIndex] = null
-            debugBoundsDirty = true
-            return
+            return false
         }
+        val existing = opaqueLodMeshes[megaIndex]
         val mx = megaIndex % megaCols
         val mz = megaIndex / megaCols
         val blocks = MEGA_FINE_FACTOR * FINE_CHUNK_BLOCKS
@@ -3176,31 +3365,30 @@ class SceneRenderer(
         val maxX = (minX + blocks).coerceAtMost(w.sizeX)
         val maxZ = (minZ + blocks).coerceAtMost(w.sizeZ)
         // Partitions that touch a fine mega stitch at step=2 (finer than the
-        // distant lodStep) plus the perimeter skirt. Never step=1: that is a
-        // full buildOpaqueRegion of the whole mega (~78 MB mask + full-res
-        // mesh) and OOMs at the HD switch.
-        val effectiveStep = if (hasFinePartitionNeighbor(megaIndex)) {
-            PARTITION_STITCH_STEP
-        } else {
-            step.coerceAtLeast(1)
-        }
-        val mesh = VoxelMeshBuilder.buildLodRegion(w, minX, minZ, maxX, maxZ, effectiveStep)
-        val existing = opaqueLodMeshes[megaIndex]
+        // distant lodStep) plus the perimeter skirt.
+        val mesh = VoxelMeshBuilder.buildLodRegion(w, minX, minZ, maxX, maxZ, desired)
         if (mesh.vertexCount <= 0 || mesh.indexCount <= 0) {
             if (existing != null) {
                 existing.delete()
                 opaqueLodMeshes[megaIndex] = null
             }
-        } else if (existing == null) {
+            lodMeshStep[megaIndex] = desired
+            VoxelMeshBuilder.recycle(mesh)
+            debugBoundsDirty = true
+            return true
+        }
+        if (existing == null) {
             opaqueLodMeshes[megaIndex] = GLMesh(mesh, dynamic = true)
         } else {
             existing.update(mesh)
         }
         // GLMesh copied what it needed into its own staging buffer.
         VoxelMeshBuilder.recycle(mesh)
+        lodMeshStep[megaIndex] = desired
         profLodBuilds++
         shadowDirty = true
         debugBoundsDirty = true
+        return true
     }
 
     /**
@@ -3218,26 +3406,6 @@ class SceneRenderer(
         if (mz > 0 && fineActiveMega[mi - megaCols]) return true
         if (mz < megaRows - 1 && fineActiveMega[mi + megaCols]) return true
         return false
-    }
-
-    /**
-     * Queue LOD rebuilds for [mi] and its edge neighbours (partition stitch).
-     * A fine-active [mi] still gets marked; [buildLodMega] drops its LOD.
-     */
-    private fun markPartitionNeighborsLodDirty(mi: Int) {
-        if (lodDirty.isEmpty() || megaCols <= 0) return
-        val mx = mi % megaCols
-        val mz = mi / megaCols
-        val candidates = intArrayOf(
-            mi,
-            if (mx > 0) mi - 1 else -1,
-            if (mx < megaCols - 1) mi + 1 else -1,
-            if (mz > 0) mi - megaCols else -1,
-            if (mz < megaRows - 1) mi + megaCols else -1
-        )
-        for (c in candidates) {
-            if (c in lodDirty.indices) lodDirty[c] = true
-        }
     }
 
     private fun clearWaterMeshes() {
@@ -3344,6 +3512,7 @@ class SceneRenderer(
         opaqueMegaMeshes = emptyArray()
         waterMegaMeshes = emptyArray()
         opaqueLodMeshes = emptyArray()
+        lodMeshStep = IntArray(0)
         recycleAllFineData(opaqueFineData)
         recycleAllFineData(waterFineData)
         opaqueFineData = emptyArray()
@@ -3506,6 +3675,24 @@ class SceneRenderer(
     /** Enqueue every dirty-but-unqueued index (cheap safety net). */
     private fun refillQueue(queue: CoalesceQueue, dirty: BooleanArray) {
         for (i in dirty.indices) if (dirty[i]) queue.offer(i)
+    }
+
+    /**
+     * Refill the opaque rebuild queue with dirty chunks that sit inside a
+     * currently fine-active mega. Inactive dirty chunks stay cached and
+     * dirty until the camera brings that mega back.
+     */
+    private fun refillActiveOpaqueQueue() {
+        if (fineCols <= 0 || megaCols <= 0) return
+        for (i in opaqueDirtyFine.indices) {
+            if (!opaqueDirtyFine[i]) continue
+            val fx = i % fineCols
+            val fz = i / fineCols
+            val mi = (fz / MEGA_FINE_FACTOR) * megaCols + (fx / MEGA_FINE_FACTOR)
+            if (mi < fineActiveMega.size && fineActiveMega[mi]) {
+                opaqueQueue.offer(i)
+            }
+        }
     }
 
     /** Growable scratch buffer that concatenates fine chunk meshes into one batch. */
@@ -4150,11 +4337,14 @@ class SceneRenderer(
         reticleMesh?.delete()
         tableBodyMesh?.delete()
         tableLegsMesh?.delete()
+        roomShellMesh?.delete()
+        roomDressMesh?.delete()
         atmoMesh?.delete()
         beamMesh?.delete()
         sceneProgram?.delete()
         cameraProgram?.delete()
         skyProgram?.delete()
+        roomProgram?.delete()
         shadowProgram?.delete()
         waterProgram?.delete()
         atmoProgram?.delete()
@@ -4166,12 +4356,15 @@ class SceneRenderer(
         reticleMesh = null
         tableBodyMesh = null
         tableLegsMesh = null
+        roomShellMesh = null
+        roomDressMesh = null
         atmoMesh = null
         atmoWorld = null
         beamMesh = null
         sceneProgram = null
         cameraProgram = null
         skyProgram = null
+        roomProgram = null
         shadowProgram = null
         waterProgram = null
         atmoProgram = null
@@ -4185,10 +4378,6 @@ class SceneRenderer(
         if (woodTexId != 0) {
             GLES30.glDeleteTextures(1, intArrayOf(woodTexId), 0)
             woodTexId = 0
-        }
-        if (roomHdrTexId != 0) {
-            GLES30.glDeleteTextures(1, intArrayOf(roomHdrTexId), 0)
-            roomHdrTexId = 0
         }
         if (shadowTex != 0) {
             GLES30.glDeleteTextures(1, intArrayOf(shadowTex), 0)

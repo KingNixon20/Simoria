@@ -414,9 +414,9 @@ void main() {
 """.trimIndent()
 
     /**
-     * Fullscreen room skybox: reconstructs a world-space view ray from NDC
-     * and samples a baked equirectangular room HDRI. One texture fetch
-     * instead of the old ~20-box raymarch. NON-AR only.
+     * Fullscreen sky vertex: reconstructs a world-space view ray from NDC
+     * (used by the outdoor gradient). World-Table mode draws a 3D room mesh
+     * instead. NON-AR only.
      */
     val SKY_VERTEX = """
 #version 300 es
@@ -436,8 +436,8 @@ void main() {
 """.trimIndent()
 
     /**
-     * Room / outdoor skybox. `uOutdoor=1` draws a simple open-sky gradient
-     * (no texture); `uOutdoor=0` samples the baked equirect room HDRI.
+     * Fullscreen outdoor sky (open WORLD mode only). World Table draws a
+     * true 3D low-poly room mesh instead (see [ROOM_MESH_VERTEX]).
      */
     val SKY_FRAGMENT = """
 #version 300 es
@@ -445,40 +445,21 @@ precision highp float;
 in vec3 vRayDir;
 in vec2 vNdc;
 
-uniform sampler2D uRoomHdr;
 uniform vec3 uSkyTint;
 uniform float uAmbient;
-uniform float uOutdoor;
 
 out vec4 fragColor;
 
-const float INV_PI = 0.31830988618;
-const float INV_2PI = 0.15915494309;
-
 void main() {
     vec3 rd = normalize(vRayDir);
-    vec3 hdr;
-    if (uOutdoor > 0.5) {
-        // Open sky: warm horizon → cool zenith, soft sun bloom, light haze.
-        float day01 = clamp(uAmbient, 0.0, 1.15);
-        float h = clamp(rd.y * 0.5 + 0.5, 0.0, 1.0);
-        vec3 horizon = mix(vec3(0.62, 0.70, 0.82), vec3(0.92, 0.78, 0.58), 0.35 + 0.25 * day01);
-        vec3 zenith = mix(vec3(0.12, 0.18, 0.32), vec3(0.28, 0.48, 0.78), day01);
-        hdr = mix(horizon, zenith, smoothstep(0.48, 1.0, h));
-        float sun = pow(max(rd.y, 0.0), 2.0) * 0.12 + pow(max(dot(rd, normalize(vec3(0.35, 0.55, 0.45))), 0.0), 18.0) * 0.45;
-        hdr += vec3(1.0, 0.92, 0.72) * sun * (0.35 + 0.65 * day01);
-        hdr *= mix(0.55, 1.0, day01);
-    } else {
-        // Equirect: u wraps by azimuth, v is elevation (0 = +Y / ceiling after
-        // the Android top-down → GL t=0 upload of the baked panorama).
-        float u = atan(rd.x, rd.z) * INV_2PI + 0.5;
-        float v = 0.5 - asin(clamp(rd.y, -1.0, 1.0)) * INV_PI;
-        hdr = texture(uRoomHdr, vec2(u, v)).rgb;
-        // Keep the baked afternoon look; dim/warm with the sim clock.
-        float day01 = clamp(uAmbient, 0.0, 1.15);
-        vec3 tint = mix(vec3(0.52, 0.53, 0.60), vec3(1.0), day01);
-        hdr *= tint * vec3(1.12, 1.08, 1.04);
-    }
+    float day01 = clamp(uAmbient, 0.0, 1.15);
+    float h = clamp(rd.y * 0.5 + 0.5, 0.0, 1.0);
+    vec3 horizon = mix(vec3(0.62, 0.70, 0.82), vec3(0.92, 0.78, 0.58), 0.35 + 0.25 * day01);
+    vec3 zenith = mix(vec3(0.12, 0.18, 0.32), vec3(0.28, 0.48, 0.78), day01);
+    vec3 hdr = mix(horizon, zenith, smoothstep(0.48, 1.0, h));
+    float sun = pow(max(rd.y, 0.0), 2.0) * 0.12 + pow(max(dot(rd, normalize(vec3(0.35, 0.55, 0.45))), 0.0), 18.0) * 0.45;
+    hdr += vec3(1.0, 0.92, 0.72) * sun * (0.35 + 0.65 * day01);
+    hdr *= mix(0.55, 1.0, day01);
     hdr *= uSkyTint;
 
     // Soft warm-dark vignette — guides the eye onto the scene centre.
@@ -486,6 +467,98 @@ void main() {
     hdr *= vec3(mix(0.74, 1.0, vig), mix(0.73, 1.0, vig), mix(0.72, 1.0, vig));
 
     fragColor = vec4(hdr, 1.0);
+}
+""".trimIndent()
+
+    /**
+     * Low-poly study-room mesh (NON-AR World Table). Vertex colours carry the
+     * painted palette; lighting is a warm interior key from the window wall
+     * plus a floor-lamp pool — no shadow map, no outdoor sun.
+     */
+    val ROOM_MESH_VERTEX = """
+#version 300 es
+layout(location = 0) in vec3 aPos;
+layout(location = 1) in vec3 aNormal;
+layout(location = 2) in vec4 aColor;
+
+uniform mat4 uMvp;
+uniform mat4 uModel;
+
+out vec3 vNormal;
+out vec4 vColor;
+out vec3 vWorldPos;
+
+void main() {
+    vec4 world = uModel * vec4(aPos, 1.0);
+    vWorldPos = world.xyz;
+    vNormal = normalize(mat3(uModel) * aNormal);
+    vColor = aColor;
+    gl_Position = uMvp * vec4(aPos, 1.0);
+}
+""".trimIndent()
+
+    val ROOM_MESH_FRAGMENT = """
+#version 300 es
+precision highp float;
+
+in vec3 vNormal;
+in vec4 vColor;
+in vec3 vWorldPos;
+
+uniform float uAmbient;
+uniform vec3 uCamPos;
+uniform vec3 uSkyTint;
+
+out vec4 fragColor;
+
+void main() {
+    vec3 n = normalize(vNormal);
+    vec3 albedo = vColor.rgb;
+
+    // Hemispheric interior ambient: warm from the ceiling, cooler at the floor.
+    float hemi = n.y * 0.5 + 0.5;
+    vec3 ambLow = vec3(0.22, 0.21, 0.24);
+    vec3 ambHigh = vec3(0.58, 0.54, 0.48);
+    vec3 ambient = mix(ambLow, ambHigh, hemi) * mix(0.55, 1.15, clamp(uAmbient, 0.0, 1.2));
+
+    // Window key from +Z (afternoon sun through the study window).
+    vec3 keyDir = normalize(vec3(-0.28, 0.55, 1.0));
+    float ndl = max(dot(n, keyDir), 0.0);
+    float wrap = ndl * 0.78 + 0.22;
+    vec3 key = vec3(1.0, 0.90, 0.72) * wrap * (0.35 + 0.55 * clamp(uAmbient, 0.0, 1.2));
+
+    // Floor-lamp pool near the reading corner.
+    vec3 lampPos = vec3(2.48, 0.85, -2.30);
+    vec3 toLamp = lampPos - vWorldPos;
+    float lampD2 = max(dot(toLamp, toLamp), 0.04);
+    float lamp = 1.0 / (1.0 + lampD2 * 1.65);
+    float lampNdl = max(dot(n, normalize(toLamp)), 0.0);
+    vec3 lampLit = vec3(1.0, 0.72, 0.42) * lamp * (0.35 + 0.65 * lampNdl) * 0.85;
+
+    // Cool fill creeping into corners far from the window.
+    float fromWin = length(vWorldPos - vec3(-0.5, 1.2, 3.2));
+    float cool = smoothstep(2.8, 7.0, fromWin);
+    vec3 fill = mix(vec3(1.0), vec3(0.92, 0.95, 1.04), cool * 0.45);
+
+    vec3 lit = albedo * (ambient + key) * fill + albedo * lampLit;
+
+    // Window glow spill onto nearby surfaces.
+    vec2 wc = vec2(vWorldPos.x + 0.5, vWorldPos.y - 1.2);
+    float glow = exp(-dot(wc, wc) * 0.22) * step(0.0, vWorldPos.z);
+    lit += vec3(1.0, 0.88, 0.64) * glow * 0.16 * clamp(uAmbient, 0.0, 1.2) * albedo;
+
+    // Gentle filmic knee + slight desaturation so the room stays calm.
+    lit = lit / (1.0 + max(lit - vec3(0.82), vec3(0.0)) * 0.50);
+    float lum = dot(lit, vec3(0.299, 0.587, 0.114));
+    lit = mix(vec3(lum), lit, 0.92);
+    lit *= uSkyTint * vec3(1.04, 1.01, 0.98);
+
+    // Screen-edge vignette (guides the eye onto the tabletop).
+    float vr = length(vWorldPos - uCamPos);
+    float vig = 1.0 - smoothstep(2.2, 5.5, vr) * 0.18;
+    lit *= vig;
+
+    fragColor = vec4(lit, 1.0);
 }
 """.trimIndent()
 

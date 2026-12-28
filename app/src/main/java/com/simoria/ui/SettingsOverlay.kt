@@ -166,7 +166,7 @@ fun SettingsOverlay(
             SettingSection(
                 title = "ROOM BLUR",
                 hint = when (roomBlur) {
-                    RoomBlur.OFF -> "Sharp HDRI room skybox (cheapest · 1 draw)"
+                    RoomBlur.OFF -> "Sharp 3D low-poly study room (depth-tested)"
                     RoomBlur.LOW -> "Half-res 2-pass defocus behind the map"
                     RoomBlur.HIGH -> "Quarter-res wide defocus · softest room"
                 },
