@@ -161,15 +161,6 @@ class SceneRenderer(
         /** Light-estimation samples are throttled — room lighting changes slowly. */
         private const val LIGHT_SAMPLE_EVERY_N_FRAMES = 6
 
-        /**
-         * Atmosphere volume: a dome over the map only — the TOP half of the
-         * ellipsoid (base ring on the tray floor at y = 0, never below it),
-         * with an XZ footprint that touches the terrain border and never
-         * crosses it. Apex at [ATMOS_HEIGHT_FRAC] × span keeps the shell
-         * above the cloud band (≤ 0.157 span) over the middle of the map.
-         */
-        private const val ATMOS_HEIGHT_FRAC = 0.26f
-
         /** Parallel sun shafts drawn over the island (1 draw call). */
         private const val BEAM_COUNT = 8
 
@@ -220,7 +211,6 @@ class SceneRenderer(
     private var skyProgram: ShaderProgram? = null
     private var roomProgram: ShaderProgram? = null
     private var shadowProgram: ShaderProgram? = null
-    private var atmoProgram: ShaderProgram? = null
     private var beamProgram: ShaderProgram? = null
     private var roomBlurProgram: ShaderProgram? = null
     private var roomCompositeProgram: ShaderProgram? = null
@@ -342,10 +332,7 @@ class SceneRenderer(
     private var entityMesh: GLMesh? = null
     private var cloudMesh: GLMesh? = null
     private var reticleMesh: GLMesh? = null
-    // Oval atmosphere dome (rebuilt when the world instance changes) and
-    // per-frame sunbeam quads (camera-facing, rebuilt every frame).
-    private var atmoMesh: GLMesh? = null
-    private var atmoWorld: TerrainWorld? = null
+    // Per-frame sunbeam quads (camera-facing, rebuilt every frame).
     private var beamMesh: GLMesh? = null
     private val beamVerts = FloatArray(BEAM_COUNT * 4 * 10)
     private val beamIndices = IntArray(BEAM_COUNT * 6)
@@ -756,7 +743,6 @@ class SceneRenderer(
 
         sceneProgram = ShaderProgram(Shaders.SCENE_VERTEX, Shaders.SCENE_FRAGMENT)
         waterProgram = ShaderProgram(Shaders.WATER_VERTEX, Shaders.WATER_FRAGMENT)
-        atmoProgram = ShaderProgram(Shaders.ATMO_VERTEX, Shaders.ATMO_FRAGMENT)
         beamProgram = ShaderProgram(Shaders.BEAM_VERTEX, Shaders.BEAM_FRAGMENT)
         skyProgram = ShaderProgram(Shaders.SKY_VERTEX, Shaders.SKY_FRAGMENT)
         roomProgram = ShaderProgram(Shaders.ROOM_MESH_VERTEX, Shaders.ROOM_MESH_FRAGMENT)
@@ -773,7 +759,7 @@ class SceneRenderer(
         buildTableMeshes()
         buildRoomMeshes()
         // Free camera spring arm: pull the eye in before it would enter the
-        // table or solid map geometry. Clouds, atmosphere and whole trees
+        // table or solid map geometry. Clouds and whole trees
         // (canopy + trunk) are pass-through, never blockers.
         freeCam?.springArm = { px, py, pz, ex, ey, ez, desired ->
             camCollision.firstHit(sim.world, px, py, pz, ex, ey, ez, desired)
@@ -2015,18 +2001,10 @@ class SceneRenderer(
             GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, shadowTex)
         }
 
-        // 0) Atmosphere volume over the background, BEFORE the opaque map:
-        //    the entry-wall chord integral blends onto the room/floor (haze
-        //    spills past the table edges), then terrain/table replace it so
-        //    the diorama stays crisp. No depth writes; clouds still draw in
-        //    front later.
+        // 0) Opaque terrain: mega-chunk batches, frustum + distance culled,
+        //    far batches swap to the coarse LOD mesh.
         // Scene segment A: everything up to (but not including) water.
         gpuBegin(GPU_SCENE_A)
-        drawAtmosphere(ldx, ldy, ldz, lr, lg, lb, amb)
-        prog.use() // dome switched programs; rebind for terrain/table
-
-        // 1) Opaque terrain: mega-chunk batches, frustum + distance culled,
-        //    far batches swap to the coarse LOD mesh.
         drawTerrainBatches(preset, water = false)
 
         // 1b) Antique wooden table framing the map (receives terrain shadows).
@@ -2109,118 +2087,12 @@ class SceneRenderer(
     }
 
     // ------------------------------------------------------------------
-    // Oval atmosphere dome + sunbeams
+    // Sunbeams
     // ------------------------------------------------------------------
 
     private fun smoothstep01(edge0: Float, edge1: Float, x: Float): Float {
         val t = ((x - edge0) / (edge1 - edge0)).coerceIn(0f, 1f)
         return t * t * (3f - 2f * t)
-    }
-
-    /**
-     * Top-half ellipsoid shell (a dome) in local voxel space: [rx]/[rz] run
-     * from the map centre to the terrain border — never past it — and the
-     * latitude sweep stops at the equator, so the volume covers the terrain
-     * from the tray floor (y = 0) up and nothing below it. Outward normals
-     * from the implicit gradient; the fragment shader keeps only the entry
-     * wall, so winding never matters. This matches the ray–ellipsoid chord
-     * the fragment integrates exactly (no carrier/integration mismatch).
-     */
-    private fun buildAtmosphereMesh(
-        w: TerrainWorld,
-        rx: Float,
-        ry: Float,
-        rz: Float
-    ): VoxelMeshBuilder.MeshData {
-        val lonSegs = 48
-        val latSegs = 24
-        val cx = w.centerX
-        val cz = w.centerZ
-        val vertCount = (lonSegs + 1) * (latSegs + 1)
-        val verts = FloatArray(vertCount * 10)
-        val pi = Math.PI.toFloat()
-        val twoPi = (Math.PI * 2.0).toFloat()
-        // Latitude 0 (apex) → π/2 (base ring on the tray floor).
-        val latSpan = pi * 0.5f
-        var o = 0
-        for (lat in 0..latSegs) {
-            val phi = (lat.toFloat() / latSegs) * latSpan
-            val cosP = cos(phi)
-            val sinP = sin(phi)
-            for (lon in 0..lonSegs) {
-                val th = (lon.toFloat() / lonSegs) * twoPi
-                val ux = rx * sinP * cos(th)
-                val uy = ry * cosP
-                val uz = rz * sinP * sin(th)
-                val gx = ux / (rx * rx)
-                val gy = uy / (ry * ry)
-                val gz = uz / (rz * rz)
-                val gl = sqrt(gx * gx + gy * gy + gz * gz).coerceAtLeast(1e-6f)
-                verts[o++] = cx + ux
-                verts[o++] = uy
-                verts[o++] = cz + uz
-                verts[o++] = gx / gl
-                verts[o++] = gy / gl
-                verts[o++] = gz / gl
-                verts[o++] = 1f
-                verts[o++] = 1f
-                verts[o++] = 1f
-                verts[o++] = 1f
-            }
-        }
-        val idx = IntArray(lonSegs * latSegs * 6)
-        var ii = 0
-        for (lat in 0 until latSegs) {
-            for (lon in 0 until lonSegs) {
-                val a = lat * (lonSegs + 1) + lon
-                val b = a + 1
-                val c = a + (lonSegs + 1)
-                val d = c + 1
-                idx[ii++] = a; idx[ii++] = c; idx[ii++] = b
-                idx[ii++] = b; idx[ii++] = c; idx[ii++] = d
-            }
-        }
-        return VoxelMeshBuilder.MeshData(verts, idx, vertCount, ii)
-    }
-
-    /** Draws the atmosphere dome (entry wall only, no depth writes). */
-    private fun drawAtmosphere(
-        ldx: Float, ldy: Float, ldz: Float,
-        lr: Float, lg: Float, lb: Float,
-        amb: Float
-    ) {
-        val prog = atmoProgram ?: return
-        val w = sim.world
-        val span = maxOf(w.sizeX, w.sizeZ).toFloat().coerceAtLeast(1f)
-        // Single source for the shell + the shader chord: the footprint ends
-        // at the terrain border and never crosses it, and the vertical
-        // semi-axis reaches up from the tray floor.
-        val rx = (w.sizeX - 1) * 0.5f
-        val ry = span * ATMOS_HEIGHT_FRAC
-        val rz = (w.sizeZ - 1) * 0.5f
-        if (atmoMesh == null || atmoWorld !== w) {
-            atmoMesh?.delete()
-            atmoMesh = GLMesh(buildAtmosphereMesh(w, rx, ry, rz))
-            atmoWorld = w
-        }
-        val mesh = atmoMesh ?: return
-        if (mesh.isEmpty) return
-        prog.use()
-        prog.setMat4("uMvp", mvp)
-        prog.setMat4("uModel", model)
-        prog.setVec3("uCamPos", camWorldX, camWorldY, camWorldZ)
-        prog.setVec3("uCamLocal", camLocalX, camLocalY, camLocalZ)
-        prog.setVec3("uLightDir", ldx, ldy, ldz)
-        prog.setVec3("uLightColor", lr, lg, lb)
-        prog.setFloat("uAmbient", amb)
-        prog.setVec3("uAtmoR", rx, ry, rz)
-        prog.setVec3("uAtmoCenter", w.centerX.toFloat(), 0f, w.centerZ.toFloat())
-        // CPU-measured: with 0.5, typical background chords land at 8-12%
-        // alpha (invisible over the room). 3.0 puts them at ~35-45%.
-        prog.setFloat("uAtmoStrength", 3.0f)
-        GLES30.glDepthMask(false)
-        if (mesh.draw()) drawCallsThisFrame++
-        GLES30.glDepthMask(true)
     }
 
     /**
@@ -4339,7 +4211,6 @@ class SceneRenderer(
         tableLegsMesh?.delete()
         roomShellMesh?.delete()
         roomDressMesh?.delete()
-        atmoMesh?.delete()
         beamMesh?.delete()
         sceneProgram?.delete()
         cameraProgram?.delete()
@@ -4347,7 +4218,6 @@ class SceneRenderer(
         roomProgram?.delete()
         shadowProgram?.delete()
         waterProgram?.delete()
-        atmoProgram?.delete()
         beamProgram?.delete()
         roomBlurProgram?.delete()
         roomCompositeProgram?.delete()
@@ -4358,8 +4228,6 @@ class SceneRenderer(
         tableLegsMesh = null
         roomShellMesh = null
         roomDressMesh = null
-        atmoMesh = null
-        atmoWorld = null
         beamMesh = null
         sceneProgram = null
         cameraProgram = null
@@ -4367,7 +4235,6 @@ class SceneRenderer(
         roomProgram = null
         shadowProgram = null
         waterProgram = null
-        atmoProgram = null
         beamProgram = null
         roomBlurProgram = null
         roomCompositeProgram = null

@@ -16,7 +16,7 @@ import kotlin.math.sqrt
  * walk through the block grid).
  *
  * Deliberately NOT blockers, so the camera sails through them cleanly:
- * clouds and the atmosphere dome (entity/shader meshes, never raycast
+ * clouds (entity/shader meshes, never raycast
  * here), water, ground cover, and whole trees (canopy leaves + trunk
  * wood + felled logs). Buildings, rocks and open terrain still stop the
  * arm. The pivot hovers just above the terrain surface (see
